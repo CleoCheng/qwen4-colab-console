@@ -104,32 +104,14 @@ jobs:
           VER: ${{ needs.test-and-audit.outputs.version }}
         shell: pwsh
         run: |
-          $notes = @"
-## Qwen4 GPU 算力控制台 v$env:VER
-
-### 安装与升级方式
-- **Windows 安装版（推荐）**：下载 ``Qwen4Console-Setup-v$env:VER.exe`` 双击安装（无需管理员权限，默认安装至 ``%LOCALAPPDATA%\Programs\Qwen4Console``）。
-  - 后续发版后，只需在应用右上角点击 **「检查更新」→「立即下载并静默升级」** 即可自动校验 SHA-256 并无损升级。
-  - 所有个人配置、API Key、SSH 隧道密钥与日志保存在 ``%LOCALAPPDATA%\Qwen4Console``，升级与重装不会覆盖你的数据。
-- **绿色便携版**：下载 ``Qwen4Console-Portable-v$env:VER-win64.zip`` 解压即可运行（数据保存在同目录 ``data/`` 下）。
-- **校验文件**：``SHA256SUMS.txt`` 提供各安装包 SHA-256 哈希。
-
-### 核心能力
-- **双模式可选**：支持 **单机直连模式（免 VPS，自动出 Cloudflare 公网 API）** 与 **多节点 VPS 负载均衡模式** 一键切换。
-- **节点实时硬件监控**：展示各节点 GPU 型号与显存占用、CPU 型号与核数、系统内存、磁盘空间、量化/KV/上下文参数、以及实际运行时长。
-- **节点凭证一键复制**：每个节点卡片直接展示并可复制 OpenAI Base URL、Anthropic Base URL、节点直连 URL、模型名与可显隐 API Key。
-- **全自动算力流水线**：Colab GPU 自动抢占 → 无头编译与防 KV 溢出部署（768K ``q8_0`` KV + ``safe_kv_pool``）→ 持久保活（30s 心跳流 + 孤儿流自愈 + 无黑窗自动守护）。
-"@
           $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
-          [System.IO.File]::WriteAllText($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
-
-          $files = (Get-ChildItem -Path "dist\release" -File | ForEach-Object { $_.FullName })
+          python packaging\render_release_notes.py "$env:VER" "$notesPath"
+          $files = @(Get-ChildItem -Path "dist\release" -File | ForEach-Object { $_.FullName })
           $exists = $false
           try {
             gh release view $env:TAG *> $null
             if ($LASTEXITCODE -eq 0) { $exists = $true }
           } catch {}
-
           if ($exists) {
             gh release edit $env:TAG --title "Qwen4 GPU 算力控制台 $env:TAG" --notes-file $notesPath
             gh release upload $env:TAG @files --clobber
