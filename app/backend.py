@@ -111,6 +111,7 @@ def _build_standalone_node(
     deploy_res: Optional[dict[str, Any]],
     deploy_path: Path,
     sessions: list[dict[str, str]],
+    account_info: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """Synthesize a rich node object for Standalone Mode (gateway_enabled=False)."""
     if not deploy_res and not sessions:
@@ -154,6 +155,9 @@ def _build_standalone_node(
         "endpoint": hw_raw.get("endpoint") or s0.get("endpoint") or "",
         "driver_version": hw_raw.get("driver_version") or "",
     }
+    acct = account_info if isinstance(account_info, dict) else {}
+    owner_account = str(dep.get("account") or acct.get("email") or cfg.get("colab_account") or "").strip()
+    balance_cu = acct.get("balance_cu")
     rt = {
         "quant": dep.get("quant") or "",
         "ctx_size": dep.get("ctx_size") or 0,
@@ -163,8 +167,10 @@ def _build_standalone_node(
         "mtp_enabled": dep.get("mtp_enabled"),
         "vision_enabled": dep.get("vision_enabled"),
         "cloudflare_url": cf_url,
-        "label": s0.get("name") or cfg.get("session") or "standalone-node",
+        "label": dep.get("node_label") or s0.get("name") or cfg.get("session") or "standalone-node",
         "session": s0.get("name") or cfg.get("session") or "",
+        "account": owner_account,
+        "balance_cu": balance_cu,
     }
     healthy = bool(sessions) and bool(cf_url or deploy_res)
     slots_total = int(dep.get("parallel") or 0)
@@ -195,6 +201,7 @@ def _build_standalone_node(
             "direct_anthropic_url": anth_url,
             "api_key": api_key,
             "model": model_name,
+            "account": owner_account,
         },
         "last_error": "" if healthy else ("实例在线但尚未部署模型" if sessions else "当前无活跃实例"),
     }
@@ -241,9 +248,11 @@ class OpsController:
             "kernel_detail": "正在查询远端 Colab 状态...",
             "conns": None,
             "session_name": "",
+            "account": {},
             "updated_at": "",
             "error": "",
         }
+        self._force_account_refresh = False
         self._watchdog_cache: dict[str, Any] = {
             "installed": False,
             "summary": "检测中...",
@@ -429,6 +438,14 @@ class OpsController:
             k_state = "ERR"
             k_detail = sess_err
 
+        acct_info: dict[str, Any] = {}
+        try:
+            force_acct = self._force_account_refresh
+            self._force_account_refresh = False
+            acct_info = ka.detect_colab_account(cfg, force_refresh=force_acct, ttl_s=600)
+        except Exception:
+            acct_info = {}
+
         with self._lock:
             self._colab_cache = {
                 "sessions": sessions_list,
@@ -437,6 +454,7 @@ class OpsController:
                 "conns": conns,
                 "session_name": cfg.get("session", ""),
                 "proxy_desc": cfg.get("proxy_desc", "?"),
+                "account": acct_info,
                 "updated_at": _now_iso(),
                 "error": sess_err,
             }
@@ -585,7 +603,13 @@ class OpsController:
             gw_snap["mode"] = "standalone"
             gw_snap["ok"] = True
             gw_snap["status"] = "standalone"
-            standalone_node = _build_standalone_node(cfg, deploy_res, deploy_path, cb_snap.get("sessions") or [])
+            standalone_node = _build_standalone_node(
+                cfg,
+                deploy_res,
+                deploy_path,
+                cb_snap.get("sessions") or [],
+                account_info=cb_snap.get("account") if isinstance(cb_snap.get("account"), dict) else None,
+            )
             if standalone_node:
                 gw_snap["nodes"] = [standalone_node]
                 gw_snap["healthy_nodes"] = 1 if standalone_node["healthy"] else 0
@@ -620,6 +644,7 @@ class OpsController:
                     "direct_anthropic_url": cf_url,
                     "api_key": api_key,
                     "model": node_models[0] if node_models else model_default,
+                    "account": str(rt.get("account") or "").strip(),
                 }
 
         # Compute total slots across all healthy nodes
@@ -777,6 +802,8 @@ class OpsController:
         return {
             "session": str(raw.get("session") or ""),
             "colab_exe": str(raw.get("colab_exe") or ""),
+            "colab_account": str(raw.get("colab_account") or ""),
+            "node_label": str(raw.get("node_label") or ""),
             "colab_auth": str(raw.get("colab_auth") or "oauth2"),
             "colab_proxy": str(raw.get("colab_proxy", "auto")),
             "vps_proxy_url": str(raw.get("vps_proxy_url") or ""),
@@ -826,7 +853,7 @@ class OpsController:
             raw["gateway_enabled"] = bool(payload["gateway_enabled"])
 
         for str_key in (
-            "session", "colab_exe", "colab_auth", "colab_proxy", "vps_proxy_url",
+            "session", "colab_exe", "colab_account", "node_label", "colab_auth", "colab_proxy", "vps_proxy_url",
             "sg_fixed_url", "sg_openai_base_url", "sg_tunnel_host",
             "sg_tunnel_user", "sg_tunnel_port_pool", "api_key", "model",
             "update_repo", "github_token",
@@ -974,9 +1001,10 @@ class OpsController:
     def run_action(self, action: str) -> dict[str, Any]:
         with self._action_lock:
             if action == "refresh":
+                self._force_account_refresh = True
                 self._poll_gateway_once()
                 self.trigger_remote_refresh()
-                ev = self._record_event(action, True, "已触发节点与远端 Colab 状态刷新")
+                ev = self._record_event(action, True, "已触发节点、账号额度与远端 Colab 状态刷新")
                 return {"ok": True, "message": ev["message"]}
 
             if action == "keepalive_start":

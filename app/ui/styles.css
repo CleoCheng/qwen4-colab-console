@@ -889,6 +889,22 @@ html, body {
   color: #fcd34d;
 }
 
+.cred-val.account {
+  color: #c4b5fd;
+}
+
+.version-pill.privacy-on {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
+  color: #6ee7b7;
+}
+
+.version-pill.privacy-off {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}
+
 .cred-actions {
   display: flex;
   gap: 4px;

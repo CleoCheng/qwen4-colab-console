@@ -568,10 +568,21 @@ def run_deploy(
                 wlog("自动保活已确认运行")
             return True, {"session": sess, "skipped": True, "reason": reason}
 
-    # 1. 同步共享配置进 provisioner/config.json（确保含 sg_tunnel_port_pool）
+    # 1. 同步共享配置进 provisioner/config.json（确保含 sg_tunnel_port_pool 与所属账号 colab_account）
     changed = sync_provisioner_config(quiet=True)
     if changed:
         _emit("已同步 provisioner config.json: %s" % ", ".join(changed))
+    try:
+        acct_info = ka.detect_colab_account(cfg)
+        acct_email = str(acct_info.get("email") or cfg.get("colab_account") or "").strip()
+        if acct_email:
+            pv_cfg_p = prov_dir / "config.json"
+            pv_data = json.loads(pv_cfg_p.read_text(encoding="utf-8-sig")) if pv_cfg_p.exists() else {}
+            if pv_data.get("colab_account") != acct_email:
+                pv_data["colab_account"] = acct_email
+                pv_cfg_p.write_text(json.dumps(pv_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
 
     # 2. 若本机自己挂了保活流，先临时释放内核，避免 colab exec 排队卡死
     paused_stream = False
@@ -1100,7 +1111,7 @@ def cmd_status(cfg, extra_args=None):
     )
 
 
-SYNC_KEYS = ("colab_exe", "gateway_enabled", "sg_fixed_url", "sg_openai_base_url", "sg_tunnel_host",
+SYNC_KEYS = ("colab_exe", "colab_account", "node_label", "gateway_enabled", "sg_fixed_url", "sg_openai_base_url", "sg_tunnel_host",
              "sg_tunnel_user", "sg_tunnel_port", "sg_tunnel_port_pool", "local_port")
 
 

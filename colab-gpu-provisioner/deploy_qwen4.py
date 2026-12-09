@@ -101,6 +101,8 @@ GATEWAY_ENABLED = _cfg_bool(
     True if _RAW_GW_EN is None else bool(_RAW_GW_EN),
 )
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+COLAB_ACCOUNT = (os.environ.get("COLAB_ACCOUNT") or _CFG.get("colab_account") or "").strip()
+NODE_LABEL = (os.environ.get("NODE_LABEL") or _CFG.get("node_label") or "").strip()
 
 MMPROJ_FILE = "mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf"
 MODEL_DIR = "/content/models"
@@ -639,6 +641,8 @@ def report_node_meta(result: dict, api_key: str) -> None:
             "gpu_ple_resident": result.get("gpu_ple_resident"),
             "cache_ram_mib": result.get("cache_ram_mib"),
             "cloudflare_url": result.get("cloudflare_url"),
+            "account": result.get("account") or COLAB_ACCOUNT,
+            "label": result.get("node_label") or NODE_LABEL,
         },
     }
     headers = {"Content-Type": "application/json"}
@@ -872,6 +876,8 @@ def main() -> int:
     result = {
         "started_at": started_at,
         "claimed_remote_port": claimed_port,
+        "account": COLAB_ACCOUNT,
+        "node_label": NODE_LABEL,
         "hardware": hw,
         "quant": params["quant"],
         "model_alias": MODEL_ALIAS,

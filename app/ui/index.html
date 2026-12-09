@@ -57,6 +57,9 @@
           <span class="cluster-pill pill-idle" id="cluster-pill">● 正在初始化...</span>
         </div>
         <div class="topbar-right">
+          <button class="version-pill privacy-on" id="btn-privacy-toggle" title="切换账号与密钥全局脱敏保护（截图/录屏时推荐保持开启）">
+            🔒 脱敏: 开
+          </button>
           <button class="version-pill" id="btn-check-update" title="检查 GitHub Releases 最新版本">
             v__APP_VERSION__ · 检查更新
           </button>
@@ -83,6 +86,7 @@
               <div class="kpi-label">本机 Colab 实例</div>
               <div class="kpi-value" id="kpi-colab-state">检测中</div>
               <div class="kpi-sub" id="kpi-colab-sub">等待远端查询...</div>
+              <div class="kpi-sub" id="kpi-colab-acct" style="color:#94a3b8;margin-top:2px;"></div>
             </div>
             <div class="card kpi-card">
               <div class="kpi-label">保活与守护</div>
@@ -441,6 +445,16 @@
                   <div class="field">
                     <label>Colab CLI 路径（留空自动查找 ~/.local/bin/colab）</label>
                     <input type="text" name="colab_exe" placeholder="留空自动探测" />
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label>本机节点标签（可选，展示在节点卡片）</label>
+                      <input type="text" name="node_label" placeholder="如 local-win-g4" />
+                    </div>
+                    <div class="field">
+                      <label>所属账号覆写（留空自动识别登录账号）</label>
+                      <input type="text" name="colab_account" placeholder="留空自动获取 Google 邮箱" />
+                    </div>
                   </div>
                   <div class="field-row">
                     <div class="field">

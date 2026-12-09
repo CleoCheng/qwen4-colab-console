@@ -458,6 +458,8 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
             "mtp_enabled": True,
             "cloudflare_url": "https://demo-node.trycloudflare.com",
             "label": "seoul-g4",
+            "account": "demo-owner@example.com",
+            "balance_cu": 1234.5,
         },
     }
     st_m, _, res_m = _http_req(gw_port, "POST", "/_gateway/node_meta", headers=auth, body=meta_payload)
@@ -475,6 +477,8 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
     assert n1_after["runtime"]["kv_type"] == "q8_0"
     assert n1_after["runtime"]["mtp_enabled"] is True
     assert n1_after["runtime"]["cloudflare_url"] == "https://demo-node.trycloudflare.com"
+    assert n1_after["runtime"]["account"] == "demo-owner@example.com"
+    assert n1_after["runtime"]["balance_cu"] == 1234.5
     assert n1_after["uptime_source"] == "started_at"
     assert 3715.0 <= n1_after["uptime_s"] <= 3760.0
 
@@ -826,6 +830,8 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
             "mtp_enabled": True,
             "cloudflare_url": "https://demo-node.trycloudflare.com",
             "label": "seoul-g4",
+            "account": "demo-owner@example.com",
+            "balance_cu": 1234.5,
         },
     }
     st_m, _, res_m = _http_req(gw_port, "POST", "/_gateway/node_meta", headers=auth, body=meta_payload)
@@ -843,6 +849,8 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
     assert n1_after["runtime"]["kv_type"] == "q8_0"
     assert n1_after["runtime"]["mtp_enabled"] is True
     assert n1_after["runtime"]["cloudflare_url"] == "https://demo-node.trycloudflare.com"
+    assert n1_after["runtime"]["account"] == "demo-owner@example.com"
+    assert n1_after["runtime"]["balance_cu"] == 1234.5
     assert n1_after["uptime_source"] == "started_at"
     assert 3715.0 <= n1_after["uptime_s"] <= 3760.0
 

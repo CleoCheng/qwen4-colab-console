@@ -134,6 +134,8 @@ def test_snapshot_logs_and_node_access_structure(console_server) -> None:
                     "ctx_size": 786432,
                     "kv_type": "q8_0",
                     "cloudflare_url": "https://node-direct.trycloudflare.com",
+                    "account": "owner@example.com",
+                    "balance_cu": 950.5,
                 },
             }
         ],
@@ -154,6 +156,7 @@ def test_snapshot_logs_and_node_access_structure(console_server) -> None:
         assert n0["uptime_s"] == 7200.0
         assert n0["access"]["openai_base_url"] == "https://example.invalid/qwen/v1"
         assert n0["access"]["direct_openai_url"] == "https://node-direct.trycloudflare.com/v1"
+        assert n0["access"]["account"] == "owner@example.com"
 
     for src in ("provisioner", "pipeline", "deploy", "keepalive", "stream"):
         st_l, _, raw_l = _req(port, "GET", f"/api/logs?source={src}&lines=20", headers=hdr)
@@ -193,7 +196,13 @@ def test_standalone_node_synthesis(tmp_path) -> None:
     }
     dep_path.write_text(json.dumps(deploy_res), encoding="utf-8")
     sessions = [{"name": "auto-g4", "hardware": "G4", "endpoint": "gpu-g4-s-demo"}]
-    node = _build_standalone_node({"session": "auto-g4", "api_key": ""}, deploy_res, dep_path, sessions)
+    node = _build_standalone_node(
+        {"session": "auto-g4", "api_key": ""},
+        deploy_res,
+        dep_path,
+        sessions,
+        account_info={"email": "solo-user@example.com", "balance_cu": 412.3},
+    )
     assert node is not None
     assert node["source"] == "standalone"
     assert node["healthy"] is True
@@ -203,6 +212,8 @@ def test_standalone_node_synthesis(tmp_path) -> None:
     assert node["access"]["openai_base_url"] == "https://solo-demo.trycloudflare.com/v1"
     assert node["access"]["anthropic_base_url"] == "https://solo-demo.trycloudflare.com"
     assert node["access"]["api_key"] == "sk-qwen4-standalone-demo-key"
+    assert node["access"]["account"] == "solo-user@example.com"
+    assert node["runtime"]["balance_cu"] == 412.3
 
 
 def test_updater_semver_checksums_and_release_parsing() -> None:

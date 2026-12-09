@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Linux one-command headless deploy & auto-register to dreammeet-gateway.
 #
-# Works on ANY Linux server (e.g., Linux VPS) running google-colab-cli:
+# Works on ANY Linux server (e.g., Seoul VPS) running google-colab-cli:
 #   1. With --skip-if-serving, first runs a ZERO-DISRUPTION pre-check via
 #      `colab sessions` + `state/deployed_endpoint.txt` + dreammeet gateway
 #      `/_gateway/status` (~1s, never stops keepalive or restarts kernel when
@@ -218,30 +218,50 @@ PYEOF
   fi
 fi
 
-# 4. Prepare config.json if missing (enforces 768K q8_0 KV + parallel=3 + safe_kv_pool + 18100-18199 pool)
-UPLOAD_CFG="${CONFIG_JSON}"
-if [[ ! -f "${UPLOAD_CFG}" ]]; then
-  TMP_CFG="$(mktemp /tmp/qwen4-deploy-cfg.XXXXXX.json)"
-  cat > "${TMP_CFG}" <<EOF
-{
-  "sg_fixed_url": "${GATEWAY_URL}",
-  "sg_tunnel_host": "YOUR_VPS_IP",
-  "sg_tunnel_user": "colabtun",
-  "sg_tunnel_port": 18080,
-  "sg_tunnel_port_pool": "18100-18199",
-  "local_port": 18080,
-  "model_alias": "Qwen4-35B-A3B-Uncensored",
-  "deploy": {
-    "kv_type": "q8_0",
-    "ctx_size": 0,
-    "ctx_per_slot": 262144,
-    "parallel": 3,
-    "safe_kv_pool": true
-  }
+# Helper: detect owning Colab Google account email (best-effort, non-fatal)
+get_colab_account() {
+  local py_bin
+  py_bin="$(head -n1 "${COLAB_EXE}" 2>/dev/null | sed 's/^#!//' | awk '{print $1}')"
+  [[ -x "${py_bin}" ]] || return 0
+  "${py_bin}" - <<'PYEOF' 2>/dev/null || true
+from colab_cli import auth as ca
+sess = ca.get_credentials()
+u = sess.get("https://www.googleapis.com/oauth2/v2/userinfo", timeout=10).json()
+print((u.get("email") or "").strip())
+PYEOF
 }
-EOF
-  UPLOAD_CFG="${TMP_CFG}"
-fi
+
+# 4. Prepare config.json (enforces 768K q8_0 KV + parallel=3 + safe_kv_pool + 18100-18199 pool + colab_account)
+COLAB_ACCOUNT_EMAIL="$(get_colab_account || true)"
+TMP_CFG="$(mktemp /tmp/qwen4-deploy-cfg.XXXXXX.json)"
+python3 - "${CONFIG_JSON}" "${TMP_CFG}" "${GATEWAY_URL}" "${COLAB_ACCOUNT_EMAIL}" "$(hostname)" <<'PYEOF'
+import json, os, sys
+src_p, dst_p, gw_url, acct, host_lbl = sys.argv[1:6]
+if os.path.exists(src_p):
+    data = json.load(open(src_p, encoding="utf-8-sig"))
+else:
+    data = {
+        "sg_fixed_url": gw_url,
+        "sg_tunnel_host": os.environ.get("SG_TUNNEL_HOST", "YOUR_VPS_IP"),
+        "sg_tunnel_user": "colabtun",
+        "sg_tunnel_port": 18080,
+        "sg_tunnel_port_pool": "18100-18199",
+        "local_port": 18080,
+        "model_alias": "Qwen4-35B-A3B-Uncensored",
+        "deploy": {
+            "kv_type": "q8_0",
+            "ctx_size": 0,
+            "ctx_per_slot": 262144,
+            "parallel": 3,
+            "safe_kv_pool": True,
+        },
+    }
+if acct:
+    data["colab_account"] = acct
+data.setdefault("node_label", host_lbl)
+open(dst_p, "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+PYEOF
+UPLOAD_CFG="${TMP_CFG}"
 
 # 5. Upload deployment assets to Colab /content/
 log "[1/4] Uploading API key, tunnel key/script, config.json, and deploy_qwen4.py..."

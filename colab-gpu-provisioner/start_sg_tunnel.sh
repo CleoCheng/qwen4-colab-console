@@ -134,9 +134,18 @@ try:
 except Exception:
     pass
 rt = {}
-for k in ("quant", "ctx_size", "ctx_per_slot", "kv_type", "parallel", "mtp_enabled", "vision_enabled", "cloudflare_url", "gpu_ple_resident", "cache_ram_mib"):
+for k in ("quant", "ctx_size", "ctx_per_slot", "kv_type", "parallel", "mtp_enabled", "vision_enabled", "cloudflare_url", "gpu_ple_resident", "cache_ram_mib", "account"):
     if dep.get(k) is not None:
         rt[k] = dep[k]
+if not rt.get("account") and os.path.exists("/content/config.json"):
+    try:
+        c = json.load(open("/content/config.json", encoding="utf-8"))
+        if c.get("colab_account"):
+            rt["account"] = str(c["colab_account"]).strip()
+        if c.get("node_label") and not rt.get("label"):
+            rt["label"] = str(c["node_label"]).strip()
+    except Exception:
+        pass
 payload = {"port": port, "hardware": hw, "runtime": rt}
 if dep.get("started_at"):
     payload["started_at"] = dep["started_at"]

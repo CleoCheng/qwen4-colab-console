@@ -401,6 +401,8 @@ _RT_META_KEYS = (
     "cloudflare_url",
     "label",
     "session",
+    "account",
+    "balance_cu",
 )
 
 

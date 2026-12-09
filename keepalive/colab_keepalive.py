@@ -106,6 +106,7 @@ STREAM_LOG = HERE / "colab_stream.log"   # 保活流 stderr 日志（v2.9 便于
 STOP_FILE = HERE / "colab_keepalive.STOP"  # 手动停止标记（存在时自动守护不再拉起）
 CONFIG_FILE = HERE / "colab_config.json"
 GPU_CACHE = HERE / "gpu_types_cache.json"   # 抢占 start 时刷新的服务端 GPU 型号缓存
+ACCOUNT_CACHE = HERE / "colab_account_cache.json"  # 当前 Colab 账号邮箱、余额与可用 GPU 缓存
 
 WATCHDOG_TASK = "Qwen4ColabKeepaliveWatchdog"
 WATCHDOG_INTERVAL_MIN = 2
@@ -311,6 +312,8 @@ def load_config():
         "session": session,
         "session_src": session_src,
         "gateway_enabled": gateway_enabled,
+        "colab_account": str(cfg.get("colab_account") or "").strip(),
+        "node_label": str(cfg.get("node_label") or "").strip(),
         "base_url": base,
         "api_key": key,
         "model": model,
@@ -367,6 +370,90 @@ def run_colab(args, cfg, stdin_text=None, timeout=STATUS_TIMEOUT):
 
 
 COLAB_SESSIONS_JSON = Path.home() / ".config" / "colab-cli" / "sessions.json"
+
+
+def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
+    """Query current authenticated Colab Google account email, CCU balance & eligible GPUs.
+    Uses sibling venv python (`colab_cli.auth.get_credentials()`) and caches locally."""
+    now = time.time()
+    override_acct = str(cfg.get("colab_account") or "").strip()
+    if not force_refresh and ACCOUNT_CACHE.exists():
+        try:
+            cached = json.loads(ACCOUNT_CACHE.read_text(encoding="utf-8-sig"))
+            if isinstance(cached, dict) and (now - float(cached.get("fetched_at") or 0.0)) < ttl_s:
+                if override_acct and not cached.get("email"):
+                    cached["email"] = override_acct
+                return cached
+        except (OSError, ValueError):
+            pass
+
+    py_exe = _sibling_venv_python(cfg)
+    result = {
+        "email": override_acct,
+        "balance_cu": None,
+        "consumption_rate_hourly": None,
+        "eligible_gpus": [],
+        "ineligible_gpus": [],
+        "fetched_at": round(now, 1),
+        "error": "",
+    }
+    if not py_exe:
+        return result
+
+    snippet = (
+        "import json\n"
+        "from colab_cli import auth as ca\n"
+        "sess = ca.get_credentials()\n"
+        "out = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
+        "try:\n"
+        "    u = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=10).json()\n"
+        "    out['email'] = str(u.get('email') or '').strip()\n"
+        "except Exception:\n"
+        "    pass\n"
+        "try:\n"
+        "    r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
+        "                 headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=10)\n"
+        "    txt = r.text\n"
+        "    if txt.startswith(\")]}'\"):\n"
+        "        txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
+        "    d = json.loads(txt)\n"
+        "    if 'currentBalance' in d:\n"
+        "        out['balance_cu'] = round(float(d['currentBalance']), 2)\n"
+        "    if 'consumptionRateHourly' in d:\n"
+        "        out['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
+        "    out['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
+        "    out['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print(json.dumps(out, ensure_ascii=False))\n"
+    )
+    env = os.environ.copy()
+    env.update(cfg.get("proxy_env") or {})
+    env["PYTHONUTF8"] = "1"
+    try:
+        p = subprocess.run(
+            [py_exe, "-c", snippet],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=env,
+            **_no_window_kwargs(),
+        )
+        if p.returncode == 0 and (p.stdout or "").strip():
+            parsed = json.loads(p.stdout.strip().splitlines()[-1])
+            if isinstance(parsed, dict):
+                result.update(parsed)
+                if override_acct:
+                    result["email"] = override_acct
+                try:
+                    ACCOUNT_CACHE.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
 
 
 def _sibling_venv_python(cfg):

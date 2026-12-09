@@ -8,7 +8,9 @@
     lastSnapshot: null,
     configLoaded: false,
     busyAction: false,
+    privacyMode: true,
     revealedKeys: new Set(),
+    revealedAccounts: new Set(),
     topKeyRevealed: false,
     updatePollTimer: null,
   };
@@ -43,6 +45,35 @@
     if (!s) return "未配置";
     if (s.length <= 12) return "••••••••";
     return `${s.slice(0, 8)}••••••••••••${s.slice(-4)}`;
+  }
+
+  function maskAccount(acct) {
+    const s = String(acct || "").trim();
+    if (!s) return "未上报";
+    const at = s.indexOf("@");
+    if (at > 0) {
+      const local = s.slice(0, at);
+      const domain = s.slice(at);
+      if (local.length <= 2) return `${local[0]}***${domain}`;
+      if (local.length <= 5) return `${local.slice(0, 2)}***${domain}`;
+      return `${local.slice(0, 2)}***${local.slice(-2)}${domain}`;
+    }
+    if (s.length <= 4) return `${s[0]}***`;
+    return `${s.slice(0, 2)}***${s.slice(-2)}`;
+  }
+
+  function updatePrivacyButton() {
+    const btn = document.getElementById("btn-privacy-toggle");
+    if (!btn) return;
+    if (state.privacyMode) {
+      btn.classList.remove("privacy-off");
+      btn.classList.add("privacy-on");
+      btn.textContent = "🔒 脱敏: 开";
+    } else {
+      btn.classList.remove("privacy-on");
+      btn.classList.add("privacy-off");
+      btn.textContent = "🔓 脱敏: 关";
+    }
   }
 
   function formatDuration(sec) {
@@ -296,16 +327,32 @@
         .join("")}</div>`;
     }
 
-    // Per-node copyable API credentials strip
+    // Per-node copyable API credentials & owning account strip (masked by default)
     const nodeKey = String(n.id || "node");
-    const isRevealed = state.revealedKeys.has(nodeKey);
+    const keyRevealed = !state.privacyMode || state.revealedKeys.has(nodeKey);
+    const acctRevealed = !state.privacyMode || state.revealedAccounts.has(nodeKey);
     const rawKey = acc.api_key || "";
-    const keyDisplay = isRevealed ? (rawKey || "未配置") : maskSecret(rawKey);
+    const keyDisplay = keyRevealed ? (rawKey || "未配置") : maskSecret(rawKey);
+    const rawAcct = String(rt.account || acc.account || "").trim();
+    const acctDisplay = rawAcct ? (acctRevealed ? rawAcct : maskAccount(rawAcct)) : "";
+    const balanceTxt = rt.balance_cu != null ? ` · 余额 ${Number(rt.balance_cu).toFixed(1)} CU` : "";
     const showDirect = Boolean(acc.direct_openai_url && acc.direct_openai_url !== acc.openai_base_url);
 
     let credsHtml = "";
-    if (acc.openai_base_url || acc.direct_openai_url || rawKey) {
+    if (rawAcct || acc.openai_base_url || acc.direct_openai_url || rawKey) {
       const rows = [];
+      if (rawAcct) {
+        rows.push(`
+          <div class="cred-row">
+            <span class="cred-label">所属账号</span>
+            <span class="cred-val account" title="${acctRevealed ? escHtml(rawAcct) : "已脱敏显示，点击显示查看完整账号"}">${escHtml(acctDisplay)}${escHtml(balanceTxt)}</span>
+            <div class="cred-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-acct="${escHtml(nodeKey)}">${acctRevealed ? "隐藏" : "显示"}</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(rawAcct)}" data-copy-lbl="所属账号">复制</button>
+            </div>
+          </div>
+        `);
+      }
       if (acc.openai_base_url) {
         rows.push(`
           <div class="cred-row">
@@ -345,7 +392,7 @@
             <span class="cred-label">API Key</span>
             <span class="cred-val secret">${escHtml(keyDisplay)}</span>
             <div class="cred-actions">
-              <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-key="${escHtml(nodeKey)}">${isRevealed ? "隐藏" : "显示"}</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-key="${escHtml(nodeKey)}">${keyRevealed ? "隐藏" : "显示"}</button>
               <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(rawKey)}" data-copy-lbl="API Key">复制</button>
             </div>
           </div>
@@ -490,6 +537,24 @@
       kpiCb.className = "kpi-value text-amber";
       document.getElementById("kpi-colab-sub").textContent = cb.error || "可点击「启动全自动抢占」分配 GPU";
     }
+    const acctEl = document.getElementById("kpi-colab-acct");
+    if (acctEl) {
+      const a = cb.account || {};
+      const parts = [];
+      if (a.email) {
+        parts.push(`账号: ${state.privacyMode ? maskAccount(a.email) : a.email}`);
+      }
+      if (a.balance_cu != null) {
+        parts.push(`余额 ${Number(a.balance_cu).toFixed(1)} CU`);
+      }
+      if (Array.isArray(a.eligible_gpus) && a.eligible_gpus.length) {
+        parts.push(`可用: ${a.eligible_gpus.join("/")}`);
+      }
+      acctEl.textContent = parts.join(" · ");
+      acctEl.title = Array.isArray(a.ineligible_gpus) && a.ineligible_gpus.length
+        ? `当前账号不可用 GPU: ${a.ineligible_gpus.join(", ")}`
+        : "";
+    }
 
     // KPI 3: Keepalive
     const kpiKa = document.getElementById("kpi-ka-state");
@@ -583,10 +648,11 @@
     document.getElementById("ep-openai").textContent = gw.openai_base_url || "--";
     document.getElementById("ep-anthropic").textContent = gw.anthropic_base_url || "--";
     document.getElementById("ep-model").textContent = gw.model || "--";
-    document.getElementById("ep-apikey").textContent = state.topKeyRevealed
+    const showTopKey = !state.privacyMode || state.topKeyRevealed;
+    document.getElementById("ep-apikey").textContent = showTopKey
       ? (gw.api_key || "未配置")
       : maskSecret(gw.api_key);
-    document.getElementById("btn-ep-key-toggle").textContent = state.topKeyRevealed ? "隐藏" : "显示";
+    document.getElementById("btn-ep-key-toggle").textContent = showTopKey ? "隐藏" : "显示";
 
     document.getElementById("gw-uptime-tag").textContent = isStandalone
       ? "单机直连模式"
@@ -663,7 +729,30 @@
         state.revealedKeys.add(nid);
       }
       if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+      return;
     }
+    const acctBtn = e.target.closest("[data-toggle-node-acct]");
+    if (acctBtn) {
+      const nid = acctBtn.dataset.toggleNodeAcct;
+      if (state.revealedAccounts.has(nid)) {
+        state.revealedAccounts.delete(nid);
+      } else {
+        state.revealedAccounts.add(nid);
+      }
+      if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+    }
+  });
+
+  document.getElementById("btn-privacy-toggle")?.addEventListener("click", () => {
+    state.privacyMode = !state.privacyMode;
+    if (state.privacyMode) {
+      state.revealedKeys.clear();
+      state.revealedAccounts.clear();
+      state.topKeyRevealed = false;
+    }
+    updatePrivacyButton();
+    if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+    showToast(state.privacyMode ? "已开启全局脱敏保护（账号与密钥已隐藏）" : "已关闭脱敏保护（显示完整账号与密钥）", "ok");
   });
 
   document.getElementById("btn-ep-key-toggle").addEventListener("click", () => {
@@ -882,6 +971,8 @@
       const cfg = await apiFetch("/api/config");
       setFormValue(form, "gateway_enabled", cfg.gateway_enabled);
       setFormValue(form, "colab_exe", cfg.colab_exe);
+      setFormValue(form, "colab_account", cfg.colab_account);
+      setFormValue(form, "node_label", cfg.node_label);
       setFormValue(form, "colab_proxy", cfg.colab_proxy);
       setFormValue(form, "sg_fixed_url", cfg.sg_fixed_url);
       setFormValue(form, "sg_tunnel_host", cfg.sg_tunnel_host);
@@ -943,6 +1034,8 @@
     const payload = {
       gateway_enabled: chk("gateway_enabled"),
       colab_exe: val("colab_exe").trim(),
+      colab_account: val("colab_account").trim(),
+      node_label: val("node_label").trim(),
       colab_proxy: val("colab_proxy").trim(),
       sg_fixed_url: fixedUrl,
       sg_openai_base_url: fixedUrl ? `${fixedUrl}/v1` : "",
@@ -985,6 +1078,7 @@
   });
 
   // ---------- Boot ----------
+  updatePrivacyButton();
   pollSnapshot();
   setInterval(pollSnapshot, 2000);
   setInterval(refreshOverviewManualLog, 2500);

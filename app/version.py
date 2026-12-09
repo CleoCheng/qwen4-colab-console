@@ -6,7 +6,7 @@ from __future__ import annotations
 
 APP_NAME = "Qwen4 GPU 算力控制台"
 APP_SLUG = "Qwen4Console"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_UPDATE_REPO = "CleoCheng/qwen4-colab-console"
 INSTALLER_ASSET_PREFIX = "Qwen4Console-Setup-"
 PORTABLE_ASSET_PREFIX = "Qwen4Console-Portable-"

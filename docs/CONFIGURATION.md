@@ -21,6 +21,8 @@
 | `gateway_enabled` | `bool` | `false`（安装版初始） | 否 | **是否启用多节点 VPS 负载均衡网关**。`false` = 单机直连模式（免 VPS，部署后通过 Cloudflare Quick Tunnel 暴露公网 API，节点卡片直接展示可复制）；`true` = 多节点负载均衡模式（需要填写下方 `sg_*` 项并放入 SSH 隧道私钥）。 |
 | `session` | `string` | `""` | 否 | 目标 Colab 会话名。**推荐留空**，留空时自动跟随抢占器生成的 `state/success.json`（重建实例后自动跟进新会话）。 |
 | `colab_exe` | `string` | `""` | 否 | `colab.exe` / `colab` 可执行文件完整路径。留空时自动按 `~/.local/bin/colab(.exe)` → 系统 `PATH` 查找。 |
+| `colab_account` | `string` | `""` | 否 | 节点所属 Google 账号显示覆写。**推荐留空**（自动读取当前 `colab` 登录账号邮箱，并在界面默认脱敏显示，支持一键显隐）。 |
+| `node_label` | `string` | `""` | 否 | 本机节点自定义备注名（如 `win-g4` / `seoul-g4`），便于多机部署时快速区分。 |
 | `colab_auth` | `string` | `"oauth2"` | 否 | 传给 `colab --auth` 的认证方式（`oauth2` / `api`）。 |
 | `provisioner_dir` | `string` | 自动定位 | 否 | 抢占与部署脚本及 `state/`、`keys/` 所在目录。安装版自动初始化为 `%LOCALAPPDATA%\Qwen4Console\provisioner`。 |
 | `model` | `string` | `"Qwen4-35B-A3B-Uncensored"` | 否 | `llama-server --alias` 对外暴露的模型名（OpenAI / Anthropic 请求里的 `model` 字段）。 |

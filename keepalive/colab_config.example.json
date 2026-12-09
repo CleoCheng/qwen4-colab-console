@@ -2,6 +2,8 @@
   "_说明": "复制为 colab_config.json 后按需修改，或直接在桌面控制台「参数与调优配置」中可视化编辑。默认 gateway_enabled=false（单机直连模式，免 VPS）；如已自建 VPS 负载均衡网关，设为 true 并填入 sg_* 项即可。",
   "session": "",
   "colab_exe": "",
+  "colab_account": "",
+  "node_label": "",
   "colab_auth": "oauth2",
   "provisioner_dir": "",
   "gateway_enabled": false,
