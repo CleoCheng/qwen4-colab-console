@@ -456,6 +456,159 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
     return result
 
 
+def extract_oauth_code(raw_input):
+    """Extract OAuth2 authorization code from raw pasted code or callback URL."""
+    s = str(raw_input or "").strip().strip('"').strip("'").strip()
+    if not s:
+        return ""
+    if "code=" in s:
+        try:
+            from urllib.parse import parse_qs, urlsplit
+
+            qs = parse_qs(urlsplit(s).query if "://" in s else s.lstrip("?"))
+            if qs.get("code"):
+                return str(qs["code"][0]).strip()
+        except Exception:
+            pass
+    return s.split()[0].strip()
+
+
+def _run_venv_json_helper(cfg, snippet, stdin_obj=None, timeout=30):
+    py_exe = _sibling_venv_python(cfg)
+    if not py_exe:
+        return False, "未找到 google-colab-cli 虚拟环境 Python，请先安装 google-colab-cli 并在设置中指定 colab_exe 路径。"
+    env = os.environ.copy()
+    env.update(cfg.get("proxy_env") or {})
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    stdin_data = json.dumps(stdin_obj, ensure_ascii=False).encode("utf-8") if stdin_obj is not None else None
+    try:
+        p = subprocess.run(
+            [py_exe, "-c", snippet],
+            input=stdin_data,
+            stdin=None if stdin_data is not None else subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            **_no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"请求 Google OAuth 超时 ({timeout}s)，请检查代理连接后重试。"
+    except OSError as exc:
+        return False, f"调用 colab 虚拟环境失败: {exc}"
+
+    def _dec(b):
+        if not b:
+            return ""
+        for enc in ("utf-8", "gbk", "cp936"):
+            try:
+                return b.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return b.decode("utf-8", errors="replace")
+
+    out = _dec(p.stdout).strip()
+    err = _dec(p.stderr).strip()
+    if p.returncode != 0:
+        msg = (err or out or f"rc={p.returncode}").strip()
+        return False, msg[-400:]
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                return True, json.loads(line)
+            except ValueError:
+                pass
+    return False, (err or out or "未返回有效 JSON 结果")[-300:]
+
+
+def oauth_generate_auth_url(cfg):
+    """Generate a Google Colab OAuth2 authorization URL and PKCE code_verifier."""
+    snippet = (
+        "import json, os\n"
+        "from importlib import resources\n"
+        "from google_auth_oauthlib.flow import InstalledAppFlow\n"
+        "from colab_cli import auth as ca\n"
+        "cfg_path = os.path.expanduser('~/.colab-cli-oauth-config.json')\n"
+        "if os.path.exists(cfg_path):\n"
+        "    client_cfg = json.load(open(cfg_path, encoding='utf-8'))\n"
+        "else:\n"
+        "    client_cfg = json.loads(resources.files('colab_cli').joinpath('oauth_config.json').read_text(encoding='utf-8'))\n"
+        "flow = InstalledAppFlow.from_client_config(client_cfg, ca.PUBLIC_SCOPES)\n"
+        "flow.redirect_uri = ca.REMOTE_REDIRECT_URI\n"
+        "auth_url, _ = flow.authorization_url(prompt='consent', token_usage='remote')\n"
+        "print(json.dumps({'auth_url': auth_url, 'code_verifier': getattr(flow, 'code_verifier', '') or '', 'redirect_uri': flow.redirect_uri}, ensure_ascii=False))\n"
+    )
+    ok, data = _run_venv_json_helper(cfg, snippet, timeout=25)
+    if not ok:
+        return {"ok": False, "error": str(data)}
+    return {"ok": True, **data}
+
+
+def oauth_exchange_code(cfg, raw_code, code_verifier=""):
+    """Exchange pasted OAuth2 authorization code for credentials and persist into OS keyring."""
+    code = extract_oauth_code(raw_code)
+    if not code:
+        return {"ok": False, "error": "授权码不能为空，请粘贴浏览器页面显示的授权码。"}
+    snippet = (
+        "import json, os, sys\n"
+        "from importlib import resources\n"
+        "from google_auth_oauthlib.flow import InstalledAppFlow\n"
+        "from colab_cli import auth as ca\n"
+        "inp = json.loads(sys.stdin.read())\n"
+        "code = inp['code']\n"
+        "verifier = inp.get('code_verifier') or ''\n"
+        "cfg_path = os.path.expanduser('~/.colab-cli-oauth-config.json')\n"
+        "if os.path.exists(cfg_path):\n"
+        "    client_cfg = json.load(open(cfg_path, encoding='utf-8'))\n"
+        "else:\n"
+        "    client_cfg = json.loads(resources.files('colab_cli').joinpath('oauth_config.json').read_text(encoding='utf-8'))\n"
+        "flow = InstalledAppFlow.from_client_config(client_cfg, ca.PUBLIC_SCOPES, autogenerate_code_verifier=False)\n"
+        "flow.redirect_uri = ca.REMOTE_REDIRECT_URI\n"
+        "if verifier:\n"
+        "    flow.code_verifier = verifier\n"
+        "flow.oauth2session.scope = None\n"
+        "token = flow.fetch_token(code=code)\n"
+        "flow.oauth2session.scope = token.get('scope')\n"
+        "creds = flow.credentials\n"
+        "ca._save_token_to_keyring(creds.to_json())\n"
+        "ca._remove_legacy_token()\n"
+        "print(json.dumps({'saved': True}, ensure_ascii=False))\n"
+    )
+    ok, data = _run_venv_json_helper(
+        cfg,
+        snippet,
+        stdin_obj={"code": code, "code_verifier": str(code_verifier or "")},
+        timeout=35,
+    )
+    if not ok:
+        return {"ok": False, "error": f"授权码交换失败: {data}"}
+    try:
+        ACCOUNT_CACHE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    acct = detect_colab_account(cfg, force_refresh=True, ttl_s=0)
+    return {"ok": True, "account": acct}
+
+
+def oauth_logout(cfg):
+    """Clear stored Google Colab OAuth2 token from OS keyring and local cache."""
+    snippet = (
+        "import json\n"
+        "from colab_cli import auth as ca\n"
+        "removed = ca.clear_oauth_token()\n"
+        "print(json.dumps({'removed': bool(removed)}))\n"
+    )
+    ok, data = _run_venv_json_helper(cfg, snippet, timeout=25)
+    try:
+        ACCOUNT_CACHE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not ok:
+        return {"ok": False, "error": str(data)}
+    return {"ok": True, "removed": bool(data.get("removed"))}
+
+
 def _sibling_venv_python(cfg):
     """返回 colab_exe 所属虚拟环境的 python 路径（含 colab_cli 依赖，跨 Windows/Linux）。"""
     exe = str(cfg.get("colab_exe") or "").strip()

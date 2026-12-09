@@ -555,6 +555,20 @@
         ? `当前账号不可用 GPU: ${a.ineligible_gpus.join(", ")}`
         : "";
     }
+    const cfgAuthSum = document.getElementById("cfg-auth-summary");
+    if (cfgAuthSum) {
+      const a = cb.account || {};
+      if (a.email) {
+        const shownEmail = state.privacyMode ? maskAccount(a.email) : a.email;
+        const bal = a.balance_cu != null ? ` · 余额 ${Number(a.balance_cu).toFixed(1)} CU` : "";
+        const gpus = Array.isArray(a.eligible_gpus) && a.eligible_gpus.length ? ` · 可用 GPU: ${a.eligible_gpus.join("/")}` : "";
+        const inelig = Array.isArray(a.ineligible_gpus) && a.ineligible_gpus.length ? `（不可用: ${a.ineligible_gpus.join("/")}）` : "";
+        cfgAuthSum.textContent = `当前已授权账号: ${shownEmail}${bal}${gpus}${inelig}`;
+      } else {
+        cfgAuthSum.textContent = "尚未检测到已登录的 Google Colab 账号，点击右侧按钮获取授权链接并粘贴授权码即可完成授权。";
+      }
+    }
+    refreshAuthModalAccountBox();
 
     // KPI 3: Keepalive
     const kpiKa = document.getElementById("kpi-ka-state");
@@ -829,6 +843,148 @@
   });
   document.getElementById("log-filter").addEventListener("input", refreshFullLogs);
   document.getElementById("log-lines").addEventListener("change", refreshFullLogs);
+
+  // ---------- Colab OAuth2 Authorization Modal ----------
+
+  function refreshAuthModalAccountBox() {
+    const box = document.getElementById("auth-modal-current");
+    if (!box) return;
+    const a = state.lastSnapshot?.colab?.account || {};
+    if (a.email) {
+      const shown = state.privacyMode ? maskAccount(a.email) : a.email;
+      const bal = a.balance_cu != null ? ` | 余额: ${Number(a.balance_cu).toFixed(2)} CU` : "";
+      const elig = Array.isArray(a.eligible_gpus) && a.eligible_gpus.length ? ` | 可用 GPU: ${a.eligible_gpus.join(", ")}` : "";
+      const inelig = Array.isArray(a.ineligible_gpus) && a.ineligible_gpus.length ? ` | 不可用: ${a.ineligible_gpus.join(", ")}` : "";
+      box.textContent = `当前账号: ${shown}${bal}${elig}${inelig}`;
+    } else {
+      box.textContent = "当前状态: 未授权（请按下方 2 步完成 Google Colab 授权）";
+    }
+  }
+
+  function setAuthFeedback(msg, kind = "ok") {
+    const el = document.getElementById("auth-modal-feedback");
+    if (!el) return;
+    if (!msg) {
+      el.style.display = "none";
+      return;
+    }
+    el.className = `auth-feedback ${kind}`;
+    el.textContent = msg;
+    el.style.display = "block";
+  }
+
+  async function generateColabAuthUrl() {
+    const urlBox = document.getElementById("auth-url-box");
+    const genBtn = document.getElementById("btn-auth-gen");
+    urlBox.value = "正在生成 Google OAuth2 授权链接...";
+    genBtn.disabled = true;
+    setAuthFeedback("");
+    try {
+      const res = await apiFetch("/api/colab/auth/url", { method: "POST" });
+      urlBox.value = res.auth_url || "";
+      showToast("已生成新的 Google Colab 授权链接，请复制或在浏览器打开", "ok");
+    } catch (err) {
+      urlBox.value = "";
+      setAuthFeedback(`生成授权链接失败: ${err.message}`, "err");
+    } finally {
+      genBtn.disabled = false;
+    }
+  }
+
+  async function openColabAuthModal() {
+    const modal = document.getElementById("colab-auth-modal");
+    const codeInp = document.getElementById("auth-code-input");
+    codeInp.value = "";
+    codeInp.type = "password";
+    document.getElementById("btn-auth-toggle-code").textContent = "显示";
+    setAuthFeedback("");
+    refreshAuthModalAccountBox();
+    modal.style.display = "flex";
+    if (!document.getElementById("auth-url-box").value.startsWith("https://")) {
+      await generateColabAuthUrl();
+    }
+  }
+
+  function closeColabAuthModal() {
+    document.getElementById("colab-auth-modal").style.display = "none";
+  }
+
+  document.querySelectorAll("[data-open-auth-modal]").forEach((btn) => {
+    btn.addEventListener("click", openColabAuthModal);
+  });
+  document.getElementById("btn-auth-close")?.addEventListener("click", closeColabAuthModal);
+  document.getElementById("colab-auth-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "colab-auth-modal") closeColabAuthModal();
+  });
+  document.getElementById("btn-auth-gen")?.addEventListener("click", generateColabAuthUrl);
+  document.getElementById("btn-auth-copy-url")?.addEventListener("click", () => {
+    const url = document.getElementById("auth-url-box").value.trim();
+    if (!url.startsWith("https://")) {
+      showToast("请先点击「重新生成链接」", "err");
+      return;
+    }
+    copyText(url, "Google 授权链接");
+  });
+  document.getElementById("btn-auth-open-browser")?.addEventListener("click", async () => {
+    try {
+      const res = await apiFetch("/api/colab/auth/open", { method: "POST" });
+      if (res.auth_url) document.getElementById("auth-url-box").value = res.auth_url;
+      showToast(res.message || "已在默认浏览器打开授权链接", "ok");
+    } catch (err) {
+      showToast(`打开浏览器失败: ${err.message}`, "err");
+    }
+  });
+  document.getElementById("btn-auth-toggle-code")?.addEventListener("click", (e) => {
+    const inp = document.getElementById("auth-code-input");
+    const showing = inp.type === "text";
+    inp.type = showing ? "password" : "text";
+    e.target.textContent = showing ? "显示" : "隐藏";
+  });
+  document.getElementById("btn-auth-submit")?.addEventListener("click", async () => {
+    const codeInp = document.getElementById("auth-code-input");
+    const btn = document.getElementById("btn-auth-submit");
+    const rawCode = codeInp.value.trim();
+    if (!rawCode) {
+      setAuthFeedback("请先粘贴浏览器中 Google 返回的授权码（例如 4/0A...）", "err");
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "正在交换授权凭据...";
+    setAuthFeedback("");
+    try {
+      const res = await apiFetch("/api/colab/auth/exchange", {
+        method: "POST",
+        body: { code: rawCode },
+      });
+      codeInp.value = "";
+      document.getElementById("auth-url-box").value = "";
+      setAuthFeedback(res.message || "授权成功！", "ok");
+      showToast(res.message || "Google Colab 授权成功！", "ok");
+      await pollSnapshot();
+      refreshAuthModalAccountBox();
+    } catch (err) {
+      setAuthFeedback(`授权失败: ${err.message}`, "err");
+      showToast(`授权失败: ${err.message}`, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "✓ 提交授权码并授权";
+    }
+  });
+  document.getElementById("btn-auth-logout")?.addEventListener("click", async () => {
+    const ok = await askConfirm("确认清除本机已保存的 Google Colab 授权凭据？清除后需要重新粘贴授权码才能继续抢占或保活。", "清除当前授权");
+    if (!ok) return;
+    try {
+      const res = await apiFetch("/api/colab/auth/logout", { method: "POST" });
+      document.getElementById("auth-url-box").value = "";
+      setAuthFeedback(res.message || "已清除当前授权", "ok");
+      showToast(res.message || "已清除当前授权", "ok");
+      await pollSnapshot();
+      refreshAuthModalAccountBox();
+    } catch (err) {
+      setAuthFeedback(`清除失败: ${err.message}`, "err");
+      showToast(`清除失败: ${err.message}`, "err");
+    }
+  });
 
   // ---------- Auto-Update Modal ----------
 

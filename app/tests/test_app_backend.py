@@ -79,6 +79,9 @@ def test_api_token_enforced_on_all_sensitive_routes(console_server) -> None:
         ("POST", "/api/action/refresh"),
         ("POST", "/api/config"),
         ("POST", "/api/update/check"),
+        ("POST", "/api/colab/auth/url"),
+        ("POST", "/api/colab/auth/exchange"),
+        ("POST", "/api/colab/auth/logout"),
     ):
         st, _, _ = _req(port, method, path, body={"min_interval": 300} if method == "POST" else None)
         assert st == 403, f"Expected 403 for {method} {path}, got {st}"
@@ -282,3 +285,26 @@ def test_decode_subprocess_output_handles_utf8_and_gbk() -> None:
     assert _decode_subprocess_output(msg.encode("utf-8")) == msg
     assert _decode_subprocess_output(msg.encode("gbk")) == msg
     assert _decode_subprocess_output(b"") == ""
+
+
+def test_oauth_code_extraction_and_validation(console_server) -> None:
+    from app.backend import ka
+
+    assert ka.extract_oauth_code("  4/0AbcXYZ123  ") == "4/0AbcXYZ123"
+    assert ka.extract_oauth_code('"4/0AbcXYZ123"') == "4/0AbcXYZ123"
+    assert (
+        ka.extract_oauth_code("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4/0TestCode99&scope=openid")
+        == "4/0TestCode99"
+    )
+    assert ka.extract_oauth_code("") == ""
+
+    port, token, _ = console_server
+    hdr = {"X-App-Token": token}
+    # Empty code -> 400
+    st, _, raw = _req(port, "POST", "/api/colab/auth/exchange", headers=hdr, body={"code": ""})
+    assert st == 400
+    assert "授权码" in json.loads(raw).get("error", "")
+    # Code submitted without generating PKCE URL first -> 400
+    st2, _, raw2 = _req(port, "POST", "/api/colab/auth/exchange", headers=hdr, body={"code": "4/0FakeCode"})
+    assert st2 == 400
+    assert "生成授权链接" in json.loads(raw2).get("error", "")

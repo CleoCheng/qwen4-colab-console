@@ -968,7 +968,118 @@ html, body {
 }
 
 .modal-box-lg {
-  width: 520px;
+  width: 560px;
+}
+
+/* ---------- Colab OAuth2 Modal & Banner ---------- */
+.kpi-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.auth-banner-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 18px;
+  border-color: rgba(56, 189, 248, 0.28);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.08), rgba(16, 185, 129, 0.05));
+}
+
+.auth-banner-left {
+  min-width: 0;
+}
+
+.auth-banner-actions {
+  flex-shrink: 0;
+}
+
+.auth-current-box {
+  background: rgba(7, 12, 23, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 12.2px;
+  font-family: var(--font-mono);
+  color: #cbd5e1;
+  margin-bottom: 12px;
+}
+
+.auth-step {
+  background: var(--bg-card-alt);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 11px 13px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.auth-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auth-step-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-main);
+}
+
+.auth-step-desc {
+  font-size: 11.8px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.auth-step-desc code {
+  font-family: var(--font-mono);
+  color: #7dd3fc;
+}
+
+.auth-url-textarea {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  color: #7dd3fc;
+  font-family: var(--font-mono);
+  font-size: 11.3px;
+  padding: 7px 9px;
+  resize: none;
+  word-break: break-all;
+  outline: none;
+}
+
+.auth-url-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.auth-feedback {
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  margin-top: 2px;
+}
+
+.auth-feedback.ok {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+.auth-feedback.err {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
 }
 
 /* ---------- Config Form ---------- */

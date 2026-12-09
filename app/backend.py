@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -265,6 +266,7 @@ class OpsController:
             "error": "",
         }
         self._force_account_refresh = False
+        self._pending_oauth: dict[str, Any] = {}
         self._watchdog_cache: dict[str, Any] = {
             "installed": False,
             "summary": "检测中...",
@@ -965,6 +967,79 @@ class OpsController:
 
     def get_update_status(self) -> dict[str, Any]:
         return self.updater.get_status()
+
+    # ---------- Colab OAuth2 Account Authorization ----------
+
+    def colab_auth_generate_url(self) -> dict[str, Any]:
+        cfg = ka.load_config()
+        res = ka.oauth_generate_auth_url(cfg)
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error") or "生成授权链接失败"}
+        with self._lock:
+            self._pending_oauth = {
+                "auth_url": res["auth_url"],
+                "code_verifier": res.get("code_verifier", ""),
+                "created_at": time.time(),
+            }
+        return {
+            "ok": True,
+            "auth_url": res["auth_url"],
+            "redirect_uri": res.get("redirect_uri", ""),
+        }
+
+    def colab_auth_open_browser(self) -> dict[str, Any]:
+        with self._lock:
+            url = str(self._pending_oauth.get("auth_url") or "")
+        if not url:
+            gen = self.colab_auth_generate_url()
+            if not gen.get("ok"):
+                return gen
+            url = str(gen["auth_url"])
+        try:
+            webbrowser.open(url)
+            return {"ok": True, "auth_url": url, "message": "已在系统默认浏览器打开 Google 授权页面"}
+        except Exception as exc:
+            return {"ok": False, "error": f"打开浏览器失败: {exc}", "auth_url": url}
+
+    def colab_auth_exchange_code(self, raw_code: str) -> dict[str, Any]:
+        code = ka.extract_oauth_code(raw_code)
+        if not code:
+            return {"ok": False, "error": "请先粘贴浏览器中 Google 返回的授权码"}
+        with self._lock:
+            verifier = str(self._pending_oauth.get("code_verifier") or "")
+        if not verifier:
+            return {"ok": False, "error": "请先点击「生成授权链接」，使用该链接完成登录后再粘贴授权码（PKCE 校验需要成对匹配）"}
+        cfg = ka.load_config()
+        res = ka.oauth_exchange_code(cfg, code, code_verifier=verifier)
+        if not res.get("ok"):
+            self._record_event("colab_auth_exchange", False, str(res.get("error") or "授权失败"))
+            return res
+        acct = res.get("account") if isinstance(res.get("account"), dict) else {}
+        with self._lock:
+            self._pending_oauth = {}
+            self._colab_cache["account"] = acct
+            self._force_account_refresh = False
+        email = str(acct.get("email") or "")
+        masked = (email[:2] + "***" + email[email.find("@") - 2:]) if ("@" in email and email.find("@") > 3) else (email or "已授权")
+        bal = acct.get("balance_cu")
+        bal_str = f" (余额 {bal:.1f} CU)" if bal is not None else ""
+        msg = f"Google Colab 授权成功：{masked}{bal_str}"
+        self._record_event("colab_auth_exchange", True, msg)
+        self.trigger_remote_refresh()
+        return {"ok": True, "account": acct, "message": msg}
+
+    def colab_auth_logout(self) -> dict[str, Any]:
+        cfg = ka.load_config()
+        res = ka.oauth_logout(cfg)
+        if not res.get("ok"):
+            return res
+        with self._lock:
+            self._pending_oauth = {}
+            self._colab_cache["account"] = {}
+        msg = "已清除本机 Google Colab 授权凭据，可重新生成链接授权新账号"
+        self._record_event("colab_auth_logout", True, msg)
+        self.trigger_remote_refresh()
+        return {"ok": True, "message": msg}
 
     # ---------- Detached Business Actions ----------
 

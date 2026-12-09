@@ -83,7 +83,10 @@
               <div class="kpi-sub" id="kpi-gw-sub">槽位 -- · 累计路由 --</div>
             </div>
             <div class="card kpi-card">
-              <div class="kpi-label">本机 Colab 实例</div>
+              <div class="kpi-head-row">
+                <div class="kpi-label">本机 Colab 实例</div>
+                <button type="button" class="btn btn-ghost btn-xs" data-open-auth-modal="1" title="查看/切换本机 Google Colab 授权账号">🔑 账号授权</button>
+              </div>
               <div class="kpi-value" id="kpi-colab-state">检测中</div>
               <div class="kpi-sub" id="kpi-colab-sub">等待远端查询...</div>
               <div class="kpi-sub" id="kpi-colab-acct" style="color:#94a3b8;margin-top:2px;"></div>
@@ -264,6 +267,17 @@
 
         <!-- ==================== VIEW 4: CONFIG ==================== -->
         <section class="view" id="view-config">
+          <!-- Colab Account Authorization Banner -->
+          <div class="card auth-banner-card">
+            <div class="auth-banner-left">
+              <div class="card-title">Google Colab 账号授权（用于本机抢占、部署与保活）</div>
+              <div class="card-desc" id="cfg-auth-summary">正在检测本机 Colab 登录账号与算力点余额...</div>
+            </div>
+            <div class="auth-banner-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-open-auth-modal="1">🔑 获取授权链接 / 粘贴授权码</button>
+            </div>
+          </div>
+
           <form id="config-form" class="config-layout">
             <div class="config-grid">
               <!-- Card 1: Provisioning -->
@@ -512,6 +526,47 @@
         <a class="btn btn-ghost" id="upd-release-link" href="#" target="_blank" style="text-decoration:none;display:none;">打开 Release 页面</a>
         <button class="btn btn-ghost" id="upd-close">关闭</button>
         <button class="btn btn-primary" id="upd-install-btn" style="display:none;">立即下载并升级</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Colab OAuth2 Authorization Modal -->
+  <div class="modal-backdrop" id="colab-auth-modal" style="display:none;">
+    <div class="modal-box modal-box-lg">
+      <div class="modal-title">🔑 Google Colab 账号授权与切换</div>
+      <div class="auth-current-box" id="auth-modal-current">当前授权状态检测中...</div>
+
+      <div class="auth-step">
+        <div class="auth-step-head">
+          <span class="auth-step-title">第 1 步：获取并复制授权链接</span>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-auth-gen">重新生成链接</button>
+        </div>
+        <div class="auth-step-desc">点击「在浏览器打开」或「复制链接」到已登录目标 Google Colab 账号的浏览器中完成同意，Google 会给出一段授权码（<code>4/0A...</code>）。</div>
+        <textarea id="auth-url-box" class="auth-url-textarea" readonly rows="3" placeholder="点击「重新生成链接」获取 Google OAuth2 授权链接..."></textarea>
+        <div class="auth-url-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-auth-copy-url">📋 复制授权链接</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-auth-open-browser">🌐 在默认浏览器中打开</button>
+        </div>
+      </div>
+
+      <div class="auth-step">
+        <div class="auth-step-head">
+          <span class="auth-step-title">第 2 步：粘贴授权码完成授权</span>
+        </div>
+        <div class="auth-step-desc">将浏览器页面显示的授权码粘贴到下方（支持直接粘贴 <code>4/0A...</code> 或完整回调地址），点击提交即可生效，抢占与保活将自动使用该账号。</div>
+        <div class="secret-row">
+          <input type="password" id="auth-code-input" class="input" placeholder="粘贴 Google 返回的授权码 (4/0A...)" autocomplete="off" />
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-auth-toggle-code">显示</button>
+        </div>
+        <div class="auth-feedback" id="auth-modal-feedback" style="display:none;"></div>
+      </div>
+
+      <div class="modal-actions" style="justify-content:space-between;margin-top:16px;">
+        <button type="button" class="btn btn-danger-outline btn-sm" id="btn-auth-logout">清除当前授权</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost" id="btn-auth-close">关闭</button>
+          <button type="button" class="btn btn-primary" id="btn-auth-submit">✓ 提交授权码并授权</button>
+        </div>
       </div>
     </div>
   </div>

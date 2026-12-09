@@ -167,6 +167,30 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
+        if path == "/api/colab/auth/url":
+            res = self.server.controller.colab_auth_generate_url()
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/colab/auth/open":
+            res = self.server.controller.colab_auth_open_browser()
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/colab/auth/exchange":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.colab_auth_exchange_code(str(body.get("code") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/colab/auth/logout":
+            res = self.server.controller.colab_auth_logout()
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
         if path.startswith("/api/action/"):
             action = path[len("/api/action/"):].strip("/")
             try:
