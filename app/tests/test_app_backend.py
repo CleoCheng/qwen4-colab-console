@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.backend import OpsController, _build_standalone_node  # noqa: E402
+from app.backend import OpsController, _build_standalone_node, _decode_subprocess_output  # noqa: E402
 from app.server import start_embedded_server  # noqa: E402
 from app.updater import is_newer_version, parse_release_payload, parse_semver, parse_sha256sums  # noqa: E402
 from app.version import APP_VERSION  # noqa: E402
@@ -275,3 +275,10 @@ def test_unknown_action_returns_400(console_server) -> None:
     port, token, _ = console_server
     st, _, _ = _req(port, "POST", "/api/action/nonexistent_cmd", headers={"X-App-Token": token})
     assert st == 400
+
+
+def test_decode_subprocess_output_handles_utf8_and_gbk() -> None:
+    msg = "已启动抢占流水线 (PID 12345)，轮询策略: G4。"
+    assert _decode_subprocess_output(msg.encode("utf-8")) == msg
+    assert _decode_subprocess_output(msg.encode("gbk")) == msg
+    assert _decode_subprocess_output(b"") == ""

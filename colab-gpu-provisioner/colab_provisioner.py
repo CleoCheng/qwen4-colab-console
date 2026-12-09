@@ -136,6 +136,19 @@ def _is_pid_running(pid: int) -> bool:
         return False
 
 
+def _no_window_kwargs() -> dict[str, Any]:
+    """Hide all console windows on Windows (prevents stray CMD popups from colab.exe/taskkill)."""
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            "startupinfo": si,
+        }
+    return {}
+
+
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -146,6 +159,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            **_no_window_kwargs(),
         )
     try:
         proc.kill()
@@ -160,6 +174,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
 def _base_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
     if extra:
@@ -246,6 +261,7 @@ def _run_quick_colab(
             errors="replace",
             timeout=timeout_s,
             env=_base_env({"COLAB_CLI_REQUEST_TIMEOUT": str(int(timeout_s))}),
+            **_no_window_kwargs(),
         )
         return res.returncode, (res.stdout or "").strip()
     except subprocess.TimeoutExpired as exc:
@@ -673,6 +689,7 @@ def main() -> int:
                         "COLAB_CLI_RETRY_BACKOFF": "0",
                     }
                 ),
+                **_no_window_kwargs(),
             )
 
             timed_out = False

@@ -484,6 +484,7 @@ def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True,
     with open(deploy_log_path, "w", encoding="utf-8") as lf:
         lf.write("[%s] CMD: %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), " ".join(cmd)))
         lf.flush()
+        hide_kw = ka._no_window_kwargs() if (not echo or getattr(sys, "frozen", False)) else {}
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -494,7 +495,7 @@ def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True,
             errors="replace",
             cwd=str(deploy_script.parent),
             env=env,
-            creationflags=subprocess.CREATE_NO_WINDOW if not echo else 0,
+            **hide_kw,
         )
         assert proc.stdout is not None
         try:
@@ -826,7 +827,7 @@ def _run_pipeline(cfg, extra_args=None):
             proc = subprocess.Popen(
                 prov_cmd, cwd=str(script.parent),
                 stdin=subprocess.DEVNULL, stdout=fo, stderr=subprocess.STDOUT,
-                env=env, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                env=env, **ka._no_window_kwargs())
             rc = proc.wait()
 
         stop_f = sd / "STOP"
@@ -1224,8 +1225,10 @@ def cmd_nightly(cfg):
 
 def main():
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
         try:
-            stream.reconfigure(errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"

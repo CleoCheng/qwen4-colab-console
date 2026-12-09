@@ -802,8 +802,11 @@ IS_NT = os.name == "nt"
 
 
 def _detached_popen_kwargs():
-    """返回跨平台彻底脱离父终端/父作业对象的 Popen 参数。"""
+    """返回跨平台彻底脱离父终端/父作业对象且绝对不弹出 CMD 黑窗的 Popen 参数。"""
     if IS_NT:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
         flags = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -811,6 +814,7 @@ def _detached_popen_kwargs():
         )
         return {
             "creationflags": flags,
+            "startupinfo": si,
             "close_fds": True,
         }
     return {
@@ -1590,8 +1594,10 @@ def cmd_config(cfg=None):
 
 def main():
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
         try:
-            stream.reconfigure(errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"

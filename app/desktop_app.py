@@ -38,7 +38,20 @@ from app import paths as app_paths  # noqa: E402
 from app.version import APP_NAME, APP_VERSION  # noqa: E402
 
 
+def _force_utf8_stdio() -> None:
+    """Force UTF-8 on piped stdout/stderr in frozen Windows GUI builds (prevents GBK mojibake)."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _dispatch_worker(worker: str, worker_args: list[str]) -> int:
+    _force_utf8_stdio()
     app_paths.ensure_user_data_seeded()
     bundle = app_paths.bundle_root()
     ka_code = bundle / "Qwen4保活"

@@ -51,6 +51,18 @@ KA_DIR = ka.HERE
 PROV_DIR = app_paths.provisioner_dir()
 
 
+def _decode_subprocess_output(raw: bytes) -> str:
+    """Decode subprocess bytes cleanly (UTF-8 first, graceful GBK/CP936 fallback on Windows)."""
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk", "cp936"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -972,14 +984,13 @@ class OpsController:
             cwd=str(KA_DIR),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
             env=env,
             **ka._no_window_kwargs(),
         )
-        out = ((p.stdout or "") + ("\n" + p.stderr if p.stderr else "")).strip()
+        stdout_txt = _decode_subprocess_output(p.stdout or b"")
+        stderr_txt = _decode_subprocess_output(p.stderr or b"")
+        out = (stdout_txt + ("\n" + stderr_txt if stderr_txt else "")).strip()
         return p.returncode, out
 
     def _spawn_detached_cli(self, worker: str, script: Path, args: list[str]) -> int:
