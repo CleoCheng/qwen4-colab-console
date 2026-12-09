@@ -1,0 +1,50 @@
+{
+  "_说明": "复制为 colab_config.json 后按需修改，或直接在桌面控制台「参数与调优配置」中可视化编辑。默认 gateway_enabled=false（单机直连模式，免 VPS）；如已自建 VPS 负载均衡网关，设为 true 并填入 sg_* 项即可。",
+  "session": "",
+  "colab_exe": "",
+  "colab_auth": "oauth2",
+  "provisioner_dir": "",
+  "gateway_enabled": false,
+  "sg_fixed_url": "https://your-domain.example/qwen",
+  "sg_openai_base_url": "https://your-domain.example/qwen/v1",
+  "sg_tunnel_host": "YOUR_VPS_IP",
+  "sg_tunnel_user": "colabtun",
+  "sg_tunnel_port": 18080,
+  "sg_tunnel_port_pool": "18100-18199",
+  "local_port": 18080,
+  "api_key": "",
+  "model": "Qwen4-35B-A3B-Uncensored",
+  "colab_proxy": "auto",
+  "vps_proxy_url": "",
+  "min_interval": 300,
+  "max_interval": 480,
+  "idle_restart_rounds": 3,
+  "update_repo": "CleoCheng/qwen4-colab-console",
+  "github_token": "",
+  "provision": {
+    "_说明": "gpu_rounds 控制每种 GPU 每轮连抢次数（如 G4=1, H100=0 表示仅抢 96GB G4）。",
+    "gpus": "G4, H100",
+    "gpu_rounds": {
+      "G4": 1,
+      "H100": 0
+    },
+    "session_prefix": "auto",
+    "min_timeout": 120,
+    "max_timeout": 180,
+    "max_attempts": 0,
+    "high_mem": false,
+    "auth": "oauth2",
+    "auto_deploy": true,
+    "auto_keepalive": true,
+    "sync_ccswitch": true
+  },
+  "deploy": {
+    "_说明": "96GB G4 推荐配置：q8_0 KV 显存减半支持 768K 总池 + 3x256K 槽 + safe_kv_pool 防溢出。",
+    "kv_type": "q8_0",
+    "ctx_size": 0,
+    "ctx_per_slot": 262144,
+    "parallel": 3,
+    "safe_kv_pool": true,
+    "codex_auto_compact_limit": 131072
+  }
+}

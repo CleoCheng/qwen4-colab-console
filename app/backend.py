@@ -1,0 +1,1058 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Core business state aggregator, background poller, update manager, and
+action dispatcher for the Qwen4 GPU Operations Desktop Console.
+
+Design invariants:
+1. All remote I/O (gateway HTTP, Colab CLI / Jupyter REST, GitHub Releases)
+   runs in background daemon threads; UI snapshots return in <5ms.
+2. Every background action spawns fully detached worker processes (with
+   CREATE_NO_WINDOW on Windows) so closing the desktop UI NEVER affects live
+   keepalive, provisioning, deployment, or Colab instances.
+3. Optional load balancing (`gateway_enabled`): works equally well in
+   multi-node VPS gateway mode AND standalone direct mode (no VPS required).
+4. Pure Python 3 stdlib — works identically from source checkout and inside a
+   PyInstaller-packaged Windows executable.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from app import paths as app_paths
+from app.updater import UpdateManager
+from app.version import APP_VERSION, DEFAULT_UPDATE_REPO
+
+APP_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = app_paths.bundle_root()
+app_paths.ensure_user_data_seeded()
+
+KA_CODE_DIR = PROJECT_ROOT / "Qwen4保活"
+if not KA_CODE_DIR.exists():
+    KA_CODE_DIR = PROJECT_ROOT / "keepalive"
+if str(KA_CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(KA_CODE_DIR))
+
+import colab_keepalive as ka  # noqa: E402
+import colab_provision as pv  # noqa: E402
+
+KA_DIR = ka.HERE
+PROV_DIR = app_paths.provisioner_dir()
+
+
+def _now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _read_tail_lines(path: Path, max_lines: int = 80, fmt_provision: bool = False) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    tail = raw[-max_lines:]
+    if fmt_provision:
+        return [pv._format_log_line(line) for line in tail]
+    return tail
+
+
+def _read_json_safe(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _http_get_json_direct(url: str, api_key: str = "", timeout: float = 8.0) -> tuple[int, Any]:
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(body)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
+    except Exception as exc:
+        return 0, f"{type(exc).__name__}: {exc}"
+
+
+def _parse_vram_used_from_text(vram_text: str) -> Optional[float]:
+    lines = str(vram_text or "").splitlines()
+    for ln in lines[1:]:
+        parts = [x.strip() for x in ln.split(",")]
+        if len(parts) >= 2 and "MiB" in parts[1]:
+            try:
+                return round(float(parts[1].split()[0]) / 1024.0, 1)
+            except ValueError:
+                pass
+    return None
+
+
+def _build_standalone_node(
+    cfg: dict[str, Any],
+    deploy_res: Optional[dict[str, Any]],
+    deploy_path: Path,
+    sessions: list[dict[str, str]],
+) -> Optional[dict[str, Any]]:
+    """Synthesize a rich node object for Standalone Mode (gateway_enabled=False)."""
+    if not deploy_res and not sessions:
+        return None
+
+    dep = deploy_res or {}
+    hw_raw = dep.get("hardware") if isinstance(dep.get("hardware"), dict) else {}
+    s0 = sessions[0] if sessions else {}
+    cf_url = str(dep.get("cloudflare_url") or dep.get("public_url") or "").strip().rstrip("/")
+    openai_url = str(dep.get("openai_base_url") or (f"{cf_url}/v1" if cf_url else "")).strip()
+    anth_url = str(dep.get("anthropic_base_url") or cf_url).strip()
+    api_key = str(dep.get("api_key") or cfg.get("api_key") or "").strip()
+    model_name = str(dep.get("model_alias") or cfg.get("model") or "Qwen4-35B-A3B-Uncensored").strip()
+
+    started_at = dep.get("started_at")
+    if not started_at and deploy_path.exists():
+        try:
+            started_at = round(deploy_path.stat().st_mtime, 1)
+        except OSError:
+            started_at = None
+    now = time.time()
+    uptime_s = round(max(0.0, now - float(started_at)), 1) if started_at else 0.0
+
+    vram_used = hw_raw.get("vram_used_gib")
+    if vram_used is None:
+        vram_used = _parse_vram_used_from_text(str(dep.get("vram_after_load") or ""))
+
+    hw = {
+        "gpu_name": hw_raw.get("gpu_name") or (f"Colab {s0['hardware']}" if s0.get("hardware") else ""),
+        "instance_type": hw_raw.get("instance_type") or (f"Colab {s0['hardware']}" if s0.get("hardware") else "Colab GPU"),
+        "vram_total_gib": hw_raw.get("vram_total_gib") or hw_raw.get("vram_gib"),
+        "vram_used_gib": vram_used,
+        "gpu_util_pct": hw_raw.get("gpu_util_pct"),
+        "cpu_model": hw_raw.get("cpu_model") or "",
+        "cpu_cores": hw_raw.get("cpu_cores"),
+        "ram_total_gib": hw_raw.get("ram_total_gib") or hw_raw.get("sys_ram_gib"),
+        "ram_used_gib": hw_raw.get("ram_used_gib"),
+        "disk_total_gib": hw_raw.get("disk_total_gib"),
+        "disk_free_gib": hw_raw.get("disk_free_gib"),
+        "hostname": hw_raw.get("hostname") or "",
+        "endpoint": hw_raw.get("endpoint") or s0.get("endpoint") or "",
+        "driver_version": hw_raw.get("driver_version") or "",
+    }
+    rt = {
+        "quant": dep.get("quant") or "",
+        "ctx_size": dep.get("ctx_size") or 0,
+        "ctx_per_slot": dep.get("ctx_per_slot") or 0,
+        "kv_type": dep.get("kv_type") or "",
+        "parallel": dep.get("parallel") or 0,
+        "mtp_enabled": dep.get("mtp_enabled"),
+        "vision_enabled": dep.get("vision_enabled"),
+        "cloudflare_url": cf_url,
+        "label": s0.get("name") or cfg.get("session") or "standalone-node",
+        "session": s0.get("name") or cfg.get("session") or "",
+    }
+    healthy = bool(sessions) and bool(cf_url or deploy_res)
+    slots_total = int(dep.get("parallel") or 0)
+    node_id = f"standalone:{s0.get('name') or cfg.get('session') or 'local'}"
+    return {
+        "id": node_id,
+        "source": "standalone",
+        "healthy": healthy,
+        "backend_kind": "llama-server" if deploy_res else "colab-vm",
+        "models": [model_name] if deploy_res else [],
+        "inflight": 0,
+        "slots_busy": 0,
+        "slots_total": slots_total,
+        "capacity": max(1, slots_total),
+        "load_ratio": 0.0,
+        "latency_ms": 0.0,
+        "total_requests": 0,
+        "total_errors": 0,
+        "started_at": started_at,
+        "uptime_s": uptime_s,
+        "uptime_source": "started_at" if started_at else "unknown",
+        "hardware": hw,
+        "runtime": rt,
+        "access": {
+            "openai_base_url": openai_url,
+            "anthropic_base_url": anth_url,
+            "direct_openai_url": openai_url,
+            "direct_anthropic_url": anth_url,
+            "api_key": api_key,
+            "model": model_name,
+        },
+        "last_error": "" if healthy else ("实例在线但尚未部署模型" if sessions else "当前无活跃实例"),
+    }
+
+
+class OpsController:
+    """Thread-safe controller owning cached live snapshots, updater, and safe business actions."""
+
+    def __init__(
+        self,
+        *,
+        start_pollers: bool = True,
+        on_request_exit: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._remote_wakeup = threading.Event()
+        self._action_lock = threading.Lock()
+        self._action_history: list[dict[str, Any]] = []
+        self.updater = UpdateManager(on_request_exit=on_request_exit)
+
+        self._gateway_cache: dict[str, Any] = {
+            "ok": False,
+            "gateway_enabled": True,
+            "mode": "gateway",
+            "url": "",
+            "openai_base_url": "",
+            "anthropic_base_url": "",
+            "status": "loading",
+            "uptime_s": 0,
+            "discovery_mode": "",
+            "healthy_nodes": 0,
+            "total_discovered_nodes": 0,
+            "models": {},
+            "routing_stats": {},
+            "nodes": [],
+            "slots_by_node": {},
+            "error": "",
+            "updated_at": "",
+        }
+        self._colab_cache: dict[str, Any] = {
+            "sessions": [],
+            "kernel_state": "LOADING",
+            "kernel_detail": "正在查询远端 Colab 状态...",
+            "conns": None,
+            "session_name": "",
+            "updated_at": "",
+            "error": "",
+        }
+        self._watchdog_cache: dict[str, Any] = {
+            "installed": False,
+            "summary": "检测中...",
+            "ts": 0.0,
+        }
+        self._deploy_proc_pid: Optional[int] = None
+
+        self._threads: list[threading.Thread] = []
+        if start_pollers:
+            self.start_pollers()
+
+    def start_pollers(self) -> None:
+        if self._threads:
+            return
+        t_gw = threading.Thread(target=self._gateway_poll_loop, name="ops-gw-poll", daemon=True)
+        t_cb = threading.Thread(target=self._colab_poll_loop, name="ops-colab-poll", daemon=True)
+        self._threads = [t_gw, t_cb]
+        t_gw.start()
+        t_cb.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._remote_wakeup.set()
+
+    def trigger_remote_refresh(self) -> None:
+        self._remote_wakeup.set()
+
+    def _record_event(self, action: str, ok: bool, message: str) -> dict[str, Any]:
+        entry = {
+            "time": _now_iso(),
+            "action": action,
+            "ok": ok,
+            "message": message,
+        }
+        with self._lock:
+            self._action_history.append(entry)
+            self._action_history = self._action_history[-30:]
+        return entry
+
+    # ---------- Background Pollers ----------
+
+    def _poll_gateway_once(self) -> None:
+        cfg = ka.load_config()
+        gw_enabled = bool(cfg.get("gateway_enabled", True))
+        if not gw_enabled:
+            snap = {
+                "ok": True,
+                "gateway_enabled": False,
+                "mode": "standalone",
+                "url": "",
+                "openai_base_url": "",
+                "anthropic_base_url": "",
+                "status": "standalone",
+                "uptime_s": 0,
+                "discovery_mode": "standalone",
+                "healthy_nodes": 0,
+                "total_discovered_nodes": 0,
+                "models": {},
+                "routing_stats": {},
+                "nodes": [],
+                "slots_by_node": {},
+                "error": "",
+                "updated_at": _now_iso(),
+            }
+            with self._lock:
+                self._gateway_cache = snap
+            return
+
+        gw_url = pv._sg_fixed_url(cfg)
+        if not gw_url:
+            snap = {
+                "ok": False,
+                "gateway_enabled": True,
+                "mode": "gateway",
+                "url": "",
+                "openai_base_url": "",
+                "anthropic_base_url": "",
+                "status": "unconfigured",
+                "uptime_s": 0,
+                "discovery_mode": "",
+                "healthy_nodes": 0,
+                "total_discovered_nodes": 0,
+                "models": {},
+                "routing_stats": {},
+                "nodes": [],
+                "slots_by_node": {},
+                "error": "尚未配置网关地址 sg_fixed_url（可在配置页填写，或关闭负载均衡切换为单机直连模式）",
+                "updated_at": _now_iso(),
+            }
+            with self._lock:
+                self._gateway_cache = snap
+            return
+
+        api_key = str(cfg.get("api_key") or "")
+        st, data = _http_get_json_direct(f"{gw_url}/_gateway/status", api_key=api_key, timeout=6.0)
+        slots_by_node: dict[str, list[dict[str, Any]]] = {}
+        if st == 200 and isinstance(data, dict):
+            st_s, sdata = _http_get_json_direct(f"{gw_url}/slots", api_key=api_key, timeout=6.0)
+            if st_s == 200 and isinstance(sdata, list):
+                for item in sdata:
+                    if isinstance(item, dict):
+                        nid = str(item.get("node") or item.get("node_id") or "")
+                        slist = item.get("slots") or []
+                        if nid and isinstance(slist, list):
+                            slots_by_node[nid] = [
+                                {
+                                    "id": s.get("id"),
+                                    "busy": bool(s.get("is_processing")),
+                                    "n_ctx": s.get("n_ctx", 0),
+                                    "id_task": s.get("id_task"),
+                                }
+                                for s in slist
+                                if isinstance(s, dict)
+                            ]
+            snap = {
+                "ok": True,
+                "gateway_enabled": True,
+                "mode": "gateway",
+                "url": gw_url,
+                "openai_base_url": f"{gw_url}/v1",
+                "anthropic_base_url": gw_url,
+                "status": data.get("status", "ok"),
+                "uptime_s": data.get("uptime_s", 0),
+                "discovery_mode": data.get("discovery_mode", ""),
+                "healthy_nodes": int(data.get("healthy_nodes") or 0),
+                "total_discovered_nodes": int(data.get("total_discovered_nodes") or 0),
+                "models": data.get("models") or {},
+                "routing_stats": data.get("routing_stats") or {},
+                "nodes": data.get("nodes") or [],
+                "slots_by_node": slots_by_node,
+                "error": "",
+                "updated_at": _now_iso(),
+            }
+        else:
+            snap = {
+                "ok": False,
+                "gateway_enabled": True,
+                "mode": "gateway",
+                "url": gw_url,
+                "openai_base_url": f"{gw_url}/v1",
+                "anthropic_base_url": gw_url,
+                "status": "unreachable",
+                "uptime_s": 0,
+                "discovery_mode": "",
+                "healthy_nodes": 0,
+                "total_discovered_nodes": 0,
+                "models": {},
+                "routing_stats": {},
+                "nodes": [],
+                "slots_by_node": {},
+                "error": f"HTTP {st}: {str(data)[:160]}",
+                "updated_at": _now_iso(),
+            }
+        with self._lock:
+            self._gateway_cache = snap
+
+    def _poll_colab_once(self) -> None:
+        cfg = ka.load_config()
+        sid = ka.stream_pid()
+        sessions_list: list[dict[str, str]] = []
+        sess_err = ""
+        try:
+            active = ka.list_sessions(cfg)
+            if active is None:
+                sess_err = "查询 Colab 会话列表失败（请检查代理或 colab 登录状态）"
+            else:
+                for name, hw, ep in active:
+                    sessions_list.append({"name": name, "hardware": hw, "endpoint": ep})
+        except Exception as exc:
+            sess_err = f"{type(exc).__name__}: {exc}"
+
+        k_state = "NONE"
+        k_detail = "当前账号无活跃 Colab 实例"
+        conns = None
+        if sessions_list:
+            try:
+                k_state, k_detail = ka.get_status_follow(cfg, force_remote=(sid is None))
+                conns = ka._extract_remote_conns(k_detail)
+            except Exception as exc:
+                k_state = "ERR"
+                k_detail = f"{type(exc).__name__}: {exc}"
+        elif sess_err:
+            k_state = "ERR"
+            k_detail = sess_err
+
+        with self._lock:
+            self._colab_cache = {
+                "sessions": sessions_list,
+                "kernel_state": k_state,
+                "kernel_detail": k_detail,
+                "conns": conns,
+                "session_name": cfg.get("session", ""),
+                "proxy_desc": cfg.get("proxy_desc", "?"),
+                "updated_at": _now_iso(),
+                "error": sess_err,
+            }
+
+    def _gateway_poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._poll_gateway_once()
+            except Exception:
+                pass
+            self._stop_event.wait(3.0)
+
+    def _colab_poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._remote_wakeup.clear()
+            try:
+                self._poll_colab_once()
+            except Exception:
+                pass
+            self._remote_wakeup.wait(25.0)
+
+    # ---------- Snapshot & Workflow Derivation ----------
+
+    def _get_watchdog_info(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if (now - self._watchdog_cache.get("ts", 0.0)) < 30.0:
+                return {
+                    "installed": self._watchdog_cache["installed"],
+                    "summary": self._watchdog_cache["summary"],
+                }
+        installed, summary = ka._watchdog_status()
+        with self._lock:
+            self._watchdog_cache = {"installed": installed, "summary": summary, "ts": now}
+        return {"installed": installed, "summary": summary}
+
+    def _is_manual_deploy_running(self) -> bool:
+        with self._lock:
+            dpid = self._deploy_proc_pid
+        if dpid and ka.pid_running(dpid):
+            return True
+        with self._lock:
+            self._deploy_proc_pid = None
+        return False
+
+    def _compute_workflow_stages(
+        self,
+        *,
+        gateway_enabled: bool,
+        prov_running: bool,
+        pipeline_phase: str,
+        manual_deploying: bool,
+        has_active_session: bool,
+        deploy_result: Optional[dict[str, Any]],
+        gw_healthy_nodes: int,
+        ka_running: bool,
+        ka_manual_stop: bool,
+        kernel_state: str,
+    ) -> list[dict[str, str]]:
+        # Stage 1: Provision GPU
+        if prov_running or pipeline_phase == "provisioning":
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": "正在轮询分配空闲 GPU..."}
+        elif has_active_session:
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": "已获取活跃 Colab GPU 实例"}
+        elif pipeline_phase == "failed":
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": "上次抢占异常退出"}
+        else:
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "idle", "detail": "待命（点击「启动全自动抢占」）"}
+
+        # Stage 2: Deploy model
+        if manual_deploying or pipeline_phase == "deploying":
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "running", "detail": "正在部署 llama-server (768K q8_0)..."}
+        elif pipeline_phase == "deploy_failed":
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "error", "detail": "部署失败，请查看部署日志"}
+        elif has_active_session and (pipeline_phase == "done" or deploy_result):
+            q = (deploy_result or {}).get("quant") or "Q8_0"
+            ctx = (deploy_result or {}).get("ctx_size") or 0
+            par = (deploy_result or {}).get("parallel") or 0
+            detail = f"{q} · {ctx // 1024}K · {par}槽" if ctx else "模型服务已部署"
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "done", "detail": detail}
+        elif has_active_session:
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "warn", "detail": "实例在线但待部署模型"}
+        else:
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "idle", "detail": "抢占成功后自动触发"}
+
+        # Stage 3: Gateway pool OR Standalone Cloudflare tunnel
+        if gateway_enabled:
+            if gw_healthy_nodes >= 2:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "done", "detail": f"多节点集群在线 ({gw_healthy_nodes} 台健康)"}
+            elif gw_healthy_nodes == 1:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "done", "detail": "单节点健康服务中 (1 台在线)"}
+            else:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "warn", "detail": "当前网关无健康后端节点"}
+        else:
+            pub_url = (deploy_result or {}).get("cloudflare_url") or (deploy_result or {}).get("public_url") or ""
+            if has_active_session and pub_url:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "done", "detail": "Cloudflare 隧道已就绪，节点卡片可复制 API"}
+            elif has_active_session:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "warn", "detail": "等待部署生成公网 API 地址"}
+            else:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "idle", "detail": "已关闭 VPS 负载均衡，部署后直出 API"}
+
+        # Stage 4: Keepalive
+        if ka_manual_stop:
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "warn", "detail": "已手动停止（守护暂停）"}
+        elif ka_running and has_active_session and kernel_state == "BUSY":
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "done", "detail": "内核 BUSY · 自动守护运行中"}
+        elif ka_running:
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "running", "detail": "保活巡检待命，等待实例上线"}
+        else:
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "idle", "detail": "保活未运行"}
+
+        return [s1, s2, s3, s4]
+
+    def get_snapshot(self) -> dict[str, Any]:
+        raw_cfg = _read_json_safe(ka.CONFIG_FILE) or {}
+        cfg = ka.load_config()
+        gw_enabled = bool(cfg.get("gateway_enabled", True))
+        sd = pv.state_dir(cfg)
+
+        ka_pid = ka.get_pid()
+        ka_stream_pid = ka.stream_pid()
+        ka_stop = ka.STOP_FILE.exists()
+        watchdog = self._get_watchdog_info()
+
+        prov_pid = pv.provisioner_pid(cfg)
+        wrap_pid = pv.wrapper_pid()
+        manual_deploying = self._is_manual_deploy_running()
+        pipeline_st = _read_json_safe(sd / "pipeline_status.json") or {}
+        prov_st = _read_json_safe(sd / "status.json") or {}
+        deploy_path = sd / "deploy_result.json"
+        deploy_res = _read_json_safe(deploy_path)
+        gpu_cache = _read_json_safe(ka.GPU_CACHE) or {}
+
+        with self._lock:
+            gw_snap = copy.deepcopy(self._gateway_cache)
+            cb_snap = copy.deepcopy(self._colab_cache)
+            history = list(self._action_history)
+
+        api_key = str(cfg.get("api_key") or (deploy_res or {}).get("api_key") or "").strip()
+        model_default = str(cfg.get("model") or (deploy_res or {}).get("model_alias") or "Qwen4-35B-A3B-Uncensored")
+
+        # Synthesize standalone node OR attach per-node copyable API access details
+        if not gw_enabled:
+            gw_snap["gateway_enabled"] = False
+            gw_snap["mode"] = "standalone"
+            gw_snap["ok"] = True
+            gw_snap["status"] = "standalone"
+            standalone_node = _build_standalone_node(cfg, deploy_res, deploy_path, cb_snap.get("sessions") or [])
+            if standalone_node:
+                gw_snap["nodes"] = [standalone_node]
+                gw_snap["healthy_nodes"] = 1 if standalone_node["healthy"] else 0
+                gw_snap["total_discovered_nodes"] = 1
+                acc = standalone_node["access"]
+                gw_snap["url"] = acc.get("anthropic_base_url") or ""
+                gw_snap["openai_base_url"] = acc.get("openai_base_url") or ""
+                gw_snap["anthropic_base_url"] = acc.get("anthropic_base_url") or ""
+                if standalone_node["models"]:
+                    gw_snap["models"] = {standalone_node["models"][0]: [standalone_node["id"]]}
+            else:
+                gw_snap["nodes"] = []
+                gw_snap["healthy_nodes"] = 0
+                gw_snap["total_discovered_nodes"] = 0
+                gw_snap["url"] = ""
+                gw_snap["openai_base_url"] = ""
+                gw_snap["anthropic_base_url"] = ""
+        else:
+            gw_snap["gateway_enabled"] = True
+            gw_snap["mode"] = "gateway"
+            gw_url = gw_snap.get("url") or pv._sg_fixed_url(cfg)
+            gw_openai = gw_snap.get("openai_base_url") or (f"{gw_url}/v1" if gw_url else "")
+            gw_anth = gw_snap.get("anthropic_base_url") or gw_url
+            for n in gw_snap.get("nodes") or []:
+                rt = n.get("runtime") if isinstance(n.get("runtime"), dict) else {}
+                cf_url = str(rt.get("cloudflare_url") or "").strip().rstrip("/")
+                node_models = n.get("models") or []
+                n["access"] = {
+                    "openai_base_url": gw_openai,
+                    "anthropic_base_url": gw_anth,
+                    "direct_openai_url": f"{cf_url}/v1" if cf_url else "",
+                    "direct_anthropic_url": cf_url,
+                    "api_key": api_key,
+                    "model": node_models[0] if node_models else model_default,
+                }
+
+        # Compute total slots across all healthy nodes
+        total_slots = 0
+        busy_slots = 0
+        total_inflight = 0
+        for n in gw_snap.get("nodes") or []:
+            if n.get("healthy"):
+                total_slots += int(n.get("slots_total") or 0)
+                busy_slots += int(n.get("slots_busy") or 0)
+                total_inflight += int(n.get("inflight") or 0)
+
+        pipeline_phase = str(pipeline_st.get("phase") or "")
+        if prov_pid and not pipeline_phase:
+            pipeline_phase = "provisioning"
+        if manual_deploying:
+            pipeline_phase = "deploying"
+
+        has_active_session = len(cb_snap.get("sessions") or []) > 0
+        stages = self._compute_workflow_stages(
+            gateway_enabled=gw_enabled,
+            prov_running=bool(prov_pid or wrap_pid),
+            pipeline_phase=pipeline_phase,
+            manual_deploying=manual_deploying,
+            has_active_session=has_active_session,
+            deploy_result=deploy_res,
+            gw_healthy_nodes=int(gw_snap.get("healthy_nodes") or 0),
+            ka_running=bool(ka_pid),
+            ka_manual_stop=ka_stop,
+            kernel_state=str(cb_snap.get("kernel_state") or ""),
+        )
+
+        recommended_log = "keepalive"
+        if manual_deploying or pipeline_phase == "deploying":
+            recommended_log = "deploy"
+        elif prov_pid or wrap_pid or pipeline_phase == "provisioning":
+            recommended_log = "provisioner"
+
+        if recommended_log == "deploy":
+            activity_lines = _read_tail_lines(sd / "deploy.log", 20)
+        elif recommended_log == "provisioner":
+            lf = sd / ("provisioner.log" if (sd / "provisioner.log").exists() else "provisioner.out.log")
+            activity_lines = _read_tail_lines(lf, 20, fmt_provision=True)
+        else:
+            activity_lines = _read_tail_lines(ka.LOG_FILE, 20)
+
+        return {
+            "timestamp": _now_iso(),
+            "app_version": APP_VERSION,
+            "is_frozen": app_paths.is_frozen(),
+            "data_dir": str(app_paths.data_root()),
+            "update_repo": str(raw_cfg.get("update_repo") or DEFAULT_UPDATE_REPO),
+            "update_status": self.updater.get_status(),
+            "mode": "gateway" if gw_enabled else "standalone",
+            "gateway_enabled": gw_enabled,
+            "workflow": {
+                "stages": stages,
+                "phase": pipeline_phase or ("running" if has_active_session else "idle"),
+                "recommended_log": recommended_log,
+                "activity_lines": activity_lines,
+            },
+            "gateway": {
+                **gw_snap,
+                "api_key": api_key,
+                "model": model_default,
+                "total_slots": total_slots,
+                "busy_slots": busy_slots,
+                "free_slots": max(0, total_slots - busy_slots),
+                "total_inflight": total_inflight,
+            },
+            "colab": {
+                **cb_snap,
+                "gpu_supported": gpu_cache.get("supported") or [],
+                "gpu_resolved": gpu_cache.get("resolved") or {},
+            },
+            "keepalive": {
+                "running": bool(ka_pid),
+                "pid": ka_pid,
+                "stream_running": bool(ka_stream_pid),
+                "stream_pid": ka_stream_pid,
+                "manual_stopped": ka_stop,
+                "watchdog": watchdog,
+                "interval": f"{cfg['min_interval']}-{cfg['max_interval']}s",
+                "idle_restart_rounds": cfg.get("idle_restart_rounds", 3),
+                "proxy_desc": cfg.get("proxy_desc", "?"),
+            },
+            "provision": {
+                "running": bool(prov_pid or wrap_pid),
+                "provisioner_pid": prov_pid,
+                "wrapper_pid": wrap_pid,
+                "manual_deploying": manual_deploying,
+                "pipeline": pipeline_st,
+                "status": {
+                    "state": prov_st.get("state", ""),
+                    "attempt": prov_st.get("attempt", 0),
+                    "last_event": pv._format_log_line(str(prov_st.get("last_event") or "")),
+                    "gpu_schedule": prov_st.get("gpu_schedule") or prov_st.get("target_gpus") or [],
+                    "updated_at": prov_st.get("updated_at", ""),
+                },
+                "deploy_result": {
+                    "quant": (deploy_res or {}).get("quant"),
+                    "ctx_size": (deploy_res or {}).get("ctx_size"),
+                    "ctx_per_slot": (deploy_res or {}).get("ctx_per_slot"),
+                    "parallel": (deploy_res or {}).get("parallel"),
+                    "kv_type": (deploy_res or {}).get("kv_type"),
+                    "vision_enabled": (deploy_res or {}).get("vision_enabled"),
+                    "mtp_enabled": (deploy_res or {}).get("mtp_enabled"),
+                    "model_alias": (deploy_res or {}).get("model_alias"),
+                    "cloudflare_url": (deploy_res or {}).get("cloudflare_url"),
+                } if deploy_res else None,
+            },
+            "recent_events": history[-12:],
+        }
+
+    def get_logs(self, source: str, lines: int = 120) -> dict[str, Any]:
+        cfg = ka.load_config()
+        sd = pv.state_dir(cfg)
+        lines = max(10, min(500, int(lines)))
+        mapping: dict[str, tuple[Path, bool, str]] = {
+            "provisioner": (
+                sd / ("provisioner.log" if (sd / "provisioner.log").exists() else "provisioner.out.log"),
+                True,
+                "抢占引擎日志 (provisioner.log)",
+            ),
+            "pipeline": (pv.WRAPPER_LOG, False, "流水线调度日志 (colab_provision.log)"),
+            "deploy": (sd / "deploy.log", False, "模型无头部署日志 (deploy.log)"),
+            "keepalive": (ka.LOG_FILE, False, "保活心跳日志 (colab_keepalive.log)"),
+            "stream": (ka.STREAM_LOG, False, "保活流错误日志 (colab_stream.log)"),
+        }
+        path, fmt_p, label = mapping.get(source, mapping["keepalive"])
+        content = _read_tail_lines(path, lines, fmt_provision=fmt_p)
+        mtime = ""
+        if path.exists():
+            try:
+                mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            except OSError:
+                pass
+        return {
+            "source": source,
+            "label": label,
+            "path": str(path),
+            "exists": path.exists(),
+            "updated_at": mtime,
+            "lines": content,
+        }
+
+    # ---------- Config Management ----------
+
+    def get_config(self) -> dict[str, Any]:
+        raw = _read_json_safe(ka.CONFIG_FILE) or {}
+        eff = ka.load_config()
+        prov = raw.get("provision") if isinstance(raw.get("provision"), dict) else {}
+        dep = raw.get("deploy") if isinstance(raw.get("deploy"), dict) else {}
+        gpu_rounds = prov.get("gpu_rounds") if isinstance(prov.get("gpu_rounds"), dict) else {}
+        return {
+            "session": str(raw.get("session") or ""),
+            "colab_exe": str(raw.get("colab_exe") or ""),
+            "colab_auth": str(raw.get("colab_auth") or "oauth2"),
+            "colab_proxy": str(raw.get("colab_proxy", "auto")),
+            "vps_proxy_url": str(raw.get("vps_proxy_url") or ""),
+            "gateway_enabled": bool(eff.get("gateway_enabled", False)),
+            "sg_fixed_url": str(raw.get("sg_fixed_url") or ""),
+            "sg_openai_base_url": str(raw.get("sg_openai_base_url") or ""),
+            "sg_tunnel_host": str(raw.get("sg_tunnel_host") or ""),
+            "sg_tunnel_user": str(raw.get("sg_tunnel_user") or "colabtun"),
+            "sg_tunnel_port": int(raw.get("sg_tunnel_port") or 18080),
+            "sg_tunnel_port_pool": str(raw.get("sg_tunnel_port_pool") or "18100-18199"),
+            "api_key": str(raw.get("api_key") or ""),
+            "model": str(raw.get("model") or "Qwen4-35B-A3B-Uncensored"),
+            "min_interval": int(raw.get("min_interval") or 300),
+            "max_interval": int(raw.get("max_interval") or 480),
+            "idle_restart_rounds": int(raw.get("idle_restart_rounds", 3)),
+            "update_repo": str(raw.get("update_repo") or DEFAULT_UPDATE_REPO),
+            "github_token": str(raw.get("github_token") or ""),
+            "provision": {
+                "gpus": str(prov.get("gpus") or "G4,H100"),
+                "g4_rounds": int(gpu_rounds.get("G4", 1)),
+                "h100_rounds": int(gpu_rounds.get("H100", 0)),
+                "min_timeout": int(prov.get("min_timeout") or 120),
+                "max_timeout": int(prov.get("max_timeout") or 180),
+                "auto_deploy": bool(prov.get("auto_deploy", True)),
+                "auto_keepalive": bool(prov.get("auto_keepalive", True)),
+                "sync_ccswitch": bool(prov.get("sync_ccswitch", True)),
+            },
+            "deploy": {
+                "kv_type": str(dep.get("kv_type") or "q8_0"),
+                "ctx_size": int(dep.get("ctx_size") or 0),
+                "ctx_per_slot": int(dep.get("ctx_per_slot") or 262144),
+                "parallel": int(dep.get("parallel") or 3),
+                "safe_kv_pool": bool(dep.get("safe_kv_pool", True)),
+                "codex_auto_compact_limit": int(dep.get("codex_auto_compact_limit") or 131072),
+            },
+            "config_path": str(ka.CONFIG_FILE),
+            "data_dir": str(app_paths.data_root()),
+            "keys_dir": str(Path(eff["provisioner_dir"]) / "keys"),
+        }
+
+    def save_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid configuration payload")
+        raw = _read_json_safe(ka.CONFIG_FILE) or {}
+
+        if "gateway_enabled" in payload:
+            raw["gateway_enabled"] = bool(payload["gateway_enabled"])
+
+        for str_key in (
+            "session", "colab_exe", "colab_auth", "colab_proxy", "vps_proxy_url",
+            "sg_fixed_url", "sg_openai_base_url", "sg_tunnel_host",
+            "sg_tunnel_user", "sg_tunnel_port_pool", "api_key", "model",
+            "update_repo", "github_token",
+        ):
+            if str_key in payload and payload[str_key] is not None:
+                raw[str_key] = str(payload[str_key]).strip()
+
+        if raw.get("sg_fixed_url") and not raw.get("sg_openai_base_url"):
+            raw["sg_openai_base_url"] = raw["sg_fixed_url"].rstrip("/") + "/v1"
+
+        for int_key, lo, hi in (
+            ("sg_tunnel_port", 1, 65535),
+            ("min_interval", 60, 3600),
+            ("max_interval", 60, 3600),
+            ("idle_restart_rounds", 0, 20),
+        ):
+            if int_key in payload and payload[int_key] is not None:
+                val = int(payload[int_key])
+                if not (lo <= val <= hi):
+                    raise ValueError(f"{int_key} 超出允许范围 [{lo}, {hi}]")
+                raw[int_key] = val
+
+        if int(raw.get("max_interval", 480)) < int(raw.get("min_interval", 300)):
+            raw["min_interval"], raw["max_interval"] = raw["max_interval"], raw["min_interval"]
+
+        if isinstance(payload.get("provision"), dict):
+            p_in = payload["provision"]
+            p_cur = raw.get("provision") if isinstance(raw.get("provision"), dict) else {}
+            if "gpus" in p_in:
+                p_cur["gpus"] = str(p_in["gpus"]).strip() or "G4"
+            rounds = p_cur.get("gpu_rounds") if isinstance(p_cur.get("gpu_rounds"), dict) else {}
+            if "g4_rounds" in p_in:
+                rounds["G4"] = max(0, int(p_in["g4_rounds"]))
+            if "h100_rounds" in p_in:
+                rounds["H100"] = max(0, int(p_in["h100_rounds"]))
+            p_cur["gpu_rounds"] = rounds
+            for k in ("min_timeout", "max_timeout"):
+                if k in p_in:
+                    p_cur[k] = max(30, min(600, int(p_in[k])))
+            for k in ("auto_deploy", "auto_keepalive", "sync_ccswitch"):
+                if k in p_in:
+                    p_cur[k] = bool(p_in[k])
+            raw["provision"] = p_cur
+
+        if isinstance(payload.get("deploy"), dict):
+            d_in = payload["deploy"]
+            d_cur = raw.get("deploy") if isinstance(raw.get("deploy"), dict) else {}
+            if "kv_type" in d_in:
+                kv = str(d_in["kv_type"]).strip()
+                if kv not in ("auto", "q8_0", "f16", "bf16"):
+                    raise ValueError("kv_type 仅支持 auto / q8_0 / f16 / bf16")
+                d_cur["kv_type"] = kv
+            for k, lo, hi in (
+                ("ctx_size", 0, 2097152),
+                ("ctx_per_slot", 0, 1048576),
+                ("parallel", 1, 16),
+                ("codex_auto_compact_limit", 16384, 524288),
+            ):
+                if k in d_in:
+                    val = int(d_in[k])
+                    if not (lo <= val <= hi):
+                        raise ValueError(f"deploy.{k} 超出范围 [{lo}, {hi}]")
+                    d_cur[k] = val
+            if "safe_kv_pool" in d_in:
+                d_cur["safe_kv_pool"] = bool(d_in["safe_kv_pool"])
+            raw["deploy"] = d_cur
+
+        ka.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ka.CONFIG_FILE.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        synced = pv.sync_provisioner_config(quiet=True)
+        if raw.get("api_key"):
+            key_file = pv.state_dir(ka.load_config()) / "fixed_api_key.txt"
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            key_file.write_text(str(raw["api_key"]).strip(), encoding="utf-8")
+        self._poll_gateway_once()
+        self._record_event("save_config", True, f"配置已保存并同步 ({', '.join(synced or ['无变更'])})")
+        self.trigger_remote_refresh()
+        return {"ok": True, "synced": synced or [], "config": self.get_config()}
+
+    # ---------- Auto-Update ----------
+
+    def _update_opts(self) -> tuple[str, str, str]:
+        raw = _read_json_safe(ka.CONFIG_FILE) or {}
+        repo = str(raw.get("update_repo") or DEFAULT_UPDATE_REPO).strip()
+        token = str(raw.get("github_token") or "").strip()
+        proxy_cfg = str(raw.get("colab_proxy") or "auto").strip()
+        proxy_url = proxy_cfg if proxy_cfg and proxy_cfg != "auto" else ""
+        return repo, token, proxy_url
+
+    def check_update(self) -> dict[str, Any]:
+        repo, token, proxy_url = self._update_opts()
+        return self.updater.check(repo, github_token=token, proxy_url=proxy_url)
+
+    def start_update_install(self) -> dict[str, Any]:
+        repo, token, proxy_url = self._update_opts()
+        return self.updater.start_install(repo, github_token=token, proxy_url=proxy_url)
+
+    def get_update_status(self) -> dict[str, Any]:
+        return self.updater.get_status()
+
+    # ---------- Detached Business Actions ----------
+
+    def _build_worker_cmd(self, worker: str, script: Path, args: list[str], *, detached: bool = False) -> list[str]:
+        if app_paths.is_frozen():
+            return [sys.executable, "--worker", worker] + list(args)
+        launcher = ka._python_launcher() if detached else sys.executable
+        return [launcher, str(script)] + list(args)
+
+    def _run_cli_capture(self, worker: str, script: Path, args: list[str], timeout: float = 90.0) -> tuple[int, str]:
+        cmd = self._build_worker_cmd(worker, script, args, detached=False)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        p = subprocess.run(
+            cmd,
+            cwd=str(KA_DIR),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            **ka._no_window_kwargs(),
+        )
+        out = ((p.stdout or "") + ("\n" + p.stderr if p.stderr else "")).strip()
+        return p.returncode, out
+
+    def _spawn_detached_cli(self, worker: str, script: Path, args: list[str]) -> int:
+        cmd = self._build_worker_cmd(worker, script, args, detached=True)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        p = subprocess.Popen(
+            cmd,
+            cwd=str(KA_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            **ka._detached_popen_kwargs(),
+        )
+        return p.pid
+
+    def run_action(self, action: str) -> dict[str, Any]:
+        with self._action_lock:
+            if action == "refresh":
+                self._poll_gateway_once()
+                self.trigger_remote_refresh()
+                ev = self._record_event(action, True, "已触发节点与远端 Colab 状态刷新")
+                return {"ok": True, "message": ev["message"]}
+
+            if action == "keepalive_start":
+                rc, out = self._run_cli_capture("keepalive", ka.SELF, ["start"], timeout=30)
+                ok = rc == 0
+                msg = out.splitlines()[0] if out else ("保活已启动" if ok else f"启动失败 (rc={rc})")
+                self._record_event(action, ok, msg)
+                self.trigger_remote_refresh()
+                return {"ok": ok, "message": msg, "detail": out}
+
+            if action == "keepalive_stop":
+                rc, out = self._run_cli_capture("keepalive", ka.SELF, ["stop"], timeout=30)
+                ok = rc == 0
+                msg = "已手动停止保活（自动守护已暂停，不会重启）" if ok else f"停止失败 (rc={rc})"
+                self._record_event(action, ok, msg)
+                return {"ok": ok, "message": msg, "detail": out}
+
+            if action == "keepalive_now":
+                pid = self._spawn_detached_cli("keepalive", ka.SELF, ["now"])
+                msg = f"已触发立即保活 + Hello 探测 (PID {pid})，请查看保活日志"
+                self._record_event(action, True, msg)
+                self.trigger_remote_refresh()
+                return {"ok": True, "message": msg}
+
+            if action == "provision_start":
+                rc, out = self._run_cli_capture("provision", pv.SELF_SCRIPT, ["start"], timeout=45)
+                ok = rc == 0
+                msg = out.splitlines()[0] if out else ("已启动全自动抢占流水线" if ok else f"启动失败 (rc={rc})")
+                self._record_event(action, ok, msg)
+                self.trigger_remote_refresh()
+                return {"ok": ok, "message": msg, "detail": out}
+
+            if action == "provision_stop":
+                rc, out = self._run_cli_capture("provision", pv.SELF_SCRIPT, ["stop"], timeout=30)
+                ok = rc == 0
+                msg = out.splitlines()[0] if out else ("已停止抢占任务" if ok else f"停止失败 (rc={rc})")
+                self._record_event(action, ok, msg)
+                return {"ok": ok, "message": msg, "detail": out}
+
+            if action == "deploy_now":
+                if self._is_manual_deploy_running():
+                    return {"ok": False, "message": "已有部署任务正在后台执行，请查看部署日志"}
+                pid = self._spawn_detached_cli("provision", pv.SELF_SCRIPT, ["deploy"])
+                with self._lock:
+                    self._deploy_proc_pid = pid
+                gw_en = bool(ka.load_config().get("gateway_enabled", True))
+                label = "一键部署并接入网关" if gw_en else "一键单机部署 (Cloudflare 直连)"
+                msg = f"已在后台启动{label} (PID {pid})，请查看部署日志"
+                self._record_event(action, True, msg)
+                return {"ok": True, "message": msg}
+
+            if action == "nightly":
+                pid = self._spawn_detached_cli("provision", pv.SELF_SCRIPT, ["nightly"])
+                msg = f"已在后台启动收工流程：归档 + 停旧实例 + 抢占新实例 (PID {pid})"
+                self._record_event(action, True, msg)
+                self.trigger_remote_refresh()
+                return {"ok": True, "message": msg}
+
+            if action == "stop_instance":
+                rc, out = self._run_cli_capture("provision", pv.SELF_SCRIPT, ["stop-instance"], timeout=100)
+                ok = rc == 0
+                msg = out.splitlines()[-1] if out else ("已停止当前 Colab 实例" if ok else f"停止实例失败 (rc={rc})")
+                self._record_event(action, ok, msg)
+                self.trigger_remote_refresh()
+                return {"ok": ok, "message": msg, "detail": out}
+
+            if action == "open_logs_dir":
+                if os.name == "nt":
+                    os.startfile(str(KA_DIR))  # type: ignore[attr-defined]
+                return {"ok": True, "message": f"已打开目录: {KA_DIR}"}
+
+            if action == "open_keys_dir":
+                kdir = Path(ka.load_config()["provisioner_dir"]) / "keys"
+                kdir.mkdir(parents=True, exist_ok=True)
+                if os.name == "nt":
+                    os.startfile(str(kdir))  # type: ignore[attr-defined]
+                return {"ok": True, "message": f"已打开密钥目录: {kdir}"}
+
+            raise ValueError(f"未知操作: {action}")

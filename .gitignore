@@ -1,0 +1,33 @@
+# Python / PyInstaller / Tests
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local user configuration, secrets, keys, and runtime state (NEVER commit!)
+**/colab_config.json
+colab-gpu-provisioner/config.json
+dreammeet-gateway/config.json
+**/fixed_api_key.txt
+**/qwen4_api_key.txt
+**/keys/
+**/state/
+*.pem
+*.key
+*_ed25519
+*_ed25519.pub
+*known_hosts*
+
+# Logs, PIDs, caches, desktop browser profile
+*.log
+*.pid
+*.STOP
+gpu_types_cache.json
+.app_profile/
+.DS_Store
+Thumbs.db

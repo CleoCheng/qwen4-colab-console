@@ -1,0 +1,2 @@
+# Optional native desktop window backend (Edge/Chrome --app fallback works even without it)
+pywebview>=5.0

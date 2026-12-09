@@ -1,0 +1,33 @@
+{
+  "_comment": "dreammeet-gateway VPS 配置文件（安装到 /etc/dreammeet-gateway/config.json）",
+  "listen_host": "127.0.0.1",
+  "listen_port": 18000,
+  "discovery_mode": "auto",
+  "legacy_ports": [
+    18080
+  ],
+  "port_pool_start": 18100,
+  "port_pool_end": 18199,
+  "static_backends": [],
+  "gateway_api_keys": [
+    "sk-qwen4-CHANGE-ME-TO-YOUR-SECRET-KEY"
+  ],
+  "backend_api_keys": [
+    "sk-qwen4-CHANGE-ME-TO-YOUR-SECRET-KEY"
+  ],
+  "status_require_auth": true,
+  "probe_interval_s": 5.0,
+  "probe_timeout_s": 2.5,
+  "unhealthy_threshold": 2,
+  "connect_timeout_s": 5.0,
+  "read_timeout_s": 600.0,
+  "max_body_bytes": 67108864,
+  "default_node_capacity": 4,
+  "affinity_ttl_s": 1800.0,
+  "affinity_max_entries": 4096,
+  "affinity_overflow_delta": 0.5,
+  "max_failover_attempts": 2,
+  "default_model": "",
+  "log_level": "INFO",
+  "meta_state_file": "/var/lib/dreammeet-gateway/node_meta.json"
+}

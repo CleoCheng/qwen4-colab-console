@@ -1,0 +1,1534 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Qwen4 / Colab 实例保活脚本
+==========================
+
+背景（来自 Antigravity 会话「Colab 实例自动重试脚本」2026-12-08 的结论）：
+  - Colab 空闲回收看的是 Jupyter 内核执行活动：内核回到 IDLE 约 25 分钟
+    实例即被回收。
+  - 经 your-domain.example / Cloudflare 隧道打到 18080 端口的 HTTP 推理请求
+    不算内核活动，只发 hello 保不住实例。
+  - 真正防回收的是 colab exec 制造内核执行活动（Antigravity 挂着的
+    tail -f 日志流就是这种机制，实例因此保持 BUSY (exec(stdin))）。
+
+每轮保活做两层：
+  1) 持久保活流（防回收，关键层；v2.4 起替代逐轮 echo 心跳）
+     空闲回收看内核执行活动：IDLE 约 25 分钟即回收，hello 不算。
+     方案 = 挂一条 colab exec --timeout 0 的 tail -F 日志流，cell 永不
+     结束 -> 内核持续 BUSY、永不空闲（Antigravity README 第 6 步同款机制，
+     实测稳定）。每轮巡检：
+       IDLE/其他 -> 挂流（PID 记 colab_stream.pid；流进程独立于本脚本，
+                    脚本重启/退出不丢；循环死了流也继续保 BUSY）；
+       BUSY      -> 我们的流活着 = 正常；死了 = 外部流（如 Antigravity
+                    的 tail -f）维持中，转 IDLE 时本脚本自动接管。
+     cell 内容可用配置 keepalive_stream_cmd 更换（默认 tail llama-server 日志）。
+     CLI quirks（实测）：BUSY 时新 exec 排队；cell 跑完后 exec 常不退出
+     （--timeout 只是空闲上限）——tail -F 永不结束，正合此性。
+  2) 模拟对话（模型保温 + 全链路验证）
+     POST <sg_openai_base_url>/chat/completions 发 "hello"（max_tokens=8），
+     验证 本机 -> your-domain.example(新加坡VPS) -> SSH 隧道 -> llama-server:18080。
+
+Colab 代理（colab_proxy —— 不开 Verge 也能连 Google）：
+  - "auto"（默认），按顺序三分支：
+      1. 系统代理存在且端口存活（Verge 系统代理模式）-> 不注入，
+         colab CLI 自会走系统代理（实测 REST 走注册表代理、
+         WS 连 runtime proxy 主机可直连）；
+      2. 直连探测 colab.research.google.com:443 通（TUN/直连路由）
+         -> 不注入；
+      3. 否则 -> 给 colab 子进程注入 HTTP_PROXY/HTTPS_PROXY =
+         vps_proxy_url（dreammeet VPS 上的 tinyproxy:3128；
+         需腾讯云轻量防火墙放行 TCP 3128）。
+  - 显式 URL（如 "http://YOUR_VPS_IP:3128"）：永远走该代理。
+  - 空串 ""：永远直连。
+  发往 your-domain.example 的 hello 始终直连（VPS 国内可直连，实测）。
+
+连接信息来源（每轮重新解析，实例重建/重新部署后自动跟随）：
+  1. 同目录 colab_config.json（可选；与 colab_provision.py 共享。键：
+     session / colab_exe / colab_auth / provisioner_dir /
+     sg_openai_base_url / api_key / model / colab_proxy / vps_proxy_url /
+     min_interval / max_interval / provision）
+  2. provisioner state/success.json      -> session 名
+  3. provisioner state/deploy_result.json -> api_key / sg_openai_base_url / model_alias
+  4. 脚本内置默认值（兜底）
+
+用法：
+  python colab_keepalive.py start    # 启动后台保活（幂等，不会多开）
+  python colab_keepalive.py stop     # 停止后台保活
+  python colab_keepalive.py status   # 进程状态 + 最近日志 + 实时 colab 状态
+  python colab_keepalive.py now      # 立即跑一轮保活（不影响循环）
+  python colab_keepalive.py loop     # 前台跑循环（调试用）
+  python colab_keepalive.py config   # 打印当前生效配置（含代理解析）
+"""
+import contextlib
+import io
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
+
+def _resolve_work_dirs():
+    if getattr(sys, "frozen", False):
+        try:
+            from app.paths import ensure_user_data_seeded, keepalive_dir, provisioner_dir
+            ensure_user_data_seeded()
+            return keepalive_dir(), provisioner_dir()
+        except Exception:
+            base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Qwen4Console"
+            return base / "keepalive", base / "provisioner"
+    env_work = (os.environ.get("QWEN4_WORK_DIR") or "").strip()
+    if env_work:
+        wd = Path(env_work).expanduser().resolve()
+        return wd, wd.parent / "colab-gpu-provisioner"
+    here = Path(__file__).resolve().parent
+    return here, here.parent / "colab-gpu-provisioner"
+
+
+HERE, PROVISIONER_DIR = _resolve_work_dirs()
+HERE.mkdir(parents=True, exist_ok=True)
+SELF = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else (HERE / "colab_keepalive.py")
+LOG_FILE = HERE / "colab_keepalive.log"
+PID_FILE = HERE / "colab_keepalive.pid"
+STREAM_PID = HERE / "colab_stream.pid"   # 持久保活流进程号（v2.4）
+STREAM_LOG = HERE / "colab_stream.log"   # 保活流 stderr 日志（v2.9 便于排查断流）
+STOP_FILE = HERE / "colab_keepalive.STOP"  # 手动停止标记（存在时自动守护不再拉起）
+CONFIG_FILE = HERE / "colab_config.json"
+GPU_CACHE = HERE / "gpu_types_cache.json"   # 抢占 start 时刷新的服务端 GPU 型号缓存
+
+WATCHDOG_TASK = "Qwen4ColabKeepaliveWatchdog"
+WATCHDOG_INTERVAL_MIN = 2
+DEF_IDLE_RESTART_ROUNDS = 3  # 挂流后连续 N 轮真实仍 IDLE 则自动 restart-kernel 自愈（0=关闭）
+
+DEFAULT_COLAB_EXE = Path.home() / ".local" / "bin" / ("colab.exe" if os.name == "nt" else "colab")
+
+DEF_SESSION = "auto-g4"
+DEF_BASE_URL = ""
+DEF_API_KEY = ""
+DEF_MODEL = "Qwen4-35B-A3B-Uncensored"
+DEF_MIN_INTERVAL = 300
+DEF_MAX_INTERVAL = 480
+DEF_VPS_PROXY = ""
+PROXY_PROBE_HOST = "colab.research.google.com"
+PROXY_PROBE_PORT = 443
+PROXY_PROBE_TIMEOUT = 4
+
+DEF_COLAB_AUTH = "oauth2"      # colab CLI --auth 方式；colab_auth 配置可换账号
+DEF_STREAM_CMD = (
+    "%%bash\n"
+    "(while true; do sleep 30; echo \"[keepalive] $(date -u +%H:%M:%S)\"; done) &\n"
+    "KA_HB=$!\n"
+    "trap \"kill $KA_HB 2>/dev/null || true\" EXIT INT TERM\n"
+    "tail -n 5 -F /content/llama-server.log\n"
+)
+                            # v2.9 持久保活流：每 30s 输出一行轻量心跳刷新 WS 帧与
+                            # Colab last_activity，防本地代理空闲踢断及远端空闲回收
+
+STATUS_TIMEOUT = 45         # colab status 本地硬超时（秒）
+STREAM_SETTLE = 8           # 挂流后静置秒数，再查状态确认内核转 BUSY
+HTTP_TIMEOUT = 90           # hello 请求超时（秒）
+
+
+def say(msg):
+    line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def probe_direct(host=PROXY_PROBE_HOST, port=PROXY_PROBE_PORT,
+                 timeout=PROXY_PROBE_TIMEOUT):
+    """直连探测（不经任何代理）：Google 443 是否可达。"""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def system_proxy_url():
+    """注册表/环境里的系统代理（Verge 系统代理模式会写入），
+    形如 http://127.0.0.1:17898；没有则返回空串。"""
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return ""
+    for k in ("https", "http"):
+        v = (proxies.get(k) or "").strip()
+        if v:
+            if not v.startswith(("http://", "https://", "socks5", "socks4")):
+                v = "http://" + v
+            return v
+    return ""
+
+
+def probe_url_proxy(url, timeout=PROXY_PROBE_TIMEOUT):
+    """TCP 连通性探测代理的 host:port（确认系统代理真的活着）。"""
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(url if "//" in url else "//" + url)
+        host = u.hostname
+        port = u.port or (443 if u.scheme == "https" else 80)
+        if not host:
+            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def resolve_proxy_env(mode, vps_proxy):
+    """返回 (proxy_env, 描述)。mode: auto / 显式URL / 空串=强制直连。
+
+    auto 三分支：系统代理(活) -> 直连(通) -> VPS 代理注入。
+    """
+    if mode == "auto":
+        sp = system_proxy_url()
+        if sp and probe_url_proxy(sp):
+            return {}, "系统代理(%s)" % sp
+        if probe_direct():
+            return {}, "直连"
+        if vps_proxy:
+            return ({"HTTP_PROXY": vps_proxy, "HTTPS_PROXY": vps_proxy},
+                    "VPS代理 " + vps_proxy)
+        return {}, "直连(系统代理/直连探测均失败，且未配置 vps_proxy_url)"
+    if mode:
+        return {"HTTP_PROXY": mode, "HTTPS_PROXY": mode}, mode
+    return {}, "直连(配置强制)"
+
+
+def load_config():
+    cfg = {}
+    try:
+        if CONFIG_FILE.exists():
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        cfg = {}
+
+    raw_prov = str(cfg.get("provisioner_dir") or "").strip()
+    if raw_prov:
+        prov_dir = Path(raw_prov).expanduser()
+        if not prov_dir.is_absolute():
+            prov_dir = (HERE / prov_dir).resolve()
+    else:
+        prov_dir = PROVISIONER_DIR
+
+    session = cfg.get("session")
+    session_src = "colab_config.json" if session else ""
+    if not session:
+        try:
+            sj = json.loads((prov_dir / "state" / "success.json")
+                            .read_text(encoding="utf-8"))
+            session = sj["session"]["name"]
+            session_src = "state/success.json"
+        except (OSError, ValueError, KeyError, TypeError):
+            session, session_src = DEF_SESSION, "内置默认"
+
+    raw_gw = cfg.get("gateway_enabled")
+    if raw_gw is None:
+        gateway_enabled = bool(str(cfg.get("sg_fixed_url") or cfg.get("sg_tunnel_host") or "").strip())
+    elif isinstance(raw_gw, bool):
+        gateway_enabled = raw_gw
+    else:
+        gateway_enabled = str(raw_gw).strip().lower() not in ("0", "false", "no", "off", "")
+
+    deploy_data = {}
+    try:
+        deploy_data = json.loads((prov_dir / "state" / "deploy_result.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(deploy_data, dict):
+            deploy_data = {}
+    except (OSError, ValueError):
+        deploy_data = {}
+
+    if gateway_enabled:
+        base = cfg.get("sg_openai_base_url") or (
+            str(cfg.get("sg_fixed_url")).rstrip("/") + "/v1" if cfg.get("sg_fixed_url") else ""
+        )
+        base = base or deploy_data.get("sg_openai_base_url") or deploy_data.get("openai_base_url") or ""
+    else:
+        # 单机直连模式：优先使用 deploy_result.json 中的 Cloudflare 公网直连地址
+        cf_url = str(deploy_data.get("cloudflare_url") or "").strip().rstrip("/")
+        base = (
+            str(deploy_data.get("openai_base_url") or "").strip()
+            or (f"{cf_url}/v1" if cf_url else "")
+            or str(cfg.get("sg_openai_base_url") or "").strip()
+        )
+    key = str(cfg.get("api_key") or deploy_data.get("api_key") or DEF_API_KEY).strip()
+    model = str(cfg.get("model") or deploy_data.get("model_alias") or DEF_MODEL).strip()
+    base = (base or DEF_BASE_URL).rstrip("/")
+
+    # v2.5: 配置里的 colab_exe 若在本机不存在（换设备拷来的旧路径），
+    # 自动回退：内置默认路径 -> PATH 里的 colab -> 裸 "colab"（运行时报错可见）
+    colab_cfg = str(cfg.get("colab_exe") or "").strip()
+    if colab_cfg and not Path(colab_cfg).exists():
+        colab_cfg = ""
+    colab_exe = (colab_cfg
+                 or (str(DEFAULT_COLAB_EXE) if DEFAULT_COLAB_EXE.exists()
+                     else (shutil.which("colab") or "colab")))
+    try:
+        mn = int(cfg.get("min_interval", DEF_MIN_INTERVAL))
+        mx = int(cfg.get("max_interval", DEF_MAX_INTERVAL))
+    except (TypeError, ValueError):
+        mn, mx = DEF_MIN_INTERVAL, DEF_MAX_INTERVAL
+    if mx < mn:
+        mn, mx = mx, mn
+
+    proxy_mode = cfg.get("colab_proxy", "auto")
+    if not isinstance(proxy_mode, str):
+        proxy_mode = "auto"
+    proxy_mode = proxy_mode.strip()
+    vps_proxy = str(cfg.get("vps_proxy_url") or DEF_VPS_PROXY).strip()
+    proxy_env, proxy_desc = resolve_proxy_env(proxy_mode, vps_proxy)
+    provision = cfg.get("provision")
+    if not isinstance(provision, dict):
+        provision = {}
+
+    try:
+        idle_restart = int(cfg.get("idle_restart_rounds", DEF_IDLE_RESTART_ROUNDS))
+    except (TypeError, ValueError):
+        idle_restart = DEF_IDLE_RESTART_ROUNDS
+    if idle_restart < 0:
+        idle_restart = 0
+
+    return {
+        "session": session,
+        "session_src": session_src,
+        "gateway_enabled": gateway_enabled,
+        "base_url": base,
+        "api_key": key,
+        "model": model,
+        "colab_exe": colab_exe,
+        "colab_auth": (str(cfg.get("colab_auth") or DEF_COLAB_AUTH).strip()
+                       or DEF_COLAB_AUTH),
+        "stream_cmd": (str(cfg.get("keepalive_stream_cmd")
+                         or DEF_STREAM_CMD)),
+        "min_interval": mn,
+        "max_interval": mx,
+        "idle_restart_rounds": idle_restart,
+        "provisioner_dir": str(prov_dir),
+        "proxy_mode": proxy_mode,
+        "vps_proxy": vps_proxy,
+        "proxy_desc": proxy_desc,
+        "proxy_env": proxy_env,
+        "provision": provision,
+    }
+
+
+def _no_window_kwargs():
+    """Windows 下彻底隐藏子进程控制台黑窗（POSIX 返回空字典）。"""
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            "startupinfo": si,
+        }
+    return {}
+
+
+def run_colab(args, cfg, stdin_text=None, timeout=STATUS_TIMEOUT):
+    """跑一条 colab CLI，返回 (returncode, 合并输出文本)。"""
+    cmd = [cfg["colab_exe"]] + base_args(cfg) + args
+    env = os.environ.copy()
+    env.update(cfg["proxy_env"])
+    kw = {"capture_output": True, "text": True, "encoding": "utf-8",
+          "errors": "replace", "timeout": timeout, "env": env}
+    kw.update(_no_window_kwargs())
+    if stdin_text is not None:
+        kw["input"] = stdin_text
+    else:
+        kw["stdin"] = subprocess.DEVNULL
+    try:
+        p = subprocess.run(cmd, **kw)
+        out = ((p.stdout or "") + (p.stderr or "")).strip()
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        return -1, "(本地超时 %ss)" % timeout
+    except OSError as e:
+        return -2, "%s: %s" % (type(e).__name__, e)
+
+
+COLAB_SESSIONS_JSON = Path.home() / ".config" / "colab-cli" / "sessions.json"
+
+
+def _sibling_venv_python(cfg):
+    """返回 colab_exe 所属虚拟环境的 python 路径（含 colab_cli 依赖，跨 Windows/Linux）。"""
+    exe = str(cfg.get("colab_exe") or "").strip()
+    if not exe:
+        return None
+    p = Path(exe)
+    if not p.exists():
+        resolved = shutil.which(exe)
+        if resolved:
+            p = Path(resolved)
+    # 1. Linux/macOS 脚本（uv/pipx/venv）首行 shebang 通常直接指向专属 venv python
+    if os.name != "nt" and p.is_file():
+        try:
+            with open(p, "rb") as fh:
+                first = fh.readline(512).decode("utf-8", errors="ignore").strip()
+            if first.startswith("#!"):
+                parts = first[2:].strip().split()
+                if parts:
+                    cand = Path(parts[0])
+                    if cand.name == "env" and len(parts) >= 2:
+                        w = shutil.which(parts[1])
+                        if w:
+                            return w
+                    elif cand.exists():
+                        return str(cand)
+        except OSError:
+            pass
+    # 2. 同目录查找 python.exe / python3 / python
+    for name in ("python.exe", "python3", "python"):
+        cand = p.with_name(name)
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _http_get_kernel_json(url, kernel_id, token, cfg, timeout=15):
+    """直接 GET Colab runtime proxy 的 /api/kernels/<id>，返回 (http_code, dict_or_str)。"""
+    api_url = (
+        "%s/api/kernels/%s?colab-runtime-proxy-token=%s"
+        % (url.rstrip("/"), kernel_id, urllib.request.quote(token, safe=""))
+    )
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "X-Colab-Runtime-Proxy-Token": token,
+            "X-Colab-Client-Agent": "colab-cli",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    proxy_env = cfg.get("proxy_env") or {}
+    if proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY"):
+        p_url = proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": p_url, "https": p_url})
+        )
+    else:
+        opener = urllib.request.build_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="ignore")[:200]
+    except Exception as e:
+        return 0, "%s: %s" % (type(e).__name__, e)
+
+
+def _refresh_runtime_proxy_info(cfg, session_name):
+    """通过 colab_cli 刷新该会话的 runtime proxy token 并回写 sessions.json。
+    返回 (url, token, kernel_id) 或 None。"""
+    py = _sibling_venv_python(cfg)
+    if not py:
+        return None
+    auth = cfg.get("colab_auth") or DEF_COLAB_AUTH
+    code = (
+        "import json, sys\n"
+        "from colab_cli.common import State\n"
+        "from colab_cli.auth import AuthProvider\n"
+        "st = State()\n"
+        "st.auth_provider = AuthProvider(sys.argv[1])\n"
+        "st.use_public_api = False\n"
+        "s = st.store.get(sys.argv[2])\n"
+        "if not s or not s.kernel_id:\n"
+        "    raise SystemExit(2)\n"
+        "for a in st.client.list_assignments():\n"
+        "    if a.endpoint == s.endpoint:\n"
+        "        info = a.runtime_proxy_info\n"
+        "        s.token = info.token\n"
+        "        s.url = info.url\n"
+        "        s.token_expires_at = info.expires_at()\n"
+        "        st.store.add(s)\n"
+        "        print(json.dumps({'url': s.url, 'token': s.token, 'kernel_id': s.kernel_id}))\n"
+        "        raise SystemExit(0)\n"
+        "raise SystemExit(3)\n"
+    )
+    env = os.environ.copy()
+    env.update(cfg.get("proxy_env") or {})
+    try:
+        p = subprocess.run(
+            [py, "-B", "-c", code, auth, session_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            env=env,
+            **_no_window_kwargs(),
+        )
+        if p.returncode != 0:
+            return None
+        lines = [l.strip() for l in (p.stdout or "").splitlines() if l.strip()]
+        if not lines:
+            return None
+        d = json.loads(lines[-1])
+        return d.get("url"), d.get("token"), d.get("kernel_id")
+    except Exception:
+        return None
+
+
+def get_remote_kernel_status(cfg):
+    """查询远端 Jupyter 内核真实 execution_state（绕开 colab status 仅读本地
+    sessions.json s.running 标记的滞后问题）。返回 (state, detail) 或 (None, '')。"""
+    if not COLAB_SESSIONS_JSON.exists():
+        return None, ""
+    try:
+        sessions = json.loads(COLAB_SESSIONS_JSON.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None, ""
+    s = sessions.get(cfg["session"])
+    if not isinstance(s, dict):
+        return None, ""
+    url = (s.get("url") or "").strip()
+    token = (s.get("token") or "").strip()
+    kernel_id = (s.get("kernel_id") or "").strip()
+    if not (url and token and kernel_id):
+        return None, ""
+
+    # 判断本地 token 是否过期（提前 60s 刷新）
+    need_refresh = False
+    exp_raw = str(s.get("token_expires_at") or "").strip()
+    if exp_raw:
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+            if exp_dt.timestamp() - time.time() < 60:
+                need_refresh = True
+        except ValueError:
+            pass
+
+    if need_refresh:
+        refreshed = _refresh_runtime_proxy_info(cfg, cfg["session"])
+        if refreshed and all(refreshed):
+            url, token, kernel_id = refreshed
+
+    code, data = _http_get_kernel_json(url, kernel_id, token, cfg)
+    if code in (401, 403):
+        refreshed = _refresh_runtime_proxy_info(cfg, cfg["session"])
+        if refreshed and all(refreshed):
+            url, token, kernel_id = refreshed
+            code, data = _http_get_kernel_json(url, kernel_id, token, cfg)
+
+    if code != 200 or not isinstance(data, dict):
+        return None, ""
+    exec_state = str(data.get("execution_state") or "").strip().lower()
+    la = str(data.get("last_activity") or "?")
+    conns = data.get("connections", "?")
+    if exec_state == "busy":
+        return "BUSY", "远端内核真实 BUSY (last_activity=%s, conns=%s)" % (la, conns)
+    if exec_state == "idle":
+        return "IDLE", "远端内核确认 IDLE (last_activity=%s, conns=%s)" % (la, conns)
+    if exec_state:
+        return exec_state.upper(), "远端内核=%s (last_activity=%s, conns=%s)" % (exec_state, la, conns)
+    return None, ""
+
+
+def interrupt_remote_kernel(cfg):
+    """仅用于手动部署时打断远端占用内核的前台 cell（不影响 setsid 隔离的 llama-server/隧道）。"""
+    if not COLAB_SESSIONS_JSON.exists():
+        return False
+    try:
+        sessions = json.loads(COLAB_SESSIONS_JSON.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    s = sessions.get(cfg["session"])
+    if not isinstance(s, dict):
+        return False
+    url = (s.get("url") or "").strip()
+    token = (s.get("token") or "").strip()
+    kernel_id = (s.get("kernel_id") or "").strip()
+    if not (url and token and kernel_id):
+        return False
+    refreshed = _refresh_runtime_proxy_info(cfg, cfg["session"])
+    if refreshed and all(refreshed):
+        url, token, kernel_id = refreshed
+    api_url = (
+        "%s/api/kernels/%s/interrupt?colab-runtime-proxy-token=%s"
+        % (url.rstrip("/"), kernel_id, urllib.request.quote(token, safe=""))
+    )
+    req = urllib.request.Request(
+        api_url,
+        data=b"",
+        headers={
+            "X-Colab-Runtime-Proxy-Token": token,
+            "X-Colab-Client-Agent": "colab-cli",
+        },
+        method="POST",
+    )
+    proxy_env = cfg.get("proxy_env") or {}
+    if proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY"):
+        p_url = proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": p_url, "https": p_url})
+        )
+    else:
+        opener = urllib.request.build_opener()
+    try:
+        with opener.open(req, timeout=15) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _extract_remote_conns(detail):
+    """从远端内核状态描述中解析 conns=<int>；解析不到返回 None。"""
+    m = re.search(r"conns=(\d+)", str(detail or ""))
+    return int(m.group(1)) if m else None
+
+
+def get_status(cfg, force_remote=False):
+    """返回 (state, detail)。state: BUSY / IDLE / UNKNOWN / ERR
+
+    v2.6/v2.9: colab status 仅读本地 sessions.json 的 s.running 标记：
+      - 本地报 IDLE/UNKNOWN 时可能因 WS 断连滞后，需查远端真实内核；
+      - 当本地保活流已死 (force_remote=True) 时，本地 s.running 也可能残留脏 BUSY，
+        必须向远端 /api/kernels/<id> 核验真实 execution_state 与活跃连接数 conns。
+    """
+    rc, out = run_colab(["status", "-s", cfg["session"]], cfg)
+    if rc != 0:
+        return "ERR", "rc=%s %s" % (rc, out[:180])
+    m = re.search(r"Status:\s*([A-Za-z_]+)", out)
+    st = m.group(1).upper() if m else "UNKNOWN"
+    le = re.search(r"Last Execution:\s*(.+)", out)
+    local_detail = le.group(1).strip() if le else "?"
+    if st == "BUSY" and not force_remote:
+        return st, local_detail
+    # 本地报 IDLE/UNKNOWN 或 force_remote 时，查远端真实内核状态与 conns
+    rst, rdetail = get_remote_kernel_status(cfg)
+    if rst in ("BUSY", "IDLE"):
+        if st != "BUSY" and rst == "BUSY":
+            rdetail = rdetail + " [本地标记已清除]"
+        return rst, rdetail
+    return st, local_detail
+
+
+def base_args(cfg):
+    """colab CLI 公共参数；--auth 方式由 colab_auth 配置（换账号用）。"""
+    return ["--no-public-api", "--auth", cfg.get("colab_auth") or DEF_COLAB_AUTH]
+
+
+SESSION_RE = re.compile(r"\[([^\]]+)\]\s+(\S+)\s*\|\s*Hardware:\s*([A-Za-z0-9_]+)")
+
+
+def gpu_targets(cfg):
+    """目标 GPU 集合（缺省 G4/H100），并并入 gpu_types_cache.json 里
+    解析出的服务端型号（v2.3：服务端改名后配置名与 Hardware 字段可能不同词）。"""
+    p = cfg.get("provision") or {}
+    tg = {g.strip().upper() for g in str(p.get("gpus") or "").split(",") if g.strip()}
+    if not tg:
+        tg = {"G4", "H100"}
+    try:
+        cache = json.loads(GPU_CACHE.read_text(encoding="utf-8-sig"))
+        for v in (cache.get("resolved") or {}).values():
+            if v:
+                tg.add(str(v).strip().upper())
+    except (OSError, ValueError):
+        pass
+    return tg
+
+
+def list_sessions(cfg):
+    """colab sessions（只列活跃会话）-> [(name, hardware, endpoint), ...]；
+    查询失败返回 None（fail-open，由调用方决定）。"""
+    rc, out = run_colab(["sessions"], cfg, timeout=45)
+    if rc != 0:
+        return None
+    res = []
+    for line in out.splitlines():
+        m = SESSION_RE.match(line.strip())
+        if m:
+            res.append((m.group(1), m.group(3).upper(), m.group(2)))
+    return res
+
+
+def discover_session(cfg, prefer_gpus=True):
+    """找活跃会话用于接续。prefer_gpus=True 只认 gpu_targets 里的 GPU；
+    False 时任一活跃会话都算。返回 (name, hw, endpoint) 或 None。"""
+    sess = list_sessions(cfg)
+    if not sess:
+        return None
+    if prefer_gpus:
+        tg = gpu_targets(cfg)
+        for s in sess:
+            if s[1] in tg:
+                return s
+        return None
+    return sess[0]
+
+
+def get_status_follow(cfg, force_remote=False):
+    """get_status + 会话自动接续：配置的会话不在活跃列表时，跟随第一个
+    目标 GPU 的活跃会话（只改本轮 cfg；下轮 load_config 重新解析，
+    success.json 更新后自然接回）。"""
+    st, detail = get_status(cfg, force_remote=force_remote)
+    if st != "ERR":
+        return st, detail
+    alt = discover_session(cfg)
+    if alt is None:
+        # v2.3: 目标 GPU 无匹配时（如服务端改名且无缓存），任一活跃会话兜底
+        alt = discover_session(cfg, prefer_gpus=False)
+    if alt and alt[0] != cfg["session"]:
+        say("接续: 会话 %s 不在活跃列表，自动跟随 %s (%s)"
+            % (cfg["session"], alt[0], alt[1]))
+        cfg["session"], cfg["session_src"] = alt[0], "colab sessions 自动接续"
+        st, detail = get_status(cfg, force_remote=force_remote)
+    return st, detail
+
+
+def stream_pid():
+    """我们挂的保活流 PID（存活校验）；无或已死返回 None 并清 pid 文件。"""
+    if not STREAM_PID.exists():
+        return None
+    try:
+        pid = int(STREAM_PID.read_text().strip())
+    except ValueError:
+        STREAM_PID.unlink(missing_ok=True)
+        return None
+    if pid_running(pid):
+        return pid
+    STREAM_PID.unlink(missing_ok=True)
+    return None
+
+
+IS_NT = os.name == "nt"
+
+
+def _detached_popen_kwargs():
+    """返回跨平台彻底脱离父终端/父作业对象的 Popen 参数。"""
+    if IS_NT:
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        return {
+            "creationflags": flags,
+            "close_fds": True,
+        }
+    return {
+        "start_new_session": True,
+        "close_fds": True,
+    }
+
+
+def popen_extra():
+    """兼容 colab_provision.py (Linux/Windows) 的 Popen 平台参数。"""
+    if IS_NT:
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def attach_stream(cfg):
+    """挂持久保活流：colab exec --timeout 0 灌带 30s 心跳的 tail -F cell。
+    cell 永不结束 -> CLI 常驻、内核持续 BUSY + WS 定期有帧 + conns>=1（防空闲回收的关键）。
+    v2.9: 强制 PYTHONUTF8=1 防 Windows GBK 编码崩溃，stderr 落盘 colab_stream.log 便于排障。"""
+    cmd = ([cfg["colab_exe"]] + base_args(cfg)
+           + ["exec", "-s", cfg["session"], "--timeout", "0"])
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    env.update(cfg["proxy_env"])
+    err_fh = None
+    try:
+        err_fh = open(STREAM_LOG, "wb")
+    except OSError:
+        err_fh = None
+    try:
+        p = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=(err_fh if err_fh is not None else subprocess.DEVNULL),
+            text=True, encoding="utf-8", errors="replace", cwd=str(HERE),
+            env=env, **_detached_popen_kwargs())
+    except OSError as e:
+        if err_fh is not None:
+            try:
+                err_fh.close()
+            except OSError:
+                pass
+        return None, "启动失败 %s: %s" % (type(e).__name__, e)
+    if err_fh is not None:
+        try:
+            err_fh.close()
+        except OSError:
+            pass
+    try:
+        p.stdin.write(cfg["stream_cmd"])
+        p.stdin.close()
+    except OSError:
+        pass
+    STREAM_PID.write_text(str(p.pid), encoding="utf-8")
+    return p.pid, "已挂上 (PID %d)" % p.pid
+
+
+def kill_pid(pid, tree=False):
+    """跨平台终止进程（Windows 可选 /T 树杀，Linux 进程组 SIGTERM/SIGKILL）。"""
+    if not pid:
+        return
+    if os.name == "nt":
+        args = ["taskkill", "/PID", str(pid), "/F"]
+        if tree:
+            args.insert(3, "/T")
+        subprocess.run(args, capture_output=True, **_no_window_kwargs())
+        return
+
+    def _send(sig):
+        getpgid = getattr(os, "getpgid", None)
+        killpg = getattr(os, "killpg", None)
+        try:
+            if tree and getpgid is not None and killpg is not None and getpgid(pid) == pid:
+                killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except OSError:
+            pass
+
+    _send(signal.SIGTERM)
+    for _ in range(15):
+        time.sleep(0.2)
+        if not pid_running(pid):
+            return
+    _send(signal.SIGKILL)
+
+
+def kill_tree(pid):
+    """兼容 colab_provision.py (Linux/Windows) 的树杀别名。"""
+    kill_pid(pid, tree=True)
+
+
+def kill_stream():
+    """树杀我们挂的保活流（Antigravity 等外部流不动）。返回 PID 或 None。"""
+    pid = stream_pid()
+    if not pid:
+        return None
+    kill_pid(pid, tree=True)
+    STREAM_PID.unlink(missing_ok=True)
+    return pid
+
+
+def kernel_keepalive(cfg, state=None):
+    """第 1 层（v2.4 持久流 + v2.6 远端核验 + v2.7 IDLE 自愈 + v2.9 conns=0 孤儿流重连）：
+    - 当本地保活流存活且 BUSY -> 正常；
+    - 当本地保活流不在/已断连 -> 强制核验远端 /api/kernels/<id> 的 execution_state 与 conns：
+        * 远端 IDLE -> 立即重挂保活流；
+        * 远端 BUSY 但 conns == 0（孤儿 cell，无 WS 客户端连着，Colab 约 20 分钟会回收）
+          -> 中断孤儿 cell 并立即重挂新的带 30s 心跳保活流；
+        * 远端 BUSY 且 conns >= 1 -> 确实有活跃外部流维持，暂不打扰。"""
+    if state is None:
+        state = {"idle_streak": 0}
+    sid = stream_pid()
+    st, detail = get_status_follow(cfg, force_remote=(sid is None))
+    if st == "ERR":
+        say("ERR 内核状态查询失败: %s" % detail)
+        return
+    if st == "BUSY":
+        conns = _extract_remote_conns(detail)
+        if sid is None and conns == 0:
+            # 关键修复 (v2.9)：本地流已死且远端 conns=0，说明只有孤儿 cell 跑着没有 WS 客户端！
+            # 中断孤儿 cell（不影响 setsid 隔离的 llama-server / ssh 隧道），马上重挂新流！
+            say("注意: 本地保活流已断且远端 conns=0 (%s)，中断孤儿 cell 并立即重挂保活流..." % detail)
+            if interrupt_remote_kernel(cfg):
+                time.sleep(2)
+            else:
+                say("WARN 中断孤儿 cell 失败，尝试直接挂接保活流...")
+            # 落入下方挂流逻辑
+        else:
+            state["idle_streak"] = 0
+            if "本地标记已清除" in detail:
+                if sid:
+                    kill_stream()
+                    say("OK  %s；已清理冗余排队的本地流进程 (PID %d)，无需重复挂流"
+                        % (detail, sid))
+                else:
+                    say("OK  %s；远端持久 cell 与活跃连接仍在，无需重复挂流" % detail)
+            elif sid:
+                say("OK  保活流运行中 (PID %d)，内核 BUSY (%s)" % (sid, detail))
+            else:
+                say("OK  内核 BUSY (%s)——活跃外部流维持中；本脚本的流未挂，断连或转 IDLE 时自动接管" % detail)
+            return
+    # IDLE / UNKNOWN / conns=0 孤儿 BUSY -> 挂流
+    if sid:
+        kill_stream()      # 流在跑但内核 IDLE：疑指向旧会话，杀掉重挂
+        say("注意: 旧保活流 PID %d 在跑但内核 %s，已杀掉重挂" % (sid, st))
+    pid, desc = attach_stream(cfg)
+    if not pid:
+        say("ERR 保活流挂接失败: %s（下轮重试）" % desc)
+        return
+    say("--  内核 %s (%s)，%s ..." % (st, detail, desc))
+    time.sleep(STREAM_SETTLE)
+    st2, detail2 = get_status(cfg, force_remote=True)
+    if st2 == "BUSY":
+        state["idle_streak"] = 0
+        say("OK  保活流生效，内核 BUSY (%s)" % detail2)
+    else:
+        state["idle_streak"] = int(state.get("idle_streak", 0)) + 1
+        threshold = int(cfg.get("idle_restart_rounds", DEF_IDLE_RESTART_ROUNDS) or 0)
+        say("WARN 流挂上 %ds 后内核仍 %s (%s) [连续 %d 轮]，下轮重试"
+            % (STREAM_SETTLE, st2, detail2, state["idle_streak"]))
+        if threshold > 0 and state["idle_streak"] >= threshold:
+            say("自愈: 连续 %d 轮挂流未转 BUSY，执行 colab restart-kernel -s %s 清理卡死通道..."
+                % (state["idle_streak"], cfg["session"]))
+            kill_stream()
+            rc_r, out_r = run_colab(["restart-kernel", "-s", cfg["session"]], cfg, timeout=45)
+            state["idle_streak"] = 0
+            if rc_r == 0:
+                say("自愈: restart-kernel 成功，重新挂接保活流...")
+                time.sleep(2)
+                pid2, desc2 = attach_stream(cfg)
+                if pid2:
+                    time.sleep(STREAM_SETTLE)
+                    st3, detail3 = get_status(cfg, force_remote=True)
+                    say("自愈结果: %s -> %s (%s)" % (desc2, st3, detail3))
+            else:
+                say("WARN restart-kernel 返回 rc=%s: %s" % (rc_r, out_r[:180]))
+
+
+def send_hello(cfg):
+    if not cfg.get("base_url"):
+        say("--  未配置或尚未生成模型 API 入口（单机模式待部署），本轮跳过 hello 探测")
+        return
+    url = cfg["base_url"] + "/chat/completions"
+    payload = json.dumps({
+        "model": cfg["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 8,
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = "Bearer " + cfg["api_key"]
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    # 网关直连优先；若为单机 trycloudflare.com 则尊重系统代理
+    if "trycloudflare.com" in url:
+        opener = urllib.request.build_opener()
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        usage = data.get("usage", {})
+        say("OK  模型回复已收到 (id=%s, tokens=%s)"
+            % (data.get("id", "?"), usage.get("total_tokens", "?")))
+    except urllib.error.HTTPError as e:
+        say("ERR HTTP %s: %s" % (e.code, e.read().decode("utf-8", "ignore")[:200]))
+    except Exception as e:
+        say("ERR %s: %s" % (type(e).__name__, e))
+
+
+def one_round(cfg, state=None):
+    say("--  代理: %s" % cfg.get("proxy_desc", "?"))
+    kernel_keepalive(cfg, state=state)
+    send_hello(cfg)
+
+
+def _sleep_checking_stop(seconds):
+    """分段休眠，检测到手动 STOP_FILE 时提前返回 True。"""
+    end_at = time.monotonic() + max(0, seconds)
+    while True:
+        if STOP_FILE.exists():
+            return True
+        rem = end_at - time.monotonic()
+        if rem <= 0:
+            return False
+        time.sleep(min(5.0, rem))
+
+
+def loop():
+    other = get_pid()
+    is_primary = True
+    if other and other != os.getpid():
+        is_primary = False
+        say("注意: 已有保活进程 PID %d 在运行，本前台循环为并行调试实例"
+            "（hello 各发各的；心跳有 BUSY 保护，不会重复刷内核）" % other)
+    else:
+        try:
+            PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+    cfg = load_config()
+    say("=== Colab 保活脚本启动 (PID=%d, session=%s 来自%s, 间隔 %d-%ds, 入口=%s, 代理=%s) ==="
+        % (os.getpid(), cfg["session"], cfg["session_src"], cfg["min_interval"],
+           cfg["max_interval"], cfg["base_url"], cfg.get("proxy_desc", "?")))
+    state = {"idle_streak": 0}
+    try:
+        while True:
+            if STOP_FILE.exists():
+                say("检测到手动停止标记 (%s)，保活循环退出。" % STOP_FILE.name)
+                break
+            cfg = load_config()   # 每轮重解析，实例重建后自动跟随
+            try:
+                one_round(cfg, state=state)
+            except Exception as e:   # 单轮异常不中断循环
+                say("ERR 轮次异常 %s: %s" % (type(e).__name__, e))
+            if STOP_FILE.exists():
+                say("检测到手动停止标记 (%s)，保活循环退出。" % STOP_FILE.name)
+                break
+            wait = random.randint(cfg["min_interval"], cfg["max_interval"])
+            nxt = datetime.fromtimestamp(time.time() + wait).strftime("%H:%M:%S")
+            say("下次心跳 %ds 后 (~%s)" % (wait, nxt))
+            if _sleep_checking_stop(wait):
+                say("检测到手动停止标记 (%s)，保活循环退出。" % STOP_FILE.name)
+                break
+    finally:
+        if is_primary:
+            try:
+                if PID_FILE.exists() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    PID_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _win_pid_running(pid, expected_names=None):
+    """零子进程 Win32 API 校验 PID 存活（不拉起 tasklist.exe，绝不闪黑窗）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            if code.value != STILL_ACTIVE:
+                return False
+            if expected_names:
+                buf = ctypes.create_unicode_buffer(512)
+                size = wintypes.DWORD(len(buf))
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    exe_name = Path(buf.value).name.lower()
+                    return any(name.lower() in exe_name for name in expected_names)
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def pid_running(pid, expected_names=None):
+    """跨平台校验 PID 是否存活；Windows 下优先零子进程 Win32 API，避免任何黑窗闪烁。"""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        res = _win_pid_running(pid, expected_names=expected_names)
+        if res is not None:
+            return res
+        out = subprocess.run(
+            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, encoding="gbk", errors="ignore",
+            **_no_window_kwargs(),
+        )
+        text = (out.stdout or "").strip()
+        if ('"%d"' % pid) not in text:
+            return False
+        if expected_names:
+            first_col = text.splitlines()[0].split(",")[0].strip('"').lower()
+            return any(name.lower() in first_col for name in expected_names)
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def get_pid():
+    if not PID_FILE.exists():
+        return None
+    try:
+        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        PID_FILE.unlink(missing_ok=True)
+        return None
+    expected = ("python", "qwen4console") if os.name == "nt" else None
+    if pid_running(pid, expected_names=expected):
+        return pid
+    PID_FILE.unlink(missing_ok=True)
+    return None
+
+
+def _python_launcher():
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    if os.name == "nt" and pyw.exists():
+        return str(pyw)
+    return sys.executable
+
+
+def _self_cmd(args):
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--worker", "keepalive"] + list(args)
+    return [_python_launcher(), str(SELF)] + list(args)
+
+
+def _spawn_loop_process():
+    cmd = _self_cmd(["loop"])
+    stderr_target = subprocess.DEVNULL
+    lf = None
+    if os.name != "nt":
+        try:
+            lf = open(LOG_FILE, "ab")
+            stderr_target = lf
+        except OSError:
+            lf = None
+    try:
+        p = subprocess.Popen(
+            cmd,
+            cwd=str(HERE),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_target,
+            **_detached_popen_kwargs(),
+        )
+    finally:
+        if lf is not None:
+            try:
+                lf.close()
+            except OSError:
+                pass
+    PID_FILE.write_text(str(p.pid), encoding="utf-8")
+    return p.pid
+
+
+def _watchdog_status():
+    """查询 Windows 自动拉起守护任务状态，返回 (installed, summary)。"""
+    if os.name != "nt":
+        return False, "非 Windows 平台（请使用 systemd/cron 调 `python3 colab_keepalive.py ensure`）"
+    p = subprocess.run(
+        ["schtasks", "/Query", "/TN", WATCHDOG_TASK, "/FO", "LIST"],
+        capture_output=True, text=True, encoding="gbk", errors="ignore",
+        **_no_window_kwargs(),
+    )
+    if p.returncode != 0:
+        return False, "未注册"
+    nxt = ""
+    for line in (p.stdout or "").splitlines():
+        if "Next Run Time" in line or "下次运行时间" in line:
+            nxt = line.split(":", 1)[-1].strip()
+            break
+    suffix = ("，下次巡检 %s" % nxt) if nxt else ""
+    return True, "已启用 (计划任务 %s，每 %d 分钟+登录自动拉起%s)" % (WATCHDOG_TASK, WATCHDOG_INTERVAL_MIN, suffix)
+
+
+def ensure_watchdog_task(quiet=False):
+    """在 Windows 下注册/刷新用户级计划任务（无需管理员权限），每 2 分钟 + 登录时执行 `ensure`。
+    支持电池模式下照常执行；检测到 colab_keepalive.STOP 时不会重启。"""
+    if os.name != "nt":
+        return False, "non-windows"
+    if getattr(sys, "frozen", False):
+        launcher = sys.executable
+        args_str = "--worker keepalive ensure"
+        tr_fallback = '"%s" --worker keepalive ensure' % launcher
+    else:
+        launcher = _python_launcher()
+        args_str = '"%s" ensure' % str(SELF)
+        tr_fallback = '"%s" "%s" ensure' % (launcher, str(SELF))
+    user_id = os.environ.get("USERDOMAIN", "")
+    user_name = os.environ.get("USERNAME", "")
+    full_user = ("%s\\%s" % (user_id, user_name)) if (user_id and user_name) else user_name
+    start_boundary = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    xml_body = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Auto-restart Qwen4 Colab keepalive unless manually stopped (colab_keepalive.STOP).</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT30S</Delay>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT%(interval)dM</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>%(start)s</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%(user)s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%(cmd)s</Command>
+      <Arguments>%(args)s</Arguments>
+      <WorkingDirectory>%(wd)s</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+""" % {
+        "interval": WATCHDOG_INTERVAL_MIN,
+        "start": _xml_escape(start_boundary),
+        "user": _xml_escape(full_user),
+        "cmd": _xml_escape(launcher),
+        "args": _xml_escape(args_str),
+        "wd": _xml_escape(str(HERE)),
+    }
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False, encoding="utf-16") as tf:
+            tf.write(xml_body)
+            tmp_path = tf.name
+        p = subprocess.run(
+            ["schtasks", "/Create", "/F", "/TN", WATCHDOG_TASK, "/XML", tmp_path],
+            capture_output=True, text=True, encoding="gbk", errors="ignore",
+            **_no_window_kwargs(),
+        )
+        if p.returncode == 0:
+            return True, "计划任务 %s 已就绪（每 %d 分钟+登录巡检）" % (WATCHDOG_TASK, WATCHDOG_INTERVAL_MIN)
+        # 兜底：若 XML 含 LogonTrigger 在受限策略下被拒，退回纯分钟级 schtasks
+        p2 = subprocess.run(
+            [
+                "schtasks", "/Create", "/F",
+                "/SC", "MINUTE", "/MO", str(WATCHDOG_INTERVAL_MIN),
+                "/TN", WATCHDOG_TASK,
+                "/TR", tr_fallback,
+            ],
+            capture_output=True, text=True, encoding="gbk", errors="ignore",
+            **_no_window_kwargs(),
+        )
+        if p2.returncode == 0:
+            # 顺手解除默认的"电池供电不启动/切电池停止"限制，避免笔记本拔电后守护失效
+            subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
+                    "-DontStopIfGoingOnBatteries -StartWhenAvailable "
+                    "-MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5); "
+                    "Set-ScheduledTask -TaskName '%s' -Settings $s | Out-Null" % WATCHDOG_TASK,
+                ],
+                capture_output=True, text=True, encoding="gbk", errors="ignore",
+                **_no_window_kwargs(),
+            )
+            return True, "计划任务 %s 已就绪（每 %d 分钟巡检，含电池模式）" % (WATCHDOG_TASK, WATCHDOG_INTERVAL_MIN)
+        err = ((p.stderr or p.stdout or "") + " | " + (p2.stderr or p2.stdout or "")).strip()
+        if not quiet:
+            say("WARN 注册自动守护计划任务失败: %s" % err[:200])
+        return False, err[:200]
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cmd_ensure():
+    """自动守护入口（供计划任务/cron 定期调用）：
+    - 若存在手动停止标记 colab_keepalive.STOP -> 静默退出，绝不重启；
+    - 若保活循环活着 -> 静默退出；
+    - 否则（意外崩溃/被杀/重启）-> 自动重新拉起保活循环。"""
+    if STOP_FILE.exists():
+        return
+    if get_pid():
+        return
+    cfg = load_config()
+    pid = _spawn_loop_process()
+    say("自动守护: 检测到保活循环未运行且无手动停止标记，已自动拉起 PID %d (session=%s)"
+        % (pid, cfg["session"]))
+
+
+def cmd_start():
+    # 手动启动即清除手动停止标记，并注册/刷新自动守护任务
+    was_stopped = STOP_FILE.exists()
+    STOP_FILE.unlink(missing_ok=True)
+    wd_ok, wd_msg = ensure_watchdog_task(quiet=True)
+
+    pid = get_pid()
+    if pid:
+        print("已接续到运行中的保活进程 (PID %d)，不新开。"
+              "查看状态/日志即指向该进程。" % pid)
+        if was_stopped:
+            print("已清除手动停止标记 (%s)。" % STOP_FILE.name)
+        if wd_ok:
+            print("自动守护: %s。" % wd_msg)
+        return
+    cfg = load_config()
+    new_pid = _spawn_loop_process()
+    print("已启动，PID %d。session=%s，立即跑第一轮保活，之后每 %d-%d 秒一轮。"
+          % (new_pid, cfg["session"], cfg["min_interval"], cfg["max_interval"]))
+    if wd_ok:
+        print("自动守护: %s（意外退出/开机将自动重启，仅手动停止保活后不再重启）。" % wd_msg)
+    elif os.name == "nt":
+        print("提示: 自动守护计划任务注册失败 (%s)，保活主循环仍已启动。" % wd_msg)
+
+
+def cmd_stop():
+    # 先写手动停止标记，防止守护任务在杀进程瞬间拉起
+    try:
+        STOP_FILE.write_text(
+            "manual_stop %s\n" % datetime.now().isoformat(timespec="seconds"),
+            encoding="utf-8",
+        )
+    except OSError as e:
+        print("WARN 写入手动停止标记失败: %s" % e)
+
+    pid = get_pid()
+    if pid:
+        kill_pid(pid, tree=False)
+        PID_FILE.unlink(missing_ok=True)
+        say("=== 手动停止保活循环 (PID %d)，已写入 %s，自动守护暂停 ===" % (pid, STOP_FILE.name))
+        print("已停止保活循环 (PID %d)。" % pid)
+    else:
+        print("保活循环未在运行。")
+    sid = kill_stream()
+    print("保活流: %s" % ("已停 (PID %d)。" % sid if sid
+                          else "无（外部流不动）。"))
+    print("自动守护: 已暂停（写入 %s，不会自动重启；下次运行「05启动保活.bat」即可恢复）。" % STOP_FILE.name)
+
+
+def cmd_uninstall_watchdog():
+    if os.name != "nt":
+        print("非 Windows 平台无 Windows 计划任务。")
+        return
+    p = subprocess.run(
+        ["schtasks", "/Delete", "/F", "/TN", WATCHDOG_TASK],
+        capture_output=True, text=True, encoding="gbk", errors="ignore",
+        **_no_window_kwargs(),
+    )
+    if p.returncode == 0:
+        print("已卸载自动守护计划任务 %s。" % WATCHDOG_TASK)
+    else:
+        print("未找到或卸载失败: %s" % ((p.stderr or p.stdout or "").strip()))
+
+
+def tail(n=8):
+    if not LOG_FILE.exists():
+        return "(暂无日志)"
+    lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
+    return "\n".join(lines[-n:]) if lines else "(日志为空)"
+
+
+def parse_watch_interval(args, default_interval=5):
+    """从命令行附加参数中解析 --watch [秒数] / -w [秒数]。未指定返回 None。"""
+    args = list(args or [])
+    for i, tok in enumerate(args):
+        if tok in ("--watch", "-w"):
+            if i + 1 < len(args):
+                try:
+                    return max(1, int(float(args[i + 1])))
+                except ValueError:
+                    pass
+            return max(1, int(default_interval))
+        if tok.startswith("--watch="):
+            try:
+                return max(1, int(float(tok.split("=", 1)[1])))
+            except ValueError:
+                return max(1, int(default_interval))
+    return None
+
+
+def run_watch_loop(title, render_fn, interval_s=5, max_ticks=0):
+    """零闪烁实时刷新循环：先在内存中完整渲染下一帧，再清屏一次性输出。
+    仅执行只读查询，关闭窗口或按 Ctrl+C 退出绝不影响任何后台进程。"""
+    tick = 0
+    try:
+        while True:
+            buf = io.StringIO()
+            t0 = time.monotonic()
+            with contextlib.redirect_stdout(buf):
+                try:
+                    render_fn(tick)
+                except Exception as exc:
+                    print("刷新异常: %s: %s" % (type(exc).__name__, exc))
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            header = (
+                "========================================================================\n"
+                " %s | 刷新时间: %s | 每 %ds 自动刷新\n"
+                " 提示: 直接关闭本窗口或按 Ctrl+C 退出，绝不影响任何后台保活/抢占进程\n"
+                "========================================================================\n\n"
+                % (title, now_str, interval_s)
+            )
+            os.system("cls" if os.name == "nt" else "clear")
+            sys.stdout.write(header + buf.getvalue())
+            sys.stdout.flush()
+            tick += 1
+            if max_ticks > 0 and tick >= max_ticks:
+                break
+            elapsed = time.monotonic() - t0
+            sleep_s = max(0.5, interval_s - elapsed)
+            # 分段休眠使 Ctrl+C 立即响应
+            end_at = time.monotonic() + sleep_s
+            while time.monotonic() < end_at:
+                time.sleep(min(0.3, max(0.0, end_at - time.monotonic())))
+    except KeyboardInterrupt:
+        print("\n已退出实时监控（后台进程继续正常运行）。")
+
+
+def _render_status_once(cache=None, remote_ttl=30):
+    pid = get_pid()
+    manual_stop = STOP_FILE.exists()
+    if pid:
+        proc_desc = "运行中 (PID %d)" % pid
+    elif manual_stop:
+        proc_desc = "已手动停止（存在 %s，不会自动重启）" % STOP_FILE.name
+    else:
+        proc_desc = "未运行（无手动停止标记，守护巡检将自动拉起）"
+    print("进程: %s" % proc_desc)
+    _, wd_desc = _watchdog_status()
+    print("自动守护: %s" % wd_desc)
+    sid = stream_pid()
+    print("保活流: %s" % ("运行中 (PID %d，带 30s 心跳持久流)" % sid if sid
+                          else "无（循环巡检到 IDLE 或 conns=0 时自动挂上）"))
+    print("")
+    print("最近日志 (%s):" % LOG_FILE.name)
+    print(tail(10))
+    print("")
+    print("实时 Colab 状态:")
+    cfg = load_config()
+    print("  代理: %s" % cfg.get("proxy_desc", "?"))
+    now = time.monotonic()
+    if cache is not None and cache.get("text") and (now - cache.get("ts", 0.0)) < remote_ttl:
+        print(cache["text"] + "  (缓存，每 %ds 刷新一次远端)" % remote_ttl)
+    else:
+        st, detail = get_status_follow(cfg, force_remote=(sid is None))
+        line = "  session=%s -> %s %s" % (cfg["session"], st, detail)
+        print(line)
+        if cache is not None:
+            cache["text"] = line
+            cache["ts"] = now
+
+
+def cmd_status(extra_args=None):
+    interval = parse_watch_interval(extra_args, default_interval=10)
+    if interval is None:
+        _render_status_once()
+        return
+    cache = {}
+    run_watch_loop(
+        "Qwen4 保活实时状态",
+        lambda _tick: _render_status_once(cache=cache, remote_ttl=30),
+        interval_s=interval,
+    )
+
+
+def cmd_now():
+    pid = get_pid()
+    if pid and pid != os.getpid():
+        print("（主循环 PID %d 也在运行；本轮为额外一轮，BUSY 时心跳自动跳过）" % pid)
+    cfg = load_config()
+    say("=== 手动保活一次 (session=%s) ===" % cfg["session"])
+    one_round(cfg)
+
+
+def cmd_config(cfg=None):
+    if cfg is None:
+        cfg = load_config()
+    print("生效配置（colab_config.json > provisioner state > 内置默认）:")
+    print("  session       = %s   (来源: %s)"
+          % (cfg["session"], cfg["session_src"]))
+    print("  colab_exe     = %s" % cfg["colab_exe"])
+    print("  colab_auth    = %s" % cfg.get("colab_auth", DEF_COLAB_AUTH))
+    print("  保活流 cell   = %r" % cfg.get("stream_cmd", DEF_STREAM_CMD))
+    print("  IDLE 自愈     = %s" % ("连续 %d 轮 IDLE 自动 restart-kernel" % cfg["idle_restart_rounds"]
+                                    if cfg.get("idle_restart_rounds", 0) > 0 else "关闭"))
+    print("  provisioner   = %s" % cfg["provisioner_dir"])
+    print("  base_url      = %s" % cfg["base_url"])
+    print("  api_key       = %s...%s"
+          % (cfg["api_key"][:12], cfg["api_key"][-6:]))
+    print("  model         = %s" % cfg["model"])
+    print("  colab_proxy   = %s" % (cfg["proxy_mode"] or "(空=强制直连)"))
+    print("  实际代理      = %s" % cfg["proxy_desc"])
+    print("  vps_proxy_url = %s" % cfg["vps_proxy"])
+    print("  心跳间隔      = %d-%d s" % (cfg["min_interval"], cfg["max_interval"]))
+    print("  provision 段  = %s"
+          % (cfg["provision"] or "(未配置，用抢占器内置默认)"))
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    extra = sys.argv[2:]
+    handlers = {
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "ensure": cmd_ensure,
+        "status": cmd_status,
+        "now": cmd_now,
+        "loop": loop,
+        "config": cmd_config,
+        "uninstall-watchdog": cmd_uninstall_watchdog,
+    }
+    fn = handlers.get(cmd)
+    if fn is None:
+        print("未知命令: %s\n可用: start / stop / ensure / status [--watch N] / now / loop / config / uninstall-watchdog"
+              % cmd)
+        sys.exit(2)
+    if cmd == "status":
+        fn(extra)
+    else:
+        fn()
+
+
+if __name__ == "__main__":
+    main()

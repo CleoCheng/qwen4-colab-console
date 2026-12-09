@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qwen4 GPU 算力控制台</title>
+  <meta name="app-token" content="__APP_TOKEN__" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">Q4</div>
+        <div class="brand-text">
+          <div class="brand-title">Qwen4 算力控制台</div>
+          <div class="brand-sub" id="brand-mode-sub">Colab GPU · 算力自动化</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="overview">
+          <span class="nav-icon">◈</span>
+          <span>总览与业务流水线</span>
+        </button>
+        <button class="nav-item" data-view="gateway">
+          <span class="nav-icon">⬢</span>
+          <span>节点配置与 API 接入</span>
+          <span class="nav-badge" id="nav-nodes-badge">--</span>
+        </button>
+        <button class="nav-item" data-view="logs">
+          <span class="nav-icon">≡</span>
+          <span>实时日志中心</span>
+        </button>
+        <button class="nav-item" data-view="config">
+          <span class="nav-icon">⚙</span>
+          <span>参数与调优配置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="safe-note">
+          <span class="dot dot-emerald"></span>
+          <span>后台进程独立运行<br/>关闭本窗口不影响任务</span>
+        </div>
+        <div class="sync-meta" id="sidebar-sync-time">同步中...</div>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="main-col">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="view-title" id="topbar-title">总览与业务流水线</h1>
+          <span class="cluster-pill pill-idle" id="cluster-pill">● 正在初始化...</span>
+        </div>
+        <div class="topbar-right">
+          <button class="version-pill" id="btn-check-update" title="检查 GitHub Releases 最新版本">
+            v__APP_VERSION__ · 检查更新
+          </button>
+          <span class="topbar-clock" id="topbar-clock">--:--:--</span>
+          <button class="btn btn-ghost btn-sm" id="btn-refresh" title="立即刷新节点与远端 Colab 状态">
+            ↻ 刷新远端
+          </button>
+        </div>
+      </header>
+
+      <!-- Scrollable Workspace -->
+      <main class="workspace">
+
+        <!-- ==================== VIEW 1: OVERVIEW ==================== -->
+        <section class="view active" id="view-overview">
+          <!-- KPI Strip -->
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <div class="kpi-label" id="kpi-gw-label">算力节点状态</div>
+              <div class="kpi-value" id="kpi-gw-nodes">-- / --</div>
+              <div class="kpi-sub" id="kpi-gw-sub">槽位 -- · 累计路由 --</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">本机 Colab 实例</div>
+              <div class="kpi-value" id="kpi-colab-state">检测中</div>
+              <div class="kpi-sub" id="kpi-colab-sub">等待远端查询...</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">保活与守护</div>
+              <div class="kpi-value" id="kpi-ka-state">--</div>
+              <div class="kpi-sub" id="kpi-ka-sub">守护状态检测中...</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">流水线任务</div>
+              <div class="kpi-value" id="kpi-pv-state">待命</div>
+              <div class="kpi-sub" id="kpi-pv-sub">暂无进行中任务</div>
+            </div>
+          </div>
+
+          <!-- Core Business Workflow Stepper & Action Bar -->
+          <div class="card workflow-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">自动化算力业务流水线</div>
+                <div class="card-desc" id="wf-desc">抢占 GPU → 无头编译与防 KV 溢出部署 → 暴露公网 API / 接入负载均衡池 → 持久保活与守护</div>
+              </div>
+              <span class="phase-tag" id="workflow-phase-tag">待命</span>
+            </div>
+
+            <div class="stepper" id="workflow-stepper"></div>
+
+            <div class="actions-bar">
+              <div class="action-group">
+                <span class="group-label">算力流水线</span>
+                <button class="btn btn-primary" data-action="provision_start" id="btn-prov-start">▶ 启动全自动抢占</button>
+                <button class="btn btn-warn" data-action="provision_stop" id="btn-prov-stop" style="display:none;">■ 停止抢占</button>
+                <button class="btn btn-secondary" data-action="deploy_now" id="btn-deploy-now">一键部署模型</button>
+                <button class="btn btn-secondary" data-action="nightly" data-confirm="确认执行「收工停旧抢新」？这会先停止本机当前 Colab 实例，然后立即启动新一轮 GPU 抢占。">收工停旧抢新</button>
+              </div>
+
+              <div class="action-group">
+                <span class="group-label">保活控制</span>
+                <button class="btn btn-emerald" data-action="keepalive_start" id="btn-ka-start">启动保活</button>
+                <button class="btn btn-ghost" data-action="keepalive_stop" id="btn-ka-stop" data-confirm="确认手动停止保活？停止后会写入 STOP 标记，计划任务守护将暂停不再自动拉起，直到你再次点击「启动保活」。">手动停止保活</button>
+                <button class="btn btn-ghost" data-action="keepalive_now">立即 Hello 探测</button>
+              </div>
+
+              <div class="action-group action-group-danger">
+                <span class="group-label">实例</span>
+                <button class="btn btn-danger-outline" data-action="stop_instance" data-confirm="危险操作：确认立即释放并停止本机当前 Colab GPU 实例？">停止实例</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Two-Column Live Workspace -->
+          <div class="split-grid">
+            <!-- Left: Live Nodes with Hardware & Copyable API -->
+            <div class="card panel-card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">在线节点硬件与 API 接入</div>
+                  <div class="card-desc" id="ov-gw-url">入口地址加载中...</div>
+                </div>
+                <button class="btn btn-ghost btn-xs" data-nav-jump="gateway">展开全部配置与凭证 →</button>
+              </div>
+              <div class="node-list" id="ov-node-list">
+                <div class="empty-hint">正在拉取节点状态...</div>
+              </div>
+            </div>
+
+            <!-- Right: Live Activity Stream -->
+            <div class="card panel-card">
+              <div class="card-head">
+                <div class="log-head-left">
+                  <div class="card-title">实时动态日志</div>
+                  <div class="pill-tabs" id="ov-log-tabs">
+                    <button class="pill-tab active" data-ov-log="auto">智能跟随</button>
+                    <button class="pill-tab" data-ov-log="provisioner">抢占</button>
+                    <button class="pill-tab" data-ov-log="deploy">部署</button>
+                    <button class="pill-tab" data-ov-log="keepalive">保活</button>
+                  </div>
+                </div>
+                <button class="btn btn-ghost btn-xs" data-nav-jump="logs">完整日志 →</button>
+              </div>
+              <pre class="log-box log-box-compact" id="ov-log-box">等待日志流...</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: GATEWAY & NODES ==================== -->
+        <section class="view" id="view-gateway">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title" id="gw-access-title">客户端 API 接入凭证</div>
+                <div class="card-desc" id="gw-access-desc">支持 OpenAI (Codex / CherryStudio / Cursor) 与 Anthropic (Claude Code) 双协议，一键复制</div>
+              </div>
+              <span class="phase-tag" id="gw-uptime-tag">运行时间 --</span>
+            </div>
+            <div class="endpoint-grid">
+              <div class="endpoint-item">
+                <span class="ep-label">OpenAI / Codex Base URL</span>
+                <div class="ep-row">
+                  <code id="ep-openai">--</code>
+                  <button class="btn btn-ghost btn-xs" data-copy="ep-openai">复制</button>
+                </div>
+              </div>
+              <div class="endpoint-item">
+                <span class="ep-label">Anthropic / Claude Code Base URL</span>
+                <div class="ep-row">
+                  <code id="ep-anthropic">--</code>
+                  <button class="btn btn-ghost btn-xs" data-copy="ep-anthropic">复制</button>
+                </div>
+              </div>
+              <div class="endpoint-item">
+                <span class="ep-label">API Key（全局 / 当前实例）</span>
+                <div class="ep-row">
+                  <code id="ep-apikey" style="color:#fcd34d;">--</code>
+                  <div class="cred-actions">
+                    <button class="btn btn-ghost btn-xs" id="btn-ep-key-toggle">显示</button>
+                    <button class="btn btn-ghost btn-xs" id="btn-ep-key-copy">复制</button>
+                  </div>
+                </div>
+              </div>
+              <div class="endpoint-item">
+                <span class="ep-label">模型名 &amp; 路由统计</span>
+                <div class="ep-row">
+                  <code id="ep-model">--</code>
+                  <button class="btn btn-ghost btn-xs" data-copy="ep-model">复制</button>
+                </div>
+                <div class="ep-stats" id="gw-routing-stats" style="margin-top:6px;font-size:11.5px;color:#94a3b8;">--</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">服务器节点硬件配置、运行时间与独立接入凭证</div>
+                <div class="card-desc">实时展示每台实例的 GPU / 显存 / CPU / 内存 / 磁盘 / 实际运行时长 / KV 槽位，以及该节点实际 API 地址与 Key</div>
+              </div>
+            </div>
+            <div class="gw-nodes-detail" id="gw-nodes-detail">
+              <div class="empty-hint">正在加载节点明细...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: LOGS ==================== -->
+        <section class="view" id="view-logs">
+          <div class="card log-center-card">
+            <div class="log-toolbar">
+              <div class="pill-tabs" id="full-log-tabs">
+                <button class="pill-tab active" data-full-log="provisioner">抢占引擎</button>
+                <button class="pill-tab" data-full-log="pipeline">流水线调度</button>
+                <button class="pill-tab" data-full-log="deploy">模型部署</button>
+                <button class="pill-tab" data-full-log="keepalive">保活心跳</button>
+                <button class="pill-tab" data-full-log="stream">保活流 stderr</button>
+              </div>
+              <div class="log-controls">
+                <input type="text" id="log-filter" class="input input-sm" placeholder="关键词过滤 (如 ERR / BUSY / Attempt)..." />
+                <select id="log-lines" class="input input-sm">
+                  <option value="80">最近 80 行</option>
+                  <option value="200" selected>最近 200 行</option>
+                  <option value="500">最近 500 行</option>
+                </select>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="log-autoscroll" checked />
+                  <span>自动滚底</span>
+                </label>
+                <button class="btn btn-ghost btn-xs" data-action="open_logs_dir">打开目录</button>
+              </div>
+            </div>
+            <div class="log-meta-bar">
+              <span id="full-log-path">--</span>
+              <span id="full-log-updated">--</span>
+            </div>
+            <pre class="log-box log-box-full" id="full-log-box">正在加载日志...</pre>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: CONFIG ==================== -->
+        <section class="view" id="view-config">
+          <form id="config-form" class="config-layout">
+            <div class="config-grid">
+              <!-- Card 1: Provisioning -->
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">抢占与全自动流水线</div>
+                    <div class="card-desc">控制目标 GPU 轮换配比及抢占后自动触发动作（单机与集群均支持）</div>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label>目标 GPU 列表（逗号分隔，如 G4, H100）</label>
+                    <input type="text" name="provision.gpus" placeholder="G4, H100" />
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label>G4 每轮连抢次数</label>
+                      <input type="number" name="provision.g4_rounds" min="0" max="20" />
+                    </div>
+                    <div class="field">
+                      <label>H100 每轮连抢次数（0=仅抢 G4）</label>
+                      <input type="number" name="provision.h100_rounds" min="0" max="20" />
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label>单次最小超时 (s)</label>
+                      <input type="number" name="provision.min_timeout" min="30" max="600" />
+                    </div>
+                    <div class="field">
+                      <label>单次最大超时 (s)</label>
+                      <input type="number" name="provision.max_timeout" min="30" max="600" />
+                    </div>
+                  </div>
+                  <div class="toggle-list">
+                    <label class="toggle-item">
+                      <input type="checkbox" name="provision.auto_deploy" />
+                      <span>抢占成功后自动部署模型（集群模式自动入池，单机模式直出 Cloudflare API）</span>
+                    </label>
+                    <label class="toggle-item">
+                      <input type="checkbox" name="provision.auto_keepalive" />
+                      <span>部署完成后自动启动持久保活与计划任务守护</span>
+                    </label>
+                    <label class="toggle-item">
+                      <input type="checkbox" name="provision.sync_ccswitch" />
+                      <span>部署完成后同步本地 CC Switch / Codex 配置</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 2: Model KV Tuning -->
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">模型与防 KV 池溢出调优</div>
+                    <div class="card-desc">下次部署自动应用（96GB G4 推荐 q8_0 + 768K + 3 槽 × 256K）</div>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field-row">
+                    <div class="field">
+                      <label>KV Cache 量化类型</label>
+                      <select name="deploy.kv_type">
+                        <option value="q8_0">q8_0（推荐：显存减半）</option>
+                        <option value="auto">auto</option>
+                        <option value="f16">f16</option>
+                        <option value="bf16">bf16</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>并发槽位数 (parallel)</label>
+                      <input type="number" name="deploy.parallel" min="1" max="16" />
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label>总上下文 (0=按显存自动)</label>
+                      <input type="number" name="deploy.ctx_size" min="0" step="16384" />
+                    </div>
+                    <div class="field">
+                      <label>单槽上下文上限</label>
+                      <input type="number" name="deploy.ctx_per_slot" min="0" step="16384" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>Codex 自动压缩阈值 (token)</label>
+                    <input type="number" name="deploy.codex_auto_compact_limit" min="16384" max="524288" step="16384" />
+                  </div>
+                  <div class="toggle-list">
+                    <label class="toggle-item">
+                      <input type="checkbox" name="deploy.safe_kv_pool" />
+                      <span>启用 safe_kv_pool（强制 parallel × ctx_per_slot ≤ ctx_size）</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 3: Optional Load Balancing Gateway -->
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">多节点负载均衡网关（可选）</div>
+                    <div class="card-desc">不启用也可完整使用抢占 + 部署 + 保活 + 节点 API 复制</div>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="open_keys_dir">打开密钥目录</button>
+                </div>
+                <div class="form-grid">
+                  <label class="toggle-item" style="font-weight:600;">
+                    <input type="checkbox" name="gateway_enabled" id="cfg-gw-enabled" />
+                    <span>启用多节点 VPS 负载均衡网关（需配置下方 VPS 域名与 SSH 隧道密钥）</span>
+                  </label>
+
+                  <div class="mode-callout" id="standalone-callout" style="display:none;">
+                    当前为<strong>单机直连模式（免 VPS）</strong>：抢占 GPU 并部署后，将自动生成 Cloudflare Quick Tunnel 公网地址，在「节点配置与 API 接入」中可直接复制 OpenAI / Anthropic 地址与 API Key，无需任何 VPS 服务器。
+                  </div>
+
+                  <div id="gw-fields-wrap" class="form-grid">
+                    <div class="field">
+                      <label>网关公开入口 (sg_fixed_url)</label>
+                      <input type="text" name="sg_fixed_url" placeholder="https://your-domain.example/qwen" />
+                    </div>
+                    <div class="field-row">
+                      <div class="field">
+                        <label>VPS 隧道主机 IP (sg_tunnel_host)</label>
+                        <input type="text" name="sg_tunnel_host" placeholder="例如 1.2.3.4" />
+                      </div>
+                      <div class="field">
+                        <label>动态端口池 (sg_tunnel_port_pool)</label>
+                        <input type="text" name="sg_tunnel_port_pool" placeholder="18100-18199" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label>模型别名 (model)</label>
+                    <input type="text" name="model" placeholder="Qwen4-35B-A3B-Uncensored" />
+                  </div>
+                  <div class="field">
+                    <label>自定义固定 API Key（留空则单机部署时自动生成）</label>
+                    <div class="secret-row">
+                      <input type="password" name="api_key" id="cfg-api-key" placeholder="sk-qwen4-..." />
+                      <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-key">显示</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 4: Keepalive, Proxy & Auto-Update -->
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">保活、代理与版本升级设置</div>
+                    <div class="card-desc">v2.9 静默无黑窗守护 + 30s 心跳流 + GitHub Releases 自动升级</div>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field-row">
+                    <div class="field">
+                      <label>巡检最小间隔 (s)</label>
+                      <input type="number" name="min_interval" min="60" max="3600" />
+                    </div>
+                    <div class="field">
+                      <label>巡检最大间隔 (s)</label>
+                      <input type="number" name="max_interval" min="60" max="3600" />
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label>连续 IDLE 自愈阈值 (0=关)</label>
+                      <input type="number" name="idle_restart_rounds" min="0" max="20" />
+                    </div>
+                    <div class="field">
+                      <label>Colab 代理模式</label>
+                      <input type="text" name="colab_proxy" placeholder="auto / 空串=直连 / 代理URL" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>Colab CLI 路径（留空自动查找 ~/.local/bin/colab）</label>
+                    <input type="text" name="colab_exe" placeholder="留空自动探测" />
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label>更新发版仓库 (owner/repo)</label>
+                      <input type="text" name="update_repo" placeholder="CleoCheng/qwen4-colab-console" />
+                    </div>
+                    <div class="field">
+                      <label>GitHub Token（公开仓库可留空）</label>
+                      <input type="password" name="github_token" placeholder="私有仓库才需要填写" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="config-footer card">
+              <div class="config-path" id="cfg-file-path">配置文件: --</div>
+              <div class="config-btns">
+                <button type="button" class="btn btn-ghost" id="btn-reload-cfg">重新加载</button>
+                <button type="submit" class="btn btn-primary">保存并同步配置</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal -->
+  <div class="modal-backdrop" id="confirm-modal" style="display:none;">
+    <div class="modal-box">
+      <div class="modal-title" id="modal-title">请确认操作</div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="modal-cancel">取消</button>
+        <button class="btn btn-danger" id="modal-ok">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-Update Modal -->
+  <div class="modal-backdrop" id="update-modal" style="display:none;">
+    <div class="modal-box modal-box-lg">
+      <div class="modal-title" id="upd-title">检查版本更新</div>
+      <div class="modal-body" id="upd-summary" style="margin-bottom:8px;">正在连接 GitHub Releases...</div>
+      <pre class="update-notes" id="upd-notes" style="display:none;"></pre>
+      <div class="progress-wrap" id="upd-progress-wrap" style="display:none;">
+        <div class="slot-bar">
+          <div class="slot-bar-fill" id="upd-progress-fill" style="width:0%"></div>
+        </div>
+        <div style="font-size:11.5px;color:#94a3b8;margin-top:5px;" id="upd-progress-text">准备下载...</div>
+      </div>
+      <div class="modal-actions" style="margin-top:14px;">
+        <a class="btn btn-ghost" id="upd-release-link" href="#" target="_blank" style="text-decoration:none;display:none;">打开 Release 页面</a>
+        <button class="btn btn-ghost" id="upd-close">关闭</button>
+        <button class="btn btn-primary" id="upd-install-btn" style="display:none;">立即下载并升级</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,138 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0); leave empty to read app/version.py"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-audit:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve and validate version
+        id: ver
+        run: |
+          APP_VER=$(python -c "import sys; sys.path.insert(0, '.'); from app.version import APP_VERSION; print(APP_VERSION)")
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#v}"
+            if [[ "${TAG_VER}" != "${APP_VER}" ]]; then
+              echo "::error::Git tag (${TAG}) does not match app/version.py (${APP_VER})!"
+              exit 1
+            fi
+          else
+            TAG="${{ github.event.inputs.tag }}"
+            [[ -n "${TAG}" ]] || TAG="v${APP_VER}"
+          fi
+          echo "version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${APP_VER}, tag=${TAG}"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run zero-leak & hygiene check
+        run: python scripts/leak_check.py
+
+      - name: Run full test suite
+        run: pytest -v dreammeet-gateway/tests/test_gateway.py app/tests/test_app_backend.py
+
+  build-windows:
+    needs: test-and-audit
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Verify tests on Windows
+        run: pytest -v dreammeet-gateway/tests/test_gateway.py app/tests/test_app_backend.py
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Windows Installer & Portable ZIP
+        shell: pwsh
+        run: .\packaging\build_windows.ps1 -Version "${{ needs.test-and-audit.outputs.version }}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-v${{ needs.test-and-audit.outputs.version }}
+          path: dist/release/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.test-and-audit.outputs.tag }}
+          VER: ${{ needs.test-and-audit.outputs.version }}
+        shell: pwsh
+        run: |
+          $notes = @"
+## Qwen4 GPU 算力控制台 v$env:VER
+
+### 安装与升级方式
+- **Windows 安装版（推荐）**：下载 ``Qwen4Console-Setup-v$env:VER.exe`` 双击安装（无需管理员权限，默认安装至 ``%LOCALAPPDATA%\Programs\Qwen4Console``）。
+  - 后续发版后，只需在应用右上角点击 **「检查更新」→「立即下载并静默升级」** 即可自动校验 SHA-256 并无损升级。
+  - 所有个人配置、API Key、SSH 隧道密钥与日志保存在 ``%LOCALAPPDATA%\Qwen4Console``，升级与重装不会覆盖你的数据。
+- **绿色便携版**：下载 ``Qwen4Console-Portable-v$env:VER-win64.zip`` 解压即可运行（数据保存在同目录 ``data/`` 下）。
+- **校验文件**：``SHA256SUMS.txt`` 提供各安装包 SHA-256 哈希。
+
+### 核心能力
+- **双模式可选**：支持 **单机直连模式（免 VPS，自动出 Cloudflare 公网 API）** 与 **多节点 VPS 负载均衡模式** 一键切换。
+- **节点实时硬件监控**：展示各节点 GPU 型号与显存占用、CPU 型号与核数、系统内存、磁盘空间、量化/KV/上下文参数、以及实际运行时长。
+- **节点凭证一键复制**：每个节点卡片直接展示并可复制 OpenAI Base URL、Anthropic Base URL、节点直连 URL、模型名与可显隐 API Key。
+- **全自动算力流水线**：Colab GPU 自动抢占 → 无头编译与防 KV 溢出部署（768K ``q8_0`` KV + ``safe_kv_pool``）→ 持久保活（30s 心跳流 + 孤儿流自愈 + 无黑窗自动守护）。
+"@
+          $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          $files = (Get-ChildItem -Path "dist\release" -File | ForEach-Object { $_.FullName })
+          $exists = $false
+          try {
+            gh release view $env:TAG *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release edit $env:TAG --title "Qwen4 GPU 算力控制台 $env:TAG" --notes-file $notesPath
+            gh release upload $env:TAG @files --clobber
+          } else {
+            gh release create $env:TAG @files --title "Qwen4 GPU 算力控制台 $env:TAG" --notes-file $notesPath
+          }

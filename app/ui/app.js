@@ -1,0 +1,992 @@
+(() => {
+  const APP_TOKEN = document.querySelector('meta[name="app-token"]')?.content || "";
+
+  const state = {
+    activeView: "overview",
+    ovLogMode: "auto",
+    fullLogSource: "provisioner",
+    lastSnapshot: null,
+    configLoaded: false,
+    busyAction: false,
+    revealedKeys: new Set(),
+    topKeyRevealed: false,
+    updatePollTimer: null,
+  };
+
+  const VIEW_TITLES = {
+    overview: "总览与业务流水线",
+    gateway: "节点配置与 API 接入",
+    logs: "实时日志中心",
+    config: "参数与调优配置",
+  };
+
+  const STAGE_LABELS = {
+    done: "已完成",
+    running: "进行中",
+    warn: "需关注",
+    error: "异常",
+    idle: "待命",
+  };
+
+  // ---------- Helpers ----------
+
+  function escHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function maskSecret(key) {
+    const s = String(key || "").trim();
+    if (!s) return "未配置";
+    if (s.length <= 12) return "••••••••";
+    return `${s.slice(0, 8)}••••••••••••${s.slice(-4)}`;
+  }
+
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s % 60}s`;
+    return `${s}s`;
+  }
+
+  function formatEpochTime(ts) {
+    if (!ts) return "";
+    try {
+      const d = new Date(Number(ts) * 1000);
+      const pad = (x) => String(x).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function shortCpuName(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    return s.replace(/\(R\)|\(TM\)|CPU\s+/gi, "").replace(/\s+/g, " ").trim();
+  }
+
+  function colorizeLogLines(lines, filterText = "") {
+    const needle = filterText.trim().toLowerCase();
+    const filtered = needle
+      ? lines.filter((l) => l.toLowerCase().includes(needle))
+      : lines;
+    if (!filtered.length) {
+      return '<span style="color:#64748b">(暂无匹配日志)</span>';
+    }
+    return filtered
+      .map((line) => {
+        const escaped = escHtml(line);
+        if (/\b(ERR|ERROR|FAIL|FAILED|Exception|Traceback)\b/i.test(line)) {
+          return `<span class="log-line-err">${escaped}</span>`;
+        }
+        if (/\b(WARN|WARNING|注意|HTTP 503|408)\b/i.test(line)) {
+          return `<span class="log-line-warn">${escaped}</span>`;
+        }
+        if (/\b(OK|SUCCESS|已上线|completed|BUSY)\b/.test(line)) {
+          return `<span class="log-line-ok">${escaped}</span>`;
+        }
+        return escaped;
+      })
+      .join("\n");
+  }
+
+  function showToast(msg, kind = "ok") {
+    const stack = document.getElementById("toast-stack");
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      setTimeout(() => el.remove(), 220);
+    }, 3600);
+  }
+
+  async function copyText(text, label = "") {
+    const val = String(text || "").trim();
+    if (!val || val === "--" || val === "未配置") {
+      showToast("当前项为空，无可复制内容", "err");
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(val);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = val;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      const preview = label ? `${label} ` : "";
+      showToast(`已复制 ${preview}(${val.length > 48 ? val.slice(0, 45) + "..." : val})`, "ok");
+    } catch (_) {
+      showToast("复制失败，请手动选中复制", "err");
+    }
+  }
+
+  async function apiFetch(url, options = {}) {
+    const headers = Object.assign({ "X-App-Token": APP_TOKEN }, options.headers || {});
+    if (options.body && typeof options.body === "object") {
+      headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(options.body);
+    }
+    const resp = await fetch(url, Object.assign({}, options, { headers }));
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || data.message || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  // ---------- Modal Confirm ----------
+
+  let modalResolve = null;
+  function askConfirm(bodyText, title = "确认执行操作") {
+    return new Promise((resolve) => {
+      modalResolve = resolve;
+      document.getElementById("modal-title").textContent = title;
+      document.getElementById("modal-body").textContent = bodyText;
+      document.getElementById("confirm-modal").style.display = "flex";
+    });
+  }
+
+  function closeModal(result) {
+    document.getElementById("confirm-modal").style.display = "none";
+    if (modalResolve) {
+      const fn = modalResolve;
+      modalResolve = null;
+      fn(result);
+    }
+  }
+
+  document.getElementById("modal-cancel").addEventListener("click", () => closeModal(false));
+  document.getElementById("modal-ok").addEventListener("click", () => closeModal(true));
+  document.getElementById("confirm-modal").addEventListener("click", (e) => {
+    if (e.target.id === "confirm-modal") closeModal(false);
+  });
+
+  // ---------- Navigation ----------
+
+  function switchView(viewName) {
+    state.activeView = viewName;
+    document.querySelectorAll(".nav-item").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === viewName);
+    });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === `view-${viewName}`);
+    });
+    document.getElementById("topbar-title").textContent = VIEW_TITLES[viewName] || viewName;
+    if (viewName === "logs") refreshFullLogs();
+    if (viewName === "config" && !state.configLoaded) loadConfigForm();
+  }
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  document.querySelectorAll("[data-nav-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.navJump));
+  });
+
+  // ---------- Node Card Rendering (Hardware Specs + Real Uptime + Copyable API) ----------
+
+  function renderNodeCard(n, slotsList = null, detailed = false) {
+    const busy = Number(n.slots_busy || 0);
+    const total = Number(n.slots_total || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((busy / total) * 100)) : 0;
+    const high = pct >= 85;
+    const pillClass = n.healthy ? "pill-ok" : "pill-err";
+    const pillText = n.healthy ? "ONLINE" : "DOWN";
+    const models = (n.models || []).join(", ") || "-";
+    const lat = Math.round(Number(n.latency_ms || 0));
+
+    const hw = n.hardware || {};
+    const rt = n.runtime || {};
+    const acc = n.access || {};
+
+    // Real running uptime
+    const upSec = Number(n.uptime_s || 0);
+    const startedStr = formatEpochTime(n.started_at);
+    const uptimeTitle = startedStr ? `实际启动于 ${startedStr} (来源: ${n.uptime_source || "gateway"})` : "节点实际运行时长";
+    const uptimeBadge = upSec > 0
+      ? `<span class="uptime-pill" title="${escHtml(uptimeTitle)}">⏱ 运行 ${formatDuration(upSec)}</span>`
+      : "";
+
+    const instBadge = hw.instance_type
+      ? `<span class="inst-badge">${escHtml(hw.instance_type)}</span>`
+      : "";
+    const labelTxt = rt.label ? `<span>${escHtml(rt.label)}</span>` : "";
+
+    // Hardware specs formatting
+    const gpuName = hw.gpu_name || "待节点上报 GPU";
+    const vramStr = hw.vram_total_gib
+      ? (hw.vram_used_gib != null ? `${hw.vram_used_gib} / ${hw.vram_total_gib} GiB` : `${hw.vram_total_gib} GiB`)
+      : "--";
+    const cpuModel = shortCpuName(hw.cpu_model);
+    const cpuStr = hw.cpu_cores
+      ? (cpuModel ? `${hw.cpu_cores} 核 · ${cpuModel}` : `${hw.cpu_cores} 核 CPU`)
+      : (cpuModel || "--");
+    const ramStr = hw.ram_total_gib
+      ? (hw.ram_used_gib != null ? `${hw.ram_used_gib} / ${hw.ram_total_gib} GiB` : `${hw.ram_total_gib} GiB`)
+      : "--";
+    const diskStr = hw.disk_total_gib
+      ? `可用 ${hw.disk_free_gib ?? "--"} / ${hw.disk_total_gib} GiB`
+      : "--";
+
+    const hasHw = Boolean(hw.gpu_name || hw.vram_total_gib || hw.cpu_cores || hw.ram_total_gib);
+    const hwGridHtml = hasHw
+      ? `
+        <div class="hw-grid">
+          <div class="hw-item">
+            <span class="hw-label">GPU 型号 &amp; 显存</span>
+            <span class="hw-val" title="${escHtml(gpuName)} (${escHtml(vramStr)})">${escHtml(gpuName)} · ${escHtml(vramStr)}</span>
+          </div>
+          <div class="hw-item">
+            <span class="hw-label">CPU 规格</span>
+            <span class="hw-val" title="${escHtml(cpuStr)}">${escHtml(cpuStr)}</span>
+          </div>
+          <div class="hw-item">
+            <span class="hw-label">系统内存 (RAM)</span>
+            <span class="hw-val">${escHtml(ramStr)}</span>
+          </div>
+          <div class="hw-item">
+            <span class="hw-label">磁盘空间 / 实例标识</span>
+            <span class="hw-val" title="${escHtml(hw.endpoint || diskStr)}">${escHtml(diskStr)}${hw.endpoint ? " · " + escHtml(hw.endpoint.slice(0, 18)) : ""}</span>
+          </div>
+        </div>
+      `
+      : "";
+
+    // Runtime badges
+    const tags = [];
+    if (rt.quant) tags.push(`<span class="rt-tag accent">${escHtml(rt.quant)}</span>`);
+    if (rt.ctx_size) {
+      const ctxK = Math.round(Number(rt.ctx_size) / 1024);
+      const cpsK = rt.ctx_per_slot ? Math.round(Number(rt.ctx_per_slot) / 1024) : 0;
+      const par = rt.parallel || total || 1;
+      tags.push(`<span class="rt-tag">Ctx ${ctxK}K${cpsK ? ` (${par}×${cpsK}K)` : ""}</span>`);
+    }
+    if (rt.kv_type) tags.push(`<span class="rt-tag">KV ${escHtml(rt.kv_type)}</span>`);
+    if (rt.mtp_enabled) tags.push(`<span class="rt-tag accent">MTP 加速</span>`);
+    if (rt.vision_enabled) tags.push(`<span class="rt-tag">Vision 视觉</span>`);
+    if (n.backend_kind) tags.push(`<span class="rt-tag">${escHtml(n.backend_kind)}</span>`);
+    const rtTagsHtml = tags.length ? `<div class="rt-tags">${tags.join("")}</div>` : "";
+
+    // Slot chips (detailed view)
+    let slotChipsHtml = "";
+    if (detailed && Array.isArray(slotsList) && slotsList.length) {
+      slotChipsHtml = `<div class="slot-chips">${slotsList
+        .map((s) => {
+          const ctxK = s.n_ctx ? `${Math.round(s.n_ctx / 1024)}K` : "";
+          return `<span class="slot-chip ${s.busy ? "busy" : ""}">Slot ${escHtml(s.id)} · ${ctxK} · ${
+            s.busy ? "推理中" : "空闲"
+          }</span>`;
+        })
+        .join("")}</div>`;
+    }
+
+    // Per-node copyable API credentials strip
+    const nodeKey = String(n.id || "node");
+    const isRevealed = state.revealedKeys.has(nodeKey);
+    const rawKey = acc.api_key || "";
+    const keyDisplay = isRevealed ? (rawKey || "未配置") : maskSecret(rawKey);
+    const showDirect = Boolean(acc.direct_openai_url && acc.direct_openai_url !== acc.openai_base_url);
+
+    let credsHtml = "";
+    if (acc.openai_base_url || acc.direct_openai_url || rawKey) {
+      const rows = [];
+      if (acc.openai_base_url) {
+        rows.push(`
+          <div class="cred-row">
+            <span class="cred-label">OpenAI API</span>
+            <span class="cred-val" title="${escHtml(acc.openai_base_url)}">${escHtml(acc.openai_base_url)}</span>
+            <div class="cred-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(acc.openai_base_url)}" data-copy-lbl="OpenAI URL">复制</button>
+            </div>
+          </div>
+        `);
+      }
+      if (detailed && acc.anthropic_base_url) {
+        rows.push(`
+          <div class="cred-row">
+            <span class="cred-label">Anthropic API</span>
+            <span class="cred-val" title="${escHtml(acc.anthropic_base_url)}">${escHtml(acc.anthropic_base_url)}</span>
+            <div class="cred-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(acc.anthropic_base_url)}" data-copy-lbl="Anthropic URL">复制</button>
+            </div>
+          </div>
+        `);
+      }
+      if (showDirect) {
+        rows.push(`
+          <div class="cred-row">
+            <span class="cred-label">节点直连 URL</span>
+            <span class="cred-val" title="${escHtml(acc.direct_openai_url)}">${escHtml(acc.direct_openai_url)}</span>
+            <div class="cred-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(acc.direct_openai_url)}" data-copy-lbl="节点直连 URL">复制</button>
+            </div>
+          </div>
+        `);
+      }
+      if (rawKey) {
+        rows.push(`
+          <div class="cred-row">
+            <span class="cred-label">API Key</span>
+            <span class="cred-val secret">${escHtml(keyDisplay)}</span>
+            <div class="cred-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-key="${escHtml(nodeKey)}">${isRevealed ? "隐藏" : "显示"}</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(rawKey)}" data-copy-lbl="API Key">复制</button>
+            </div>
+          </div>
+        `);
+      }
+      if (detailed && acc.model) {
+        rows.push(`
+          <div class="cred-row">
+            <span class="cred-label">模型名称</span>
+            <span class="cred-val" style="color:#e2e8f0;">${escHtml(acc.model)}</span>
+            <div class="cred-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(acc.model)}" data-copy-lbl="模型名称">复制</button>
+            </div>
+          </div>
+        `);
+      }
+      credsHtml = `<div class="node-creds">${rows.join("")}</div>`;
+    }
+
+    return `
+      <div class="node-row">
+        <div class="node-top">
+          <div class="node-title-wrap">
+            <div class="node-id">
+              <span>${escHtml(n.id)}</span>
+              <span class="cluster-pill ${pillClass}">${pillText}</span>
+              ${instBadge}
+            </div>
+            <div class="node-subline">
+              ${labelTxt}
+              <span>模型: ${escHtml(models)}</span>
+              ${startedStr && detailed ? `<span>启动: ${escHtml(startedStr)}</span>` : ""}
+            </div>
+          </div>
+          ${uptimeBadge}
+        </div>
+        ${hwGridHtml}
+        ${rtTagsHtml}
+        <div class="slot-bar-wrap">
+          <div class="slot-bar">
+            <div class="slot-bar-fill ${high ? "high" : ""}" style="width:${pct}%"></div>
+          </div>
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:#cbd5e1">槽位 ${busy}/${total || "-"}</span>
+        </div>
+        <div class="node-metrics">
+          <span>并发: ${n.inflight || 0}</span>
+          ${lat > 0 ? `<span>延迟: ${lat}ms</span>` : ""}
+          ${n.source !== "standalone" ? `<span>累计: ${n.total_requests || 0} 请求 / ${n.total_errors || 0} 错</span>` : ""}
+          ${n.last_error ? `<span style="color:#fca5a5;">${escHtml(n.last_error)}</span>` : ""}
+        </div>
+        ${slotChipsHtml}
+        ${credsHtml}
+      </div>
+    `;
+  }
+
+  function renderSnapshot(snap) {
+    state.lastSnapshot = snap;
+    const gw = snap.gateway || {};
+    const cb = snap.colab || {};
+    const ka = snap.keepalive || {};
+    const pv = snap.provision || {};
+    const wf = snap.workflow || {};
+    const isStandalone = snap.gateway_enabled === false || snap.mode === "standalone";
+
+    // Topbar & Sidebar sync
+    document.getElementById("topbar-clock").textContent = (snap.timestamp || "").slice(11) || "--:--:--";
+    document.getElementById("sidebar-sync-time").textContent = `最后更新 ${snap.timestamp || "--"}`;
+    document.getElementById("brand-mode-sub").textContent = isStandalone
+      ? "单机直连模式 · 免 VPS"
+      : "Colab GPU · 多节点网关";
+
+    const updBtn = document.getElementById("btn-check-update");
+    const lastChk = snap.update_status?.last_check;
+    if (lastChk?.has_update) {
+      updBtn.classList.add("has-update");
+      updBtn.textContent = `v${snap.app_version} → 发现 v${lastChk.latest_version}`;
+    } else {
+      updBtn.classList.remove("has-update");
+      updBtn.textContent = `v${snap.app_version || "1.0.0"} · 检查更新`;
+    }
+
+    const healthy = Number(gw.healthy_nodes || 0);
+    const totalN = Number(gw.total_discovered_nodes || 0);
+    document.getElementById("nav-nodes-badge").textContent = isStandalone
+      ? (healthy ? "直连" : "待命")
+      : `${healthy}/${totalN}`;
+
+    const pill = document.getElementById("cluster-pill");
+    if (isStandalone) {
+      if (healthy >= 1) {
+        pill.className = "cluster-pill pill-ok";
+        pill.textContent = "● 单机直连模式运行中（免 VPS）";
+      } else {
+        pill.className = "cluster-pill pill-idle";
+        pill.textContent = "● 单机直连模式（待部署实例）";
+      }
+    } else if (!gw.ok) {
+      pill.className = "cluster-pill pill-err";
+      pill.textContent = "● 网关连接异常";
+    } else if (healthy >= 2) {
+      pill.className = "cluster-pill pill-ok";
+      pill.textContent = `● 多节点集群在线 (${healthy} 台 · 空闲 ${gw.free_slots}/${gw.total_slots} 槽)`;
+    } else if (healthy === 1) {
+      pill.className = "cluster-pill pill-warn";
+      pill.textContent = `● 单节点兜底在线 (1 台 · 空闲 ${gw.free_slots}/${gw.total_slots} 槽)`;
+    } else {
+      pill.className = "cluster-pill pill-err";
+      pill.textContent = "● 网关无活跃模型节点";
+    }
+
+    // KPI 1: Gateway / Standalone
+    const rs = gw.routing_stats || {};
+    const kpiGw = document.getElementById("kpi-gw-nodes");
+    document.getElementById("kpi-gw-label").textContent = isStandalone ? "单机推理节点" : "网关集群节点";
+    if (isStandalone) {
+      kpiGw.textContent = healthy >= 1 ? "直连在线" : "未部署";
+      kpiGw.className = `kpi-value ${healthy >= 1 ? "text-emerald" : "text-amber"}`;
+      document.getElementById("kpi-gw-sub").textContent = gw.openai_base_url || "抢占并部署后自动生成公网 API";
+    } else {
+      kpiGw.textContent = `${healthy} / ${totalN} 台`;
+      kpiGw.className = `kpi-value ${healthy >= 2 ? "text-emerald" : healthy === 1 ? "text-amber" : "text-rose"}`;
+      document.getElementById("kpi-gw-sub").textContent =
+        `空闲槽位 ${gw.free_slots ?? 0}/${gw.total_slots ?? 0} · 路由 ${rs.total_routed ?? 0} · 切换 ${rs.total_failovers ?? 0}`;
+    }
+
+    // KPI 2: Colab
+    const sessions = cb.sessions || [];
+    const kpiCb = document.getElementById("kpi-colab-state");
+    if (sessions.length > 0) {
+      const s0 = sessions[0];
+      kpiCb.textContent = `${s0.name} · ${s0.hardware}`;
+      kpiCb.className = `kpi-value ${cb.kernel_state === "BUSY" ? "text-emerald" : "text-amber"}`;
+      const connsTxt = cb.conns !== null && cb.conns !== undefined ? ` · conns=${cb.conns}` : "";
+      document.getElementById("kpi-colab-sub").textContent = `${cb.kernel_state}${connsTxt} · ${s0.endpoint}`;
+    } else if (pv.running) {
+      kpiCb.textContent = `抢占中 #${pv.status?.attempt || 0}`;
+      kpiCb.className = "kpi-value text-sky";
+      document.getElementById("kpi-colab-sub").textContent = pv.status?.last_event || "正在轮询分配 GPU...";
+    } else {
+      kpiCb.textContent = "无活跃实例";
+      kpiCb.className = "kpi-value text-amber";
+      document.getElementById("kpi-colab-sub").textContent = cb.error || "可点击「启动全自动抢占」分配 GPU";
+    }
+
+    // KPI 3: Keepalive
+    const kpiKa = document.getElementById("kpi-ka-state");
+    if (ka.running) {
+      kpiKa.textContent = `运行中 · PID ${ka.pid}`;
+      kpiKa.className = "kpi-value text-emerald";
+      const sTxt = ka.stream_running ? `心跳流 PID ${ka.stream_pid}` : "心跳流待挂接";
+      document.getElementById("kpi-ka-sub").textContent = `${sTxt} · 守护${ka.watchdog?.installed ? "已启用" : "未注册"}`;
+    } else if (ka.manual_stopped) {
+      kpiKa.textContent = "已手动停止";
+      kpiKa.className = "kpi-value text-amber";
+      document.getElementById("kpi-ka-sub").textContent = "存在 STOP 标记，守护已暂停不重启";
+    } else {
+      kpiKa.textContent = "未运行";
+      kpiKa.className = "kpi-value text-rose";
+      document.getElementById("kpi-ka-sub").textContent = "等待守护任务自动拉起或手动启动";
+    }
+
+    // KPI 4: Provision / Pipeline
+    const kpiPv = document.getElementById("kpi-pv-state");
+    const phaseMap = {
+      provisioning: ["抢占轮询中", "text-sky"],
+      deploying: ["自动部署中", "text-sky"],
+      done: ["流水线就绪", "text-emerald"],
+      stopped: ["已停止", ""],
+      failed: ["抢占异常", "text-rose"],
+      deploy_failed: ["部署失败", "text-rose"],
+      running: ["正常运行", "text-emerald"],
+      idle: ["空闲待命", ""],
+    };
+    const [pLabel, pCls] = phaseMap[wf.phase] || [wf.phase || "待命", ""];
+    kpiPv.textContent = pLabel;
+    kpiPv.className = `kpi-value ${pCls}`;
+    const sched = (pv.status?.gpu_schedule || []).join(", ") || "G4";
+    document.getElementById("kpi-pv-sub").textContent = pv.running
+      ? `监督 PID ${pv.wrapper_pid || pv.provisioner_pid} · 目标 ${sched}`
+      : pv.pipeline?.claimed_port
+      ? `上次接入端口 127.0.0.1:${pv.pipeline.claimed_port}`
+      : `目标策略: ${sched}`;
+
+    // Stepper & Action Buttons
+    document.getElementById("workflow-phase-tag").textContent = `阶段: ${pLabel}`;
+    document.getElementById("btn-deploy-now").textContent = isStandalone ? "一键单机部署" : "一键部署并入池";
+    const stepperEl = document.getElementById("workflow-stepper");
+    stepperEl.innerHTML = (wf.stages || [])
+      .map(
+        (st) => `
+        <div class="step-box state-${escHtml(st.state)}">
+          <div class="step-top">
+            <span class="step-title">${escHtml(st.title)}</span>
+            <span class="step-badge state-${escHtml(st.state)}">${STAGE_LABELS[st.state] || st.state}</span>
+          </div>
+          <div class="step-detail" title="${escHtml(st.detail)}">${escHtml(st.detail)}</div>
+        </div>
+      `
+      )
+      .join("");
+
+    const btnProvStart = document.getElementById("btn-prov-start");
+    const btnProvStop = document.getElementById("btn-prov-stop");
+    if (pv.running) {
+      btnProvStart.style.display = "none";
+      btnProvStop.style.display = "inline-flex";
+    } else {
+      btnProvStart.style.display = "inline-flex";
+      btnProvStop.style.display = "none";
+    }
+    document.getElementById("btn-deploy-now").disabled = Boolean(pv.manual_deploying || wf.phase === "deploying");
+
+    // Overview Nodes
+    document.getElementById("ov-gw-url").textContent = isStandalone
+      ? (gw.openai_base_url ? `单机直连入口: ${gw.openai_base_url}` : "单机直连模式（部署后自动显示公网 API 与 Key）")
+      : (gw.url ? `多节点统一入口: ${gw.url}` : "入口未配置");
+    const nodes = gw.nodes || [];
+    const ovNodesEl = document.getElementById("ov-node-list");
+    ovNodesEl.innerHTML = nodes.length
+      ? nodes.map((n) => renderNodeCard(n, gw.slots_by_node?.[n.id], false)).join("")
+      : `<div class="empty-hint">${escHtml(gw.error || (isStandalone ? "当前暂无在线实例，点击「启动全自动抢占」开始" : "当前暂无在线节点"))}</div>`;
+
+    // Overview Log
+    if (state.ovLogMode === "auto") {
+      const box = document.getElementById("ov-log-box");
+      box.innerHTML = colorizeLogLines(wf.activity_lines || []);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    // View 2: Gateway / Standalone Access Detail
+    document.getElementById("gw-access-title").textContent = isStandalone
+      ? "单机直连 API 接入凭证（免 VPS 模式）"
+      : "多节点负载均衡统一接入凭证";
+    document.getElementById("ep-openai").textContent = gw.openai_base_url || "--";
+    document.getElementById("ep-anthropic").textContent = gw.anthropic_base_url || "--";
+    document.getElementById("ep-model").textContent = gw.model || "--";
+    document.getElementById("ep-apikey").textContent = state.topKeyRevealed
+      ? (gw.api_key || "未配置")
+      : maskSecret(gw.api_key);
+    document.getElementById("btn-ep-key-toggle").textContent = state.topKeyRevealed ? "隐藏" : "显示";
+
+    document.getElementById("gw-uptime-tag").textContent = isStandalone
+      ? "单机直连模式"
+      : `网关已运行 ${formatDuration(gw.uptime_s)}`;
+    const totalR = Number(rs.total_routed || 0);
+    const hits = Number(rs.affinity_hits || 0);
+    const hitRate = totalR > 0 ? ((hits / totalR) * 100).toFixed(1) : "0.0";
+    document.getElementById("gw-routing-stats").textContent = isStandalone
+      ? "直连 Cloudflare Quick Tunnel（无需 VPS；可在设置中随时开启多节点负载均衡）"
+      : `总路由 ${totalR} · 故障切换 ${rs.total_failovers || 0} · KV亲和命中 ${hitRate}%`;
+
+    const gwDetailEl = document.getElementById("gw-nodes-detail");
+    gwDetailEl.innerHTML = nodes.length
+      ? nodes.map((n) => renderNodeCard(n, gw.slots_by_node?.[n.id], true)).join("")
+      : `<div class="empty-hint">${escHtml(gw.error || "当前暂无已发现节点")}</div>`;
+  }
+
+  // ---------- Polling Loops ----------
+
+  async function pollSnapshot() {
+    try {
+      const snap = await apiFetch("/api/snapshot");
+      renderSnapshot(snap);
+    } catch (err) {
+      const pill = document.getElementById("cluster-pill");
+      pill.className = "cluster-pill pill-err";
+      pill.textContent = "● 本地服务未响应";
+    }
+  }
+
+  async function refreshOverviewManualLog() {
+    if (state.activeView !== "overview" || state.ovLogMode === "auto") return;
+    try {
+      const data = await apiFetch(`/api/logs?source=${encodeURIComponent(state.ovLogMode)}&lines=24`);
+      const box = document.getElementById("ov-log-box");
+      box.innerHTML = colorizeLogLines(data.lines || []);
+      box.scrollTop = box.scrollHeight;
+    } catch (_) {}
+  }
+
+  async function refreshFullLogs() {
+    if (state.activeView !== "logs") return;
+    const lines = document.getElementById("log-lines").value || "200";
+    const filter = document.getElementById("log-filter").value || "";
+    const autoScroll = document.getElementById("log-autoscroll").checked;
+    try {
+      const data = await apiFetch(
+        `/api/logs?source=${encodeURIComponent(state.fullLogSource)}&lines=${encodeURIComponent(lines)}`
+      );
+      document.getElementById("full-log-path").textContent = `${data.label} · ${data.path}`;
+      document.getElementById("full-log-updated").textContent = data.updated_at
+        ? `文件修改时间: ${data.updated_at}`
+        : "文件尚未生成";
+      const box = document.getElementById("full-log-box");
+      box.innerHTML = colorizeLogLines(data.lines || [], filter);
+      if (autoScroll) box.scrollTop = box.scrollHeight;
+    } catch (_) {}
+  }
+
+  // ---------- Delegated Click Handlers (Dynamic Node Cards + Copy + Secret Toggle) ----------
+
+  document.addEventListener("click", (e) => {
+    const copyBtn = e.target.closest("[data-copy-val]");
+    if (copyBtn) {
+      copyText(copyBtn.dataset.copyVal, copyBtn.dataset.copyLbl || "");
+      return;
+    }
+    const toggleBtn = e.target.closest("[data-toggle-node-key]");
+    if (toggleBtn) {
+      const nid = toggleBtn.dataset.toggleNodeKey;
+      if (state.revealedKeys.has(nid)) {
+        state.revealedKeys.delete(nid);
+      } else {
+        state.revealedKeys.add(nid);
+      }
+      if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+    }
+  });
+
+  document.getElementById("btn-ep-key-toggle").addEventListener("click", () => {
+    state.topKeyRevealed = !state.topKeyRevealed;
+    if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+  });
+
+  document.getElementById("btn-ep-key-copy").addEventListener("click", () => {
+    const k = state.lastSnapshot?.gateway?.api_key || "";
+    copyText(k, "API Key");
+  });
+
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const text = document.getElementById(btn.dataset.copy)?.textContent || "";
+      copyText(text);
+    });
+  });
+
+  // ---------- Actions ----------
+
+  async function executeAction(actionName, confirmMsg = "") {
+    if (state.busyAction) return;
+    if (confirmMsg) {
+      const ok = await askConfirm(confirmMsg);
+      if (!ok) return;
+    }
+    state.busyAction = true;
+    try {
+      const res = await apiFetch(`/api/action/${encodeURIComponent(actionName)}`, { method: "POST" });
+      showToast(res.message || "操作已执行", res.ok === false ? "err" : "ok");
+      await pollSnapshot();
+      refreshOverviewManualLog();
+      refreshFullLogs();
+    } catch (err) {
+      showToast(`操作失败: ${err.message}`, "err");
+    } finally {
+      state.busyAction = false;
+    }
+  }
+
+  document.querySelectorAll("[data-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      executeAction(btn.dataset.action, btn.dataset.confirm || "");
+    });
+  });
+
+  document.getElementById("btn-refresh").addEventListener("click", () => executeAction("refresh"));
+
+  // Overview log tabs
+  document.querySelectorAll("[data-ov-log]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.ovLogMode = btn.dataset.ovLog;
+      document.querySelectorAll("[data-ov-log]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      if (state.ovLogMode === "auto" && state.lastSnapshot) {
+        renderSnapshot(state.lastSnapshot);
+      } else {
+        refreshOverviewManualLog();
+      }
+    });
+  });
+
+  // Full log tabs & controls
+  document.querySelectorAll("[data-full-log]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.fullLogSource = btn.dataset.fullLog;
+      document.querySelectorAll("[data-full-log]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      refreshFullLogs();
+    });
+  });
+  document.getElementById("log-filter").addEventListener("input", refreshFullLogs);
+  document.getElementById("log-lines").addEventListener("change", refreshFullLogs);
+
+  // ---------- Auto-Update Modal ----------
+
+  function closeUpdateModal() {
+    document.getElementById("update-modal").style.display = "none";
+    if (state.updatePollTimer) {
+      clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  document.getElementById("upd-close").addEventListener("click", closeUpdateModal);
+  document.getElementById("update-modal").addEventListener("click", (e) => {
+    if (e.target.id === "update-modal") closeUpdateModal();
+  });
+
+  async function openUpdateCheck() {
+    const modal = document.getElementById("update-modal");
+    const titleEl = document.getElementById("upd-title");
+    const sumEl = document.getElementById("upd-summary");
+    const notesEl = document.getElementById("upd-notes");
+    const progWrap = document.getElementById("upd-progress-wrap");
+    const instBtn = document.getElementById("upd-install-btn");
+    const relLink = document.getElementById("upd-release-link");
+
+    titleEl.textContent = "检查 GitHub Release 更新";
+    sumEl.textContent = "正在连接 GitHub Releases API 查询最新版本...";
+    notesEl.style.display = "none";
+    progWrap.style.display = "none";
+    instBtn.style.display = "none";
+    relLink.style.display = "none";
+    modal.style.display = "flex";
+
+    try {
+      const res = await apiFetch("/api/update/check", { method: "POST" });
+      if (res.html_url) {
+        relLink.href = res.html_url;
+        relLink.style.display = "inline-flex";
+      }
+      if (res.has_update) {
+        titleEl.textContent = `发现新版本 v${res.latest_version}`;
+        sumEl.textContent = `当前版本 v${res.current_version} → 最新版本 v${res.latest_version}（仓库 ${res.repo}）。安装升级将保留你的全部配置、密钥与日志。`;
+        if (res.release_notes) {
+          notesEl.textContent = res.release_notes;
+          notesEl.style.display = "block";
+        }
+        if (res.installer_asset || res.portable_asset) {
+          const asset = res.installer_asset || res.portable_asset;
+          const mb = asset.size ? ` (${(asset.size / 1048576).toFixed(1)} MB)` : "";
+          instBtn.textContent = res.is_frozen ? `立即下载并静默升级${mb}` : `下载安装包${mb}`;
+          instBtn.disabled = false;
+          instBtn.style.display = "inline-flex";
+        }
+      } else {
+        titleEl.textContent = `当前已是最新版本 (v${res.current_version})`;
+        sumEl.textContent = `仓库 ${res.repo} 最新发版为 v${res.latest_version}，无需升级。`;
+        if (res.release_notes) {
+          notesEl.textContent = res.release_notes;
+          notesEl.style.display = "block";
+        }
+        if (res.installer_asset) {
+          instBtn.textContent = "重新下载当前版安装包";
+          instBtn.disabled = false;
+          instBtn.style.display = "inline-flex";
+        }
+      }
+    } catch (err) {
+      titleEl.textContent = "检查更新失败";
+      sumEl.textContent = err.message;
+    }
+  }
+
+  document.getElementById("btn-check-update").addEventListener("click", openUpdateCheck);
+
+  document.getElementById("upd-install-btn").addEventListener("click", async () => {
+    const instBtn = document.getElementById("upd-install-btn");
+    const progWrap = document.getElementById("upd-progress-wrap");
+    const progFill = document.getElementById("upd-progress-fill");
+    const progText = document.getElementById("upd-progress-text");
+
+    instBtn.disabled = true;
+    progWrap.style.display = "block";
+    progFill.style.width = "2%";
+    progText.textContent = "正在启动下载任务...";
+
+    try {
+      const res = await apiFetch("/api/update/install", { method: "POST" });
+      showToast(res.message || "开始下载更新包", "ok");
+      if (state.updatePollTimer) clearInterval(state.updatePollTimer);
+      state.updatePollTimer = setInterval(async () => {
+        try {
+          const st = await apiFetch("/api/update/status");
+          progFill.style.width = `${Math.max(2, Number(st.percent || 0))}%`;
+          const mbDone = ((st.downloaded_bytes || 0) / 1048576).toFixed(1);
+          const mbTot = st.total_bytes ? ` / ${(st.total_bytes / 1048576).toFixed(1)} MB` : "";
+          progText.textContent =
+            st.phase === "downloading"
+              ? `${st.message} (${st.percent || 0}% · ${mbDone}${mbTot})`
+              : (st.message || st.phase);
+          if (st.phase === "ready" || st.phase === "error" || st.phase === "launching") {
+            clearInterval(state.updatePollTimer);
+            state.updatePollTimer = null;
+            if (st.phase === "error") {
+              instBtn.disabled = false;
+              showToast(st.message, "err");
+            }
+          }
+        } catch (_) {}
+      }, 600);
+    } catch (err) {
+      instBtn.disabled = false;
+      progText.textContent = `启动失败: ${err.message}`;
+      showToast(err.message, "err");
+    }
+  });
+
+  // ---------- Config Editor ----------
+
+  function setFormValue(form, name, val) {
+    const el = form.elements.namedItem(name);
+    if (!el) return;
+    if (el.type === "checkbox") {
+      el.checked = Boolean(val);
+    } else {
+      el.value = val ?? "";
+    }
+  }
+
+  function syncGatewayFieldsUI() {
+    const enabled = document.getElementById("cfg-gw-enabled").checked;
+    document.getElementById("standalone-callout").style.display = enabled ? "none" : "block";
+    document.getElementById("gw-fields-wrap").classList.toggle("gw-fields-dim", !enabled);
+  }
+
+  document.getElementById("cfg-gw-enabled").addEventListener("change", syncGatewayFieldsUI);
+
+  async function loadConfigForm() {
+    const form = document.getElementById("config-form");
+    try {
+      const cfg = await apiFetch("/api/config");
+      setFormValue(form, "gateway_enabled", cfg.gateway_enabled);
+      setFormValue(form, "colab_exe", cfg.colab_exe);
+      setFormValue(form, "colab_proxy", cfg.colab_proxy);
+      setFormValue(form, "sg_fixed_url", cfg.sg_fixed_url);
+      setFormValue(form, "sg_tunnel_host", cfg.sg_tunnel_host);
+      setFormValue(form, "sg_tunnel_port_pool", cfg.sg_tunnel_port_pool);
+      setFormValue(form, "model", cfg.model);
+      setFormValue(form, "api_key", cfg.api_key);
+      setFormValue(form, "min_interval", cfg.min_interval);
+      setFormValue(form, "max_interval", cfg.max_interval);
+      setFormValue(form, "idle_restart_rounds", cfg.idle_restart_rounds);
+      setFormValue(form, "update_repo", cfg.update_repo);
+      setFormValue(form, "github_token", cfg.github_token);
+
+      const p = cfg.provision || {};
+      setFormValue(form, "provision.gpus", p.gpus);
+      setFormValue(form, "provision.g4_rounds", p.g4_rounds);
+      setFormValue(form, "provision.h100_rounds", p.h100_rounds);
+      setFormValue(form, "provision.min_timeout", p.min_timeout);
+      setFormValue(form, "provision.max_timeout", p.max_timeout);
+      setFormValue(form, "provision.auto_deploy", p.auto_deploy);
+      setFormValue(form, "provision.auto_keepalive", p.auto_keepalive);
+      setFormValue(form, "provision.sync_ccswitch", p.sync_ccswitch);
+
+      const d = cfg.deploy || {};
+      setFormValue(form, "deploy.kv_type", d.kv_type);
+      setFormValue(form, "deploy.parallel", d.parallel);
+      setFormValue(form, "deploy.ctx_size", d.ctx_size);
+      setFormValue(form, "deploy.ctx_per_slot", d.ctx_per_slot);
+      setFormValue(form, "deploy.codex_auto_compact_limit", d.codex_auto_compact_limit);
+      setFormValue(form, "deploy.safe_kv_pool", d.safe_kv_pool);
+
+      syncGatewayFieldsUI();
+      document.getElementById("cfg-file-path").textContent = `配置文件: ${cfg.config_path}`;
+      state.configLoaded = true;
+    } catch (err) {
+      showToast(`读取配置失败: ${err.message}`, "err");
+    }
+  }
+
+  document.getElementById("btn-reload-cfg").addEventListener("click", async () => {
+    await loadConfigForm();
+    showToast("已从磁盘重新加载配置", "ok");
+  });
+
+  document.getElementById("btn-toggle-key").addEventListener("click", (e) => {
+    const inp = document.getElementById("cfg-api-key");
+    const showing = inp.type === "text";
+    inp.type = showing ? "password" : "text";
+    e.target.textContent = showing ? "显示" : "隐藏";
+  });
+
+  document.getElementById("config-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const val = (name) => f.elements.namedItem(name)?.value ?? "";
+    const chk = (name) => Boolean(f.elements.namedItem(name)?.checked);
+    const num = (name) => Number(val(name) || 0);
+
+    const fixedUrl = val("sg_fixed_url").trim().replace(/\/+$/, "");
+    const payload = {
+      gateway_enabled: chk("gateway_enabled"),
+      colab_exe: val("colab_exe").trim(),
+      colab_proxy: val("colab_proxy").trim(),
+      sg_fixed_url: fixedUrl,
+      sg_openai_base_url: fixedUrl ? `${fixedUrl}/v1` : "",
+      sg_tunnel_host: val("sg_tunnel_host").trim(),
+      sg_tunnel_port_pool: val("sg_tunnel_port_pool").trim(),
+      model: val("model").trim(),
+      api_key: val("api_key").trim(),
+      min_interval: num("min_interval"),
+      max_interval: num("max_interval"),
+      idle_restart_rounds: num("idle_restart_rounds"),
+      update_repo: val("update_repo").trim(),
+      github_token: val("github_token").trim(),
+      provision: {
+        gpus: val("provision.gpus").trim(),
+        g4_rounds: num("provision.g4_rounds"),
+        h100_rounds: num("provision.h100_rounds"),
+        min_timeout: num("provision.min_timeout"),
+        max_timeout: num("provision.max_timeout"),
+        auto_deploy: chk("provision.auto_deploy"),
+        auto_keepalive: chk("provision.auto_keepalive"),
+        sync_ccswitch: chk("provision.sync_ccswitch"),
+      },
+      deploy: {
+        kv_type: val("deploy.kv_type"),
+        parallel: num("deploy.parallel"),
+        ctx_size: num("deploy.ctx_size"),
+        ctx_per_slot: num("deploy.ctx_per_slot"),
+        codex_auto_compact_limit: num("deploy.codex_auto_compact_limit"),
+        safe_kv_pool: chk("deploy.safe_kv_pool"),
+      },
+    };
+
+    try {
+      await apiFetch("/api/config", { method: "POST", body: payload });
+      showToast("配置已保存并同步！", "ok");
+      await pollSnapshot();
+    } catch (err) {
+      showToast(`保存失败: ${err.message}`, "err");
+    }
+  });
+
+  // ---------- Boot ----------
+  pollSnapshot();
+  setInterval(pollSnapshot, 2000);
+  setInterval(refreshOverviewManualLog, 2500);
+  setInterval(refreshFullLogs, 2500);
+})();
