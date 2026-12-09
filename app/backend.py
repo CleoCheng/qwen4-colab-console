@@ -234,7 +234,10 @@ class OpsController:
         self._remote_wakeup = threading.Event()
         self._action_lock = threading.Lock()
         self._action_history: list[dict[str, Any]] = []
-        self.updater = UpdateManager(on_request_exit=on_request_exit)
+        self.updater = UpdateManager(
+            on_request_exit=on_request_exit,
+            on_prepare_upgrade=self._prepare_for_inplace_upgrade,
+        )
 
         self._gateway_cache: dict[str, Any] = {
             "ok": False,
@@ -967,6 +970,73 @@ class OpsController:
 
     def get_update_status(self) -> dict[str, Any]:
         return self.updater.get_status()
+
+    def _prepare_for_inplace_upgrade(self) -> None:
+        """Record active background workers & release Qwen4Console.exe file locks before
+        Inno Setup overwrites installation binaries (never touches detached colab.exe stream!)."""
+        resume_file = app_paths.data_root() / "upgrade_resume.json"
+        cfg = ka.load_config()
+        ka_pid = ka.get_pid()
+        pv_pid = pv.provisioner_pid(cfg)
+        wrap_pid = pv.wrapper_pid()
+        resume = {
+            "keepalive": bool(ka_pid) and not ka.STOP_FILE.exists(),
+            "provision": bool(pv_pid or wrap_pid),
+            "from_version": APP_VERSION,
+        }
+        try:
+            resume_file.parent.mkdir(parents=True, exist_ok=True)
+            resume_file.write_text(json.dumps(resume, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        # Stop ONLY headless Qwen4Console.exe workers (no /T on keepalive so colab.exe stream stays alive)
+        for pid in (ka_pid, pv_pid, wrap_pid):
+            if pid and pid != os.getpid():
+                try:
+                    ka.kill_pid(pid, tree=False)
+                except Exception:
+                    pass
+        ka.PID_FILE.unlink(missing_ok=True)
+        pv.WRAPPER_PID.unlink(missing_ok=True)
+
+    def resume_post_upgrade_workers(self) -> None:
+        """If we just restarted after an in-place upgrade, seamlessly resume previous workers."""
+        resume_file = app_paths.data_root() / "upgrade_resume.json"
+        if not resume_file.exists():
+            return
+        try:
+            data = json.loads(resume_file.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            data = {}
+        try:
+            resume_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not isinstance(data, dict):
+            return
+
+        def _resume_bg() -> None:
+            resumed: list[str] = []
+            if data.get("keepalive") and not ka.STOP_FILE.exists() and not ka.get_pid():
+                try:
+                    rc, _ = self._run_cli_capture("keepalive", ka.SELF, ["start"], timeout=30)
+                    if rc == 0:
+                        resumed.append("保活守护")
+                except Exception:
+                    pass
+            if data.get("provision"):
+                cfg = ka.load_config()
+                if not pv.provisioner_pid(cfg) and not pv.wrapper_pid():
+                    try:
+                        rc, _ = self._run_cli_capture("provision", pv.SELF_SCRIPT, ["start"], timeout=45)
+                        if rc == 0:
+                            resumed.append("GPU抢占")
+                    except Exception:
+                        pass
+            if resumed:
+                self._record_event("post_upgrade_resume", True, f"升级至 v{APP_VERSION} 完成，已自动恢复: {'、'.join(resumed)}")
+
+        threading.Thread(target=_resume_bg, name="post-upgrade-resume", daemon=True).start()
 
     # ---------- Colab OAuth2 Account Authorization ----------
 

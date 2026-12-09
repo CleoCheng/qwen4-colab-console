@@ -28,7 +28,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from app.paths import is_frozen
+from app.paths import data_root, is_frozen
 from app.version import (
     APP_VERSION,
     CHECKSUMS_ASSET_NAME,
@@ -172,9 +172,14 @@ def check_latest_release(
 class UpdateManager:
     """Thread-safe download & launch coordinator for in-app updates."""
 
-    def __init__(self, on_request_exit: Optional[Callable[[], None]] = None) -> None:
+    def __init__(
+        self,
+        on_request_exit: Optional[Callable[[], None]] = None,
+        on_prepare_upgrade: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._on_request_exit = on_request_exit
+        self._on_prepare_upgrade = on_prepare_upgrade
         self._state: dict[str, Any] = {
             "phase": "idle",  # idle | checking | downloading | verifying | launching | ready | error
             "percent": 0,
@@ -274,6 +279,7 @@ class UpdateManager:
                     }
                 )
 
+            tmp_part = target_path.with_name(target_path.name + ".part")
             req = urllib.request.Request(
                 asset["url"],
                 headers=_github_headers(github_token, accept="application/octet-stream"),
@@ -281,7 +287,7 @@ class UpdateManager:
             )
             hasher = hashlib.sha256()
             downloaded = 0
-            with opener.open(req, timeout=180) as resp, open(target_path, "wb") as out_fp:
+            with opener.open(req, timeout=180) as resp, open(tmp_part, "wb") as out_fp:
                 total = int(resp.headers.get("Content-Length") or asset.get("size") or 0)
                 while True:
                     chunk = resp.read(65536)
@@ -295,6 +301,7 @@ class UpdateManager:
                         self._state["downloaded_bytes"] = downloaded
                         self._state["total_bytes"] = total
                         self._state["percent"] = pct
+            tmp_part.replace(target_path)
 
             # Optional SHA-256 verification
             if checksums_asset and checksums_asset.get("url"):
@@ -318,13 +325,25 @@ class UpdateManager:
                 with self._lock:
                     self._state["phase"] = "launching"
                     self._state["percent"] = 100
-                    self._state["message"] = "下载校验完成，正在启动静默升级安装程序..."
+                    self._state["message"] = "下载校验完成，正在静默停止后台 worker 并启动升级（升级后自动重启并恢复任务）..."
+                if is_frozen() and self._on_prepare_upgrade is not None:
+                    try:
+                        self._on_prepare_upgrade()
+                    except Exception:
+                        pass
+                install_log = tmp_dir / "install.log"
                 cmd = [str(target_path)]
                 if is_frozen():
-                    cmd += ["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]
-                subprocess.Popen(cmd, cwd=str(tmp_dir))
+                    cmd += ["/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", f"/LOG={install_log}"]
+                pop_kw: dict[str, Any] = {"cwd": str(tmp_dir), "close_fds": True}
+                if os.name == "nt":
+                    pop_kw["creationflags"] = (
+                        getattr(subprocess, "DETACHED_PROCESS", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    )
+                subprocess.Popen(cmd, **pop_kw)
                 if is_frozen() and self._on_request_exit is not None:
-                    time.sleep(1.5)
+                    time.sleep(0.6)
                     self._on_request_exit()
                 else:
                     with self._lock:

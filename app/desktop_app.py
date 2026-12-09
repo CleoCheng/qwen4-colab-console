@@ -146,6 +146,7 @@ def main() -> int:
         os._exit(0)
 
     controller = OpsController(start_pollers=True, on_request_exit=_request_exit)
+    controller.resume_post_upgrade_workers()
     server, _thread, _token, port = start_embedded_server(controller, host="127.0.0.1", port=args.port)
     url = f"http://127.0.0.1:{port}/"
     title = f"{APP_NAME} v{APP_VERSION}"
