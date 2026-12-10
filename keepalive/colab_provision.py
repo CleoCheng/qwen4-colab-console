@@ -67,6 +67,9 @@ GPU_ALIASES = {           # 配置名 -> 服务端可能使用的别名/硬件�
 
 
 def state_dir(cfg):
+    raw_sd = str((cfg or {}).get("provisioner_state_dir") or "").strip()
+    if raw_sd:
+        return Path(raw_sd)
     return Path(cfg["provisioner_dir"]) / "state"
 
 
@@ -287,9 +290,9 @@ def _format_gpu_spec(p):
 
 def build_args(cfg, prov=None):
     p = prov if isinstance(prov, dict) else (cfg.get("provision") or {})
-    prov = Path(cfg["provisioner_dir"])
-    args = [str(prov / PROVISIONER_SCRIPT),
-            "--state-dir", str(prov / "state")]
+    prov_dir = Path(cfg["provisioner_dir"])
+    args = [str(prov_dir / PROVISIONER_SCRIPT),
+            "--state-dir", str(state_dir(cfg))]
     gpu_spec = _format_gpu_spec(p)
     if gpu_spec:
         args += ["--gpus", gpu_spec]
@@ -303,8 +306,11 @@ def build_args(cfg, prov=None):
         args += ["--max-attempts", str(int(p["max_attempts"]))]
     if p.get("high_mem"):
         args += ["--high-mem"]
-    if p.get("auth"):
-        args += ["--auth", str(p["auth"])]
+    eff_auth = str(cfg.get("colab_auth") or p.get("auth") or "").strip()
+    if cfg.get("colab_credentials_file"):
+        eff_auth = "adc"
+    if eff_auth:
+        args += ["--auth", eff_auth]
     if cfg.get("colab_exe"):
         args += ["--colab-exe", str(cfg["colab_exe"])]
     return args
@@ -476,8 +482,7 @@ def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True,
     """执行 deploy_qwen4.py，支持实时流式打印并写入 state/deploy.log。"""
     cmd = ([cfg["colab_exe"]] + ka.base_args(cfg)
            + ["exec", "-s", session, "--timeout", "900", "-f", str(deploy_script)])
-    env = os.environ.copy()
-    env.update(cfg.get("proxy_env") or {})
+    env = ka.colab_subprocess_env(cfg)
     env["PYTHONUNBUFFERED"] = "1"
     deploy_log_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
@@ -569,21 +574,23 @@ def run_deploy(
                 wlog("自动保活已确认运行")
             return True, {"session": sess, "skipped": True, "reason": reason}
 
-    # 1. 同步共享配置进 provisioner/config.json（确保含 sg_tunnel_port_pool 与所属账号 colab_account）
+    # 1. 生成隔离的每账号 deploy_config.json（避免多账号并发部署互相覆盖共享 provisioner/config.json）
     changed = sync_provisioner_config(quiet=True)
     if changed:
         _emit("已同步 provisioner config.json: %s" % ", ".join(changed))
+    pv_cfg_p = prov_dir / "config.json"
+    deploy_cfg_p = sd / "deploy_config.json"
     try:
+        pv_data = json.loads(pv_cfg_p.read_text(encoding="utf-8-sig")) if pv_cfg_p.exists() else {}
         acct_info = ka.detect_colab_account(cfg)
-        acct_email = str(acct_info.get("email") or cfg.get("colab_account") or "").strip()
+        acct_email = str(cfg.get("colab_account") or acct_info.get("email") or "").strip()
         if acct_email:
-            pv_cfg_p = prov_dir / "config.json"
-            pv_data = json.loads(pv_cfg_p.read_text(encoding="utf-8-sig")) if pv_cfg_p.exists() else {}
-            if pv_data.get("colab_account") != acct_email:
-                pv_data["colab_account"] = acct_email
-                pv_cfg_p.write_text(json.dumps(pv_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            pv_data["colab_account"] = acct_email
+        if cfg.get("node_label"):
+            pv_data["node_label"] = str(cfg["node_label"]).strip()
+        deploy_cfg_p.write_text(json.dumps(pv_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except Exception:
-        pass
+        deploy_cfg_p = pv_cfg_p
 
     # 2. 若本机自己挂了保活流，先临时释放内核，避免 colab exec 排队卡死
     paused_stream = False
@@ -612,7 +619,7 @@ def run_deploy(
         if fixed_key_path.exists():
             uploads.append((fixed_key_path, "/content/qwen4_api_key.txt", "统一 API Key"))
 
-    cfg_json = prov_dir / "config.json"
+    cfg_json = deploy_cfg_p if deploy_cfg_p.exists() else (prov_dir / "config.json")
     if cfg_json.exists():
         uploads.append((cfg_json, "/content/config.json", "部署与模式配置"))
 
@@ -808,8 +815,7 @@ def _run_pipeline(cfg, extra_args=None):
         eff_prov.pop("gpu_rounds", None)
     args = build_args(cfg, eff_prov)
 
-    env = os.environ.copy()
-    env.update(cfg.get("proxy_env") or {})
+    env = ka.colab_subprocess_env(cfg)
     out_log = sd / "provisioner.out.log"
     if getattr(sys, "frozen", False):
         prov_cmd = [sys.executable, "--worker", "provisioner"] + args[1:]

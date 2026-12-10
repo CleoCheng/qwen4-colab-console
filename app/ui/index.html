@@ -138,6 +138,28 @@
             </div>
           </div>
 
+          <!-- Multi-Account Authorization & Parallel Provisioning Pool -->
+          <div class="card" id="accounts-pool-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">
+                  多账号授权与并行抢占池
+                  <span class="phase-tag" id="accounts-pool-summary" style="margin-left:8px;">加载中...</span>
+                </div>
+                <div class="card-desc">支持同一控制台绑定多个 Google 账号独立并发抢占、自动部署与保活，抢到后自动汇聚到网关；任意账号可导出跨设备同步令牌直接粘贴到其他设备复用</div>
+              </div>
+              <div class="card-head-actions">
+                <button type="button" class="btn btn-primary btn-xs" data-open-auth-modal="1">+ 绑定账号 / 导入令牌</button>
+                <button type="button" class="btn btn-emerald btn-xs" data-acct-batch="provision_start_all">▶ 全部抢占</button>
+                <button type="button" class="btn btn-warn btn-xs" data-acct-batch="provision_stop_all">■ 全部停抢</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-acct-batch="refresh_all">↻ 刷新账号池</button>
+              </div>
+            </div>
+            <div class="accounts-grid" id="ov-accounts-list">
+              <div class="empty-hint">正在检测已绑定的多账号配置...</div>
+            </div>
+          </div>
+
           <!-- Two-Column Live Workspace -->
           <div class="split-grid">
             <!-- Left: Live Nodes with Hardware & Copyable API -->
@@ -250,6 +272,9 @@
                 <button class="pill-tab" data-full-log="stream">保活流 stderr</button>
               </div>
               <div class="log-controls">
+                <select id="log-account-select" class="input input-sm" title="切换查看全局或指定账号的独立日志">
+                  <option value="">默认 / 全局日志</option>
+                </select>
                 <input type="text" id="log-filter" class="input input-sm" placeholder="关键词过滤 (如 ERR / BUSY / Attempt)..." />
                 <select id="log-lines" class="input input-sm">
                   <option value="80">最近 80 行</option>
@@ -536,43 +561,86 @@
     </div>
   </div>
 
-  <!-- Colab OAuth2 Authorization Modal -->
+  <!-- Unified Multi-Account OAuth2 & Cross-Device Token Modal -->
   <div class="modal-backdrop" id="colab-auth-modal" style="display:none;">
     <div class="modal-box modal-box-lg">
-      <div class="modal-title">🔑 Google Colab 账号授权与切换</div>
+      <div class="modal-title">🔑 绑定 Google Colab 账号 / 导入跨设备令牌</div>
       <div class="auth-current-box" id="auth-modal-current">当前授权状态检测中...</div>
 
       <div class="auth-step">
         <div class="auth-step-head">
-          <span class="auth-step-title">第 1 步：获取并复制授权链接</span>
+          <span class="auth-step-title">第 1 步（新账号首次授权）：统一获取授权链接</span>
           <button type="button" class="btn btn-secondary btn-xs" id="btn-auth-gen">重新生成链接</button>
         </div>
-        <div class="auth-step-desc">点击「在浏览器打开」或「复制链接」到已登录目标 Google Colab 账号的浏览器中完成同意，Google 会给出一段授权码（<code>4/0A...</code>）。</div>
-        <textarea id="auth-url-box" class="auth-url-textarea" readonly rows="3" placeholder="点击「重新生成链接」获取 Google OAuth2 授权链接..."></textarea>
+        <div class="auth-step-desc">
+          打开或复制下方统一链接到任意 Google 账号的浏览器（多账号可用无痕窗口），同意后复制页面给出的 <code>4/0A...</code> 授权码。
+          <br/><span style="color:#94a3b8;">提示：Google 原生 <code>4/0A...</code> 为一次性授权码；若需多台设备复用同一账号，请在已绑设备上点「📋 跨设备令牌」直接粘贴到下方即可免登录导入。</span>
+        </div>
+        <textarea id="auth-url-box" class="auth-url-textarea" readonly rows="2" placeholder="正在自动生成统一 Google OAuth2 授权链接..."></textarea>
         <div class="auth-url-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-auth-copy-url">📋 复制授权链接</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-auth-open-browser">🌐 在默认浏览器中打开</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-auth-open-browser">🌐 在默认浏览器打开</button>
         </div>
       </div>
 
       <div class="auth-step">
         <div class="auth-step-head">
-          <span class="auth-step-title">第 2 步：粘贴授权码完成授权</span>
+          <span class="auth-step-title">第 2 步：万能粘贴框（自动识别授权码 或 跨设备复用令牌）</span>
         </div>
-        <div class="auth-step-desc">将浏览器页面显示的授权码粘贴到下方（支持直接粘贴 <code>4/0A...</code> 或完整回调地址），点击提交即可生效，抢占与保活将自动使用该账号。</div>
+        <div class="auth-step-desc">直接粘贴 Google 授权码（<code>4/0A...</code> / 回调网址），<strong>或</strong>粘贴从其他设备导出的跨设备同步令牌（<code>qwen4-auth-v1:...</code>），支持重复添加多个不同账号并行抢占。</div>
         <div class="secret-row">
-          <input type="password" id="auth-code-input" class="input" placeholder="粘贴 Google 返回的授权码 (4/0A...)" autocomplete="off" />
+          <input type="password" id="auth-code-input" class="input" placeholder="粘贴 4/0A... 授权码 或 qwen4-auth-v1:... 跨设备令牌" autocomplete="off" />
           <button type="button" class="btn btn-ghost btn-xs" id="btn-auth-toggle-code">显示</button>
         </div>
+        <div class="field-row" style="margin-top:4px;">
+          <div class="field">
+            <label>该账号目标 GPU（可选，留空跟随全局）</label>
+            <input type="text" id="auth-acct-gpus" class="input input-sm" placeholder="如 G4, H100 或仅 G4" />
+          </div>
+          <div class="field">
+            <label>该账号独立代理（可选，留空跟随全局）</label>
+            <input type="text" id="auth-acct-proxy" class="input input-sm" placeholder="如 http://127.0.0.1:7897 或 direct" />
+          </div>
+        </div>
         <div class="auth-feedback" id="auth-modal-feedback" style="display:none;"></div>
+        <div class="portable-export-box" id="auth-portable-result" style="display:none;">
+          <span class="portable-export-tip">✓ 已生成跨设备复用令牌（可粘贴到任意其他电脑免登录绑定，请妥善保管勿公开）：</span>
+          <button type="button" class="btn btn-emerald btn-xs" id="btn-auth-copy-portable">📋 复制跨设备令牌</button>
+        </div>
       </div>
 
-      <div class="modal-actions" style="justify-content:space-between;margin-top:16px;">
-        <button type="button" class="btn btn-danger-outline btn-sm" id="btn-auth-logout">清除当前授权</button>
+      <div class="modal-actions" style="justify-content:space-between;margin-top:14px;">
+        <button type="button" class="btn btn-danger-outline btn-sm" id="btn-auth-logout" title="仅清除旧版全局 Keyring 凭证，不影响多账号池">清除旧单账号凭据</button>
         <div style="display:flex;gap:8px;">
           <button type="button" class="btn btn-ghost" id="btn-auth-close">关闭</button>
-          <button type="button" class="btn btn-primary" id="btn-auth-submit">✓ 提交授权码并授权</button>
+          <button type="button" class="btn btn-primary" id="btn-auth-submit">✓ 绑定到多账号池</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Per-Account Quick Settings Modal -->
+  <div class="modal-backdrop" id="account-edit-modal" style="display:none;">
+    <div class="modal-box">
+      <div class="modal-title" id="acct-edit-title">⚙ 账号独立抢占与代理策略</div>
+      <div class="form-grid" style="margin-bottom:14px;">
+        <input type="hidden" id="acct-edit-id" />
+        <div class="field">
+          <label>自定义节点标签（展示在网关节点卡片）</label>
+          <input type="text" id="acct-edit-label" class="input" placeholder="留空自动使用 主机名-邮箱前缀" />
+        </div>
+        <div class="field">
+          <label>该账号目标 GPU（留空跟随全局设置）</label>
+          <input type="text" id="acct-edit-gpus" class="input" placeholder="如 G4, H100 或仅 G4" />
+        </div>
+        <div class="field">
+          <label>该账号独立代理（留空跟随全局，填 direct 强制直连）</label>
+          <input type="text" id="acct-edit-proxy" class="input" placeholder="如 http://127.0.0.1:7897 / direct" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-acct-edit-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-acct-edit-save">保存策略</button>
       </div>
     </div>
   </div>

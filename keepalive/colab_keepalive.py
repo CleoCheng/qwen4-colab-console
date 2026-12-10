@@ -62,6 +62,7 @@ Colab 代理（colab_proxy —— 不开 Verge 也能连 Google）：
 """
 import contextlib
 import io
+import base64
 import json
 import os
 import random
@@ -80,6 +81,22 @@ from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
 
 def _resolve_work_dirs():
+    env_work = (os.environ.get("QWEN4_WORK_DIR") or "").strip()
+    env_prov = (os.environ.get("QWEN4_PROVISIONER_DIR") or "").strip()
+    if env_work:
+        wd = Path(env_work).expanduser().resolve()
+        if env_prov:
+            pd = Path(env_prov).expanduser().resolve()
+        elif getattr(sys, "frozen", False):
+            try:
+                from app.paths import ensure_user_data_seeded, provisioner_dir
+                ensure_user_data_seeded()
+                pd = provisioner_dir()
+            except Exception:
+                pd = wd.parent / "provisioner"
+        else:
+            pd = wd.parent / "colab-gpu-provisioner"
+        return wd, pd
     if getattr(sys, "frozen", False):
         try:
             from app.paths import ensure_user_data_seeded, keepalive_dir, provisioner_dir
@@ -88,17 +105,13 @@ def _resolve_work_dirs():
         except Exception:
             base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Qwen4Console"
             return base / "keepalive", base / "provisioner"
-    env_work = (os.environ.get("QWEN4_WORK_DIR") or "").strip()
-    if env_work:
-        wd = Path(env_work).expanduser().resolve()
-        return wd, wd.parent / "colab-gpu-provisioner"
     here = Path(__file__).resolve().parent
     return here, here.parent / "colab-gpu-provisioner"
 
 
 HERE, PROVISIONER_DIR = _resolve_work_dirs()
 HERE.mkdir(parents=True, exist_ok=True)
-SELF = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else (HERE / "colab_keepalive.py")
+SELF = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(__file__).resolve()
 LOG_FILE = HERE / "colab_keepalive.log"
 PID_FILE = HERE / "colab_keepalive.pid"
 STREAM_PID = HERE / "colab_stream.pid"   # 持久保活流进程号（v2.4）
@@ -127,14 +140,13 @@ PROXY_PROBE_TIMEOUT = 4
 
 DEF_COLAB_AUTH = "oauth2"      # colab CLI --auth 方式；colab_auth 配置可换账号
 DEF_STREAM_CMD = (
-    "%%bash\n"
-    "(while true; do sleep 30; echo \"[keepalive] $(date -u +%H:%M:%S)\"; done) &\n"
-    "KA_HB=$!\n"
-    "trap \"kill $KA_HB 2>/dev/null || true\" EXIT INT TERM\n"
-    "tail -n 5 -F /content/llama-server.log\n"
+    "import time\n"
+    "while True:\n"
+    "    print('[keepalive]', time.strftime('%H:%M:%S', time.gmtime()), flush=True)\n"
+    "    time.sleep(30)\n"
 )
-                            # v2.9 持久保活流：每 30s 输出一行轻量心跳刷新 WS 帧与
-                            # Colab last_activity，防本地代理空闲踢断及远端空闲回收
+                            # v2.10 持久保活流：原生 Python 每 30s flush 一行 iopub 心跳，
+                            # 持续刷新 WS 帧与远端 Jupyter last_activity，防代理踢断与幽灵连接误判
 
 STATUS_TIMEOUT = 45         # colab status 本地硬超时（秒）
 STREAM_SETTLE = 8           # 挂流后静置秒数，再查状态确认内核转 BUSY
@@ -231,11 +243,19 @@ def load_config():
     else:
         prov_dir = PROVISIONER_DIR
 
+    raw_pstate = str(cfg.get("provisioner_state_dir") or "").strip()
+    if raw_pstate:
+        prov_state_dir = Path(raw_pstate).expanduser()
+        if not prov_state_dir.is_absolute():
+            prov_state_dir = (HERE / prov_state_dir).resolve()
+    else:
+        prov_state_dir = prov_dir / "state"
+
     session = cfg.get("session")
     session_src = "colab_config.json" if session else ""
     if not session:
         try:
-            sj = json.loads((prov_dir / "state" / "success.json")
+            sj = json.loads((prov_state_dir / "success.json")
                             .read_text(encoding="utf-8"))
             session = sj["session"]["name"]
             session_src = "state/success.json"
@@ -252,7 +272,7 @@ def load_config():
 
     deploy_data = {}
     try:
-        deploy_data = json.loads((prov_dir / "state" / "deploy_result.json").read_text(encoding="utf-8-sig"))
+        deploy_data = json.loads((prov_state_dir / "deploy_result.json").read_text(encoding="utf-8-sig"))
         if not isinstance(deploy_data, dict):
             deploy_data = {}
     except (OSError, ValueError):
@@ -308,24 +328,33 @@ def load_config():
     if idle_restart < 0:
         idle_restart = 0
 
+    colab_home = str(cfg.get("colab_home") or "").strip()
+    colab_creds_file = str(cfg.get("colab_credentials_file") or "").strip()
+    default_auth = "adc" if colab_creds_file else DEF_COLAB_AUTH
+    eff_auth = str(cfg.get("colab_auth") or default_auth).strip() or default_auth
+    if colab_creds_file and eff_auth == "oauth2":
+        eff_auth = "adc"
+
     return {
         "session": session,
         "session_src": session_src,
         "gateway_enabled": gateway_enabled,
         "colab_account": str(cfg.get("colab_account") or "").strip(),
+        "colab_home": colab_home,
+        "colab_credentials_file": colab_creds_file,
         "node_label": str(cfg.get("node_label") or "").strip(),
         "base_url": base,
         "api_key": key,
         "model": model,
         "colab_exe": colab_exe,
-        "colab_auth": (str(cfg.get("colab_auth") or DEF_COLAB_AUTH).strip()
-                       or DEF_COLAB_AUTH),
+        "colab_auth": eff_auth,
         "stream_cmd": (str(cfg.get("keepalive_stream_cmd")
                          or DEF_STREAM_CMD)),
         "min_interval": mn,
         "max_interval": mx,
         "idle_restart_rounds": idle_restart,
         "provisioner_dir": str(prov_dir),
+        "provisioner_state_dir": str(prov_state_dir),
         "proxy_mode": proxy_mode,
         "vps_proxy": vps_proxy,
         "proxy_desc": proxy_desc,
@@ -347,11 +376,39 @@ def _no_window_kwargs():
     return {}
 
 
+def colab_subprocess_env(cfg):
+    """Build isolated subprocess environment for colab CLI / venv Python calls.
+    Supports per-account isolated USERPROFILE/HOME and GOOGLE_APPLICATION_CREDENTIALS
+    without mutating the parent console process environment."""
+    env = os.environ.copy()
+    env.update(cfg.get("proxy_env") or {})
+    colab_home = str(cfg.get("colab_home") or "").strip()
+    if colab_home:
+        try:
+            Path(colab_home).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        env["USERPROFILE"] = colab_home
+        env["HOME"] = colab_home
+    cred_file = str(cfg.get("colab_credentials_file") or "").strip()
+    if cred_file:
+        env["GOOGLE_APPLICATION_CREDENTIALS"] = cred_file
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def colab_sessions_json_path(cfg=None):
+    colab_home = str((cfg or {}).get("colab_home") or "").strip()
+    if colab_home:
+        return Path(colab_home) / ".config" / "colab-cli" / "sessions.json"
+    return COLAB_SESSIONS_JSON
+
+
 def run_colab(args, cfg, stdin_text=None, timeout=STATUS_TIMEOUT):
     """跑一条 colab CLI，返回 (returncode, 合并输出文本)。"""
     cmd = [cfg["colab_exe"]] + base_args(cfg) + args
-    env = os.environ.copy()
-    env.update(cfg["proxy_env"])
+    env = colab_subprocess_env(cfg)
     kw = {"capture_output": True, "text": True, "encoding": "utf-8",
           "errors": "replace", "timeout": timeout, "env": env}
     kw.update(_no_window_kwargs())
@@ -372,14 +429,16 @@ def run_colab(args, cfg, stdin_text=None, timeout=STATUS_TIMEOUT):
 COLAB_SESSIONS_JSON = Path.home() / ".config" / "colab-cli" / "sessions.json"
 
 
-def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
+def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
     """Query current authenticated Colab Google account email, CCU balance & eligible GPUs.
-    Uses sibling venv python (`colab_cli.auth.get_credentials()`) and caches locally."""
+    Supports both isolated per-account ADC credentials (`colab_credentials_file`) and
+    default OS keyring OAuth2 credentials."""
     now = time.time()
     override_acct = str(cfg.get("colab_account") or "").strip()
-    if not force_refresh and ACCOUNT_CACHE.exists():
+    cpath = Path(cache_path) if cache_path else ACCOUNT_CACHE
+    if not force_refresh and cpath.exists():
         try:
-            cached = json.loads(ACCOUNT_CACHE.read_text(encoding="utf-8-sig"))
+            cached = json.loads(cpath.read_text(encoding="utf-8-sig"))
             if isinstance(cached, dict) and (now - float(cached.get("fetched_at") or 0.0)) < ttl_s:
                 if override_acct and not cached.get("email"):
                     cached["email"] = override_acct
@@ -401,9 +460,19 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
         return result
 
     snippet = (
-        "import json\n"
+        "import json, os\n"
         "from colab_cli import auth as ca\n"
-        "sess = ca.get_credentials()\n"
+        "cred_path = (os.environ.get('GOOGLE_APPLICATION_CREDENTIALS') or '').strip()\n"
+        "if cred_path and os.path.exists(cred_path):\n"
+        "    from google.oauth2.credentials import Credentials\n"
+        "    from google.auth.transport.requests import Request, AuthorizedSession\n"
+        "    raw_c = json.load(open(cred_path, encoding='utf-8-sig'))\n"
+        "    raw_c.pop('quota_project_id', None)\n"
+        "    creds = Credentials.from_authorized_user_info(raw_c, scopes=ca.PUBLIC_SCOPES)\n"
+        "    creds.refresh(Request())\n"
+        "    sess = AuthorizedSession(creds)\n"
+        "else:\n"
+        "    sess = ca.get_credentials()\n"
         "out = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
         "try:\n"
         "    u = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=10).json()\n"
@@ -427,9 +496,7 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
         "    pass\n"
         "print(json.dumps(out, ensure_ascii=False))\n"
     )
-    env = os.environ.copy()
-    env.update(cfg.get("proxy_env") or {})
-    env["PYTHONUTF8"] = "1"
+    env = colab_subprocess_env(cfg)
     try:
         p = subprocess.run(
             [py_exe, "-c", snippet],
@@ -437,7 +504,7 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
+            timeout=25,
             env=env,
             **_no_window_kwargs(),
         )
@@ -445,15 +512,79 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600):
             parsed = json.loads(p.stdout.strip().splitlines()[-1])
             if isinstance(parsed, dict):
                 result.update(parsed)
-                if override_acct:
+                if override_acct and not result.get("email"):
                     result["email"] = override_acct
                 try:
-                    ACCOUNT_CACHE.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    cpath.parent.mkdir(parents=True, exist_ok=True)
+                    cpath.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 except OSError:
                     pass
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     return result
+
+
+PORTABLE_TOKEN_PREFIX = "qwen4-auth-v1:"
+
+
+def normalize_authorized_user_creds(raw_creds):
+    """Normalize a Google OAuth2 authorized_user credential dict (without quota_project_id)."""
+    if not isinstance(raw_creds, dict):
+        return None
+    rt = str(raw_creds.get("refresh_token") or "").strip()
+    cid = str(raw_creds.get("client_id") or "").strip()
+    csec = str(raw_creds.get("client_secret") or "").strip()
+    if not (rt and cid and csec):
+        return None
+    out = {
+        "type": "authorized_user",
+        "client_id": cid,
+        "client_secret": csec,
+        "refresh_token": rt,
+    }
+    scopes = raw_creds.get("scopes")
+    if isinstance(scopes, list) and scopes:
+        out["scopes"] = [str(s).strip() for s in scopes if str(s).strip()]
+    return out
+
+
+def encode_portable_token(creds_dict):
+    """Encode an authorized_user credentials dict into a single-line cross-device reusable token."""
+    norm = normalize_authorized_user_creds(creds_dict)
+    if not norm:
+        raise ValueError("凭证缺少 refresh_token / client_id / client_secret，无法生成跨设备令牌")
+    raw = json.dumps(norm, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return PORTABLE_TOKEN_PREFIX + b64
+
+
+def decode_portable_token(raw_input):
+    """Try to parse a cross-device reusable token (`qwen4-auth-v1:...` or raw authorized_user JSON).
+    Returns normalized credentials dict, or None if input is not a portable token."""
+    s = str(raw_input or "").strip().strip('"').strip("'").strip()
+    if not s:
+        return None
+    if s.startswith(PORTABLE_TOKEN_PREFIX):
+        b64 = s[len(PORTABLE_TOKEN_PREFIX):].strip()
+        pad = "=" * ((4 - len(b64) % 4) % 4)
+        try:
+            data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"跨设备同步令牌格式损坏，请重新复制完整令牌: {exc}")
+        norm = normalize_authorized_user_creds(data)
+        if not norm:
+            raise ValueError("跨设备同步令牌缺少必需字段 (refresh_token/client_id/client_secret)")
+        return norm
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            data = json.loads(s)
+        except Exception as exc:
+            raise ValueError(f"JSON 凭证解析失败: {exc}")
+        norm = normalize_authorized_user_creds(data)
+        if not norm:
+            raise ValueError("JSON 凭证缺少 refresh_token / client_id / client_secret")
+        return norm
+    return None
 
 
 def extract_oauth_code(raw_input):
@@ -545,19 +676,22 @@ def oauth_generate_auth_url(cfg):
     return {"ok": True, **data}
 
 
-def oauth_exchange_code(cfg, raw_code, code_verifier=""):
-    """Exchange pasted OAuth2 authorization code for credentials and persist into OS keyring."""
+def oauth_exchange_code_to_creds(cfg, raw_code, code_verifier="", save_keyring=False):
+    """Exchange pasted OAuth2 authorization code for portable authorized_user credentials
+    and immediately validate email + CU balance + eligible GPUs."""
     code = extract_oauth_code(raw_code)
     if not code:
-        return {"ok": False, "error": "授权码不能为空，请粘贴浏览器页面显示的授权码。"}
+        return {"ok": False, "error": "授权码不能为空，请粘贴 Google 返回的授权码或跨设备同步令牌。"}
     snippet = (
         "import json, os, sys\n"
         "from importlib import resources\n"
         "from google_auth_oauthlib.flow import InstalledAppFlow\n"
+        "from google.auth.transport.requests import AuthorizedSession\n"
         "from colab_cli import auth as ca\n"
         "inp = json.loads(sys.stdin.read())\n"
         "code = inp['code']\n"
         "verifier = inp.get('code_verifier') or ''\n"
+        "save_kr = bool(inp.get('save_keyring'))\n"
         "cfg_path = os.path.expanduser('~/.colab-cli-oauth-config.json')\n"
         "if os.path.exists(cfg_path):\n"
         "    client_cfg = json.load(open(cfg_path, encoding='utf-8'))\n"
@@ -571,24 +705,127 @@ def oauth_exchange_code(cfg, raw_code, code_verifier=""):
         "token = flow.fetch_token(code=code)\n"
         "flow.oauth2session.scope = token.get('scope')\n"
         "creds = flow.credentials\n"
-        "ca._save_token_to_keyring(creds.to_json())\n"
-        "ca._remove_legacy_token()\n"
-        "print(json.dumps({'saved': True}, ensure_ascii=False))\n"
+        "creds_json_str = creds.to_json()\n"
+        "if save_kr:\n"
+        "    ca._save_token_to_keyring(creds_json_str)\n"
+        "    ca._remove_legacy_token()\n"
+        "sess = AuthorizedSession(creds)\n"
+        "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
+        "try:\n"
+        "    u = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=12).json()\n"
+        "    acct['email'] = str(u.get('email') or '').strip()\n"
+        "except Exception:\n"
+        "    pass\n"
+        "try:\n"
+        "    r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
+        "                 headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)\n"
+        "    txt = r.text\n"
+        "    if txt.startswith(\")]}'\"):\n"
+        "        txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
+        "    d = json.loads(txt)\n"
+        "    if 'currentBalance' in d:\n"
+        "        acct['balance_cu'] = round(float(d['currentBalance']), 2)\n"
+        "    if 'consumptionRateHourly' in d:\n"
+        "        acct['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
+        "    acct['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
+        "    acct['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print(json.dumps({'credentials': json.loads(creds_json_str), 'account': acct}, ensure_ascii=False))\n"
     )
     ok, data = _run_venv_json_helper(
         cfg,
         snippet,
-        stdin_obj={"code": code, "code_verifier": str(code_verifier or "")},
+        stdin_obj={"code": code, "code_verifier": str(code_verifier or ""), "save_keyring": bool(save_keyring)},
         timeout=35,
     )
     if not ok:
         return {"ok": False, "error": f"授权码交换失败: {data}"}
+    norm = normalize_authorized_user_creds(data.get("credentials"))
+    if not norm:
+        return {"ok": False, "error": "Google 未返回 refresh_token，请重新生成链接并确认同意全部权限。"}
+    acct = data.get("account") if isinstance(data.get("account"), dict) else {}
+    acct["fetched_at"] = round(time.time(), 1)
+    return {
+        "ok": True,
+        "credentials": norm,
+        "account": acct,
+        "portable_token": encode_portable_token(norm),
+    }
+
+
+def oauth_validate_credentials(cfg, creds_dict):
+    """Validate an imported authorized_user credentials dict directly against Google userinfo & ccu-info."""
+    norm = normalize_authorized_user_creds(creds_dict)
+    if not norm:
+        return {"ok": False, "error": "凭证无效：缺少 refresh_token / client_id / client_secret"}
+    snippet = (
+        "import json, sys\n"
+        "from google.oauth2.credentials import Credentials\n"
+        "from google.auth.transport.requests import Request, AuthorizedSession\n"
+        "from colab_cli import auth as ca\n"
+        "raw_c = json.loads(sys.stdin.read())\n"
+        "raw_c.pop('quota_project_id', None)\n"
+        "creds = Credentials.from_authorized_user_info(raw_c, scopes=ca.PUBLIC_SCOPES)\n"
+        "creds.refresh(Request())\n"
+        "sess = AuthorizedSession(creds)\n"
+        "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
+        "u_resp = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=12)\n"
+        "if u_resp.status_code == 200:\n"
+        "    acct['email'] = str(u_resp.json().get('email') or '').strip()\n"
+        "r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
+        "             headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)\n"
+        "if r.status_code == 200:\n"
+        "    txt = r.text\n"
+        "    if txt.startswith(\")]}'\"):\n"
+        "        txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
+        "    d = json.loads(txt)\n"
+        "    if 'currentBalance' in d:\n"
+        "        acct['balance_cu'] = round(float(d['currentBalance']), 2)\n"
+        "    if 'consumptionRateHourly' in d:\n"
+        "        acct['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
+        "    acct['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
+        "    acct['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
+        "print(json.dumps({'account': acct}, ensure_ascii=False))\n"
+    )
+    ok, data = _run_venv_json_helper(cfg, snippet, stdin_obj=norm, timeout=30)
+    if not ok:
+        return {"ok": False, "error": f"同步令牌验证失败（可能已被 Google 撤销或代理不可达）: {data}"}
+    acct = data.get("account") if isinstance(data.get("account"), dict) else {}
+    acct["fetched_at"] = round(time.time(), 1)
+    return {
+        "ok": True,
+        "credentials": norm,
+        "account": acct,
+        "portable_token": encode_portable_token(norm),
+    }
+
+
+def oauth_read_keyring_credentials(cfg):
+    """Read existing OS keyring OAuth2 token for seamless auto-migration into multi-account pool."""
+    snippet = (
+        "import json\n"
+        "from colab_cli import auth as ca\n"
+        "raw = ca._get_token_from_keyring()\n"
+        "print(json.dumps({'credentials': json.loads(raw) if raw else None}, ensure_ascii=False))\n"
+    )
+    ok, data = _run_venv_json_helper(cfg, snippet, timeout=15)
+    if not ok or not isinstance(data, dict):
+        return None
+    return normalize_authorized_user_creds(data.get("credentials"))
+
+
+def oauth_exchange_code(cfg, raw_code, code_verifier=""):
+    """Exchange pasted OAuth2 authorization code for credentials and persist into OS keyring."""
+    res = oauth_exchange_code_to_creds(cfg, raw_code, code_verifier=code_verifier, save_keyring=True)
+    if not res.get("ok"):
+        return res
     try:
         ACCOUNT_CACHE.unlink(missing_ok=True)
     except OSError:
         pass
-    acct = detect_colab_account(cfg, force_refresh=True, ttl_s=0)
-    return {"ok": True, "account": acct}
+    acct = res.get("account") or detect_colab_account(cfg, force_refresh=True, ttl_s=0)
+    return {"ok": True, "account": acct, "credentials": res.get("credentials"), "portable_token": res.get("portable_token", "")}
 
 
 def oauth_logout(cfg):
@@ -704,8 +941,7 @@ def _refresh_runtime_proxy_info(cfg, session_name):
         "        raise SystemExit(0)\n"
         "raise SystemExit(3)\n"
     )
-    env = os.environ.copy()
-    env.update(cfg.get("proxy_env") or {})
+    env = colab_subprocess_env(cfg)
     try:
         p = subprocess.run(
             [py, "-B", "-c", code, auth, session_name],
@@ -732,10 +968,11 @@ def _refresh_runtime_proxy_info(cfg, session_name):
 def get_remote_kernel_status(cfg):
     """查询远端 Jupyter 内核真实 execution_state（绕开 colab status 仅读本地
     sessions.json s.running 标记的滞后问题）。返回 (state, detail) 或 (None, '')。"""
-    if not COLAB_SESSIONS_JSON.exists():
+    sess_file = colab_sessions_json_path(cfg)
+    if not sess_file.exists():
         return None, ""
     try:
-        sessions = json.loads(COLAB_SESSIONS_JSON.read_text(encoding="utf-8-sig"))
+        sessions = json.loads(sess_file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None, ""
     s = sessions.get(cfg["session"])
@@ -786,10 +1023,11 @@ def get_remote_kernel_status(cfg):
 
 def interrupt_remote_kernel(cfg):
     """仅用于手动部署时打断远端占用内核的前台 cell（不影响 setsid 隔离的 llama-server/隧道）。"""
-    if not COLAB_SESSIONS_JSON.exists():
+    sess_file = colab_sessions_json_path(cfg)
+    if not sess_file.exists():
         return False
     try:
-        sessions = json.loads(COLAB_SESSIONS_JSON.read_text(encoding="utf-8-sig"))
+        sessions = json.loads(sess_file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
     s = sessions.get(cfg["session"])
@@ -835,6 +1073,24 @@ def _extract_remote_conns(detail):
     """从远端内核状态描述中解析 conns=<int>；解析不到返回 None。"""
     m = re.search(r"conns=(\d+)", str(detail or ""))
     return int(m.group(1)) if m else None
+
+
+def _extract_last_activity_age_s(detail):
+    """从远端内核状态描述中解析 last_activity=<ISO-UTC> 距今秒数；解析不到返回 None。"""
+    m = re.search(r"last_activity=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9:]+))", str(detail or ""))
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            return None
+        age = time.time() - dt.timestamp()
+        return max(0.0, age)
+    except ValueError:
+        return None
 
 
 def get_status(cfg, force_remote=False):
@@ -989,11 +1245,8 @@ def attach_stream(cfg):
     v2.9: 强制 PYTHONUTF8=1 防 Windows GBK 编码崩溃，stderr 落盘 colab_stream.log 便于排障。"""
     cmd = ([cfg["colab_exe"]] + base_args(cfg)
            + ["exec", "-s", cfg["session"], "--timeout", "0"])
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = colab_subprocess_env(cfg)
     env["PYTHONUNBUFFERED"] = "1"
-    env.update(cfg["proxy_env"])
     err_fh = None
     try:
         err_fh = open(STREAM_LOG, "wb")
@@ -1073,46 +1326,67 @@ def kill_stream():
 
 
 def kernel_keepalive(cfg, state=None):
-    """第 1 层（v2.4 持久流 + v2.6 远端核验 + v2.7 IDLE 自愈 + v2.9 conns=0 孤儿流重连）：
-    - 当本地保活流存活且 BUSY -> 正常；
-    - 当本地保活流不在/已断连 -> 强制核验远端 /api/kernels/<id> 的 execution_state 与 conns：
-        * 远端 IDLE -> 立即重挂保活流；
-        * 远端 BUSY 但 conns == 0（孤儿 cell，无 WS 客户端连着，Colab 约 20 分钟会回收）
-          -> 中断孤儿 cell 并立即重挂新的带 30s 心跳保活流；
-        * 远端 BUSY 且 conns >= 1 -> 确实有活跃外部流维持，暂不打扰。"""
+    """第 1 层（v2.10 远端实核 + 防误杀自流 + 幽灵 conns 自愈 + IDLE 自愈）：
+    - 每轮直接核验远端 /api/kernels/<id> 的真实 execution_state / conns / last_activity；
+    - 本地保活流 sid 存活且远端 BUSY 且 conns != 0 -> 绝不因本地 sessions.json 标记清除而误杀；
+    - 远端 BUSY 但 conns == 0 -> 孤儿 cell（无 WS 客户端），立即中断并重挂；
+    - 本地流不在 (sid is None) 且远端 BUSY + last_activity 停滞超 15 分钟连续 2 轮
+      -> 判定为半开幽灵连接 (ghost conns=1)，中断旧 cell 并重挂新保活流。"""
     if state is None:
-        state = {"idle_streak": 0}
+        state = {"idle_streak": 0, "ghost_busy_streak": 0}
     sid = stream_pid()
-    st, detail = get_status_follow(cfg, force_remote=(sid is None))
+    st, detail = get_status_follow(cfg, force_remote=True)
     if st == "ERR":
         say("ERR 内核状态查询失败: %s" % detail)
         return
     if st == "BUSY":
         conns = _extract_remote_conns(detail)
-        if sid is None and conns == 0:
-            # 关键修复 (v2.9)：本地流已死且远端 conns=0，说明只有孤儿 cell 跑着没有 WS 客户端！
-            # 中断孤儿 cell（不影响 setsid 隔离的 llama-server / ssh 隧道），马上重挂新流！
-            say("注意: 本地保活流已断且远端 conns=0 (%s)，中断孤儿 cell 并立即重挂保活流..." % detail)
+        act_age = _extract_last_activity_age_s(detail)
+        if conns == 0:
+            # 远端 conns=0 说明没有任何活跃 WS 客户端连着（无论本地 sid 是否僵死）！
+            state["ghost_busy_streak"] = 0
+            if sid:
+                kill_stream()
+                say("注意: 本地保活流 PID %d 仍在但远端 conns=0 (%s)，已清理死流并中断孤儿 cell 重挂..." % (sid, detail))
+                sid = None
+            else:
+                say("注意: 本地保活流已断且远端 conns=0 (%s)，中断孤儿 cell 并立即重挂保活流..." % detail)
             if interrupt_remote_kernel(cfg):
                 time.sleep(2)
             else:
                 say("WARN 中断孤儿 cell 失败，尝试直接挂接保活流...")
             # 落入下方挂流逻辑
+        elif sid is not None:
+            # 关键修复 (v2.10)：本地流 sid 仍在运行且远端真实 BUSY (conns>=1)，
+            # 绝对不能因为本地 sessions.json 缓存清除 ("[本地标记已清除]") 而误杀自己的保活流！
+            state["idle_streak"] = 0
+            state["ghost_busy_streak"] = 0
+            say("OK  保活流运行中 (PID %d)，内核 BUSY (%s)" % (sid, detail))
+            return
+        elif act_age is not None and act_age >= 900.0:
+            # 本地流不在 (sid is None)，远端虽报 BUSY + conns>=1，但 last_activity 已停滞 >=15 分钟
+            state["ghost_busy_streak"] = int(state.get("ghost_busy_streak", 0)) + 1
+            if state["ghost_busy_streak"] >= 2:
+                say("注意: 本地流不在且远端 BUSY 但 last_activity 已停滞 %ds (conns=%s, 连续 %d 轮)，疑为幽灵连接，中断旧 cell 并重挂保活流..."
+                    % (int(act_age), conns, state["ghost_busy_streak"]))
+                state["ghost_busy_streak"] = 0
+                if interrupt_remote_kernel(cfg):
+                    time.sleep(2)
+                else:
+                    say("WARN 中断疑似幽灵 cell 失败，尝试直接挂接保活流...")
+                # 落入下方挂流逻辑
+            else:
+                state["idle_streak"] = 0
+                say("WARN 本地流不在，远端 BUSY 但 last_activity 已停滞 %ds (conns=%s) [观测 1/2]，下轮仍停滞将自动接管"
+                    % (int(act_age), conns))
+                return
         else:
             state["idle_streak"] = 0
-            if "本地标记已清除" in detail:
-                if sid:
-                    kill_stream()
-                    say("OK  %s；已清理冗余排队的本地流进程 (PID %d)，无需重复挂流"
-                        % (detail, sid))
-                else:
-                    say("OK  %s；远端持久 cell 与活跃连接仍在，无需重复挂流" % detail)
-            elif sid:
-                say("OK  保活流运行中 (PID %d)，内核 BUSY (%s)" % (sid, detail))
-            else:
-                say("OK  内核 BUSY (%s)——活跃外部流维持中；本脚本的流未挂，断连或转 IDLE 时自动接管" % detail)
+            state["ghost_busy_streak"] = 0
+            say("OK  内核 BUSY (%s)——活跃外部流维持中；本脚本的流未挂，断连或转 IDLE 时自动接管" % detail)
             return
-    # IDLE / UNKNOWN / conns=0 孤儿 BUSY -> 挂流
+    # IDLE / UNKNOWN / conns=0 孤儿 BUSY / 幽灵 BUSY -> 挂流
+    state["ghost_busy_streak"] = 0
     if sid:
         kill_stream()      # 流在跑但内核 IDLE：疑指向旧会话，杀掉重挂
         say("注意: 旧保活流 PID %d 在跑但内核 %s，已杀掉重挂" % (sid, st))
@@ -1398,6 +1672,8 @@ def _watchdog_status():
 def ensure_watchdog_task(quiet=False):
     """在 Windows 下注册/刷新用户级计划任务（无需管理员权限），每 2 分钟 + 登录时执行 `ensure`。
     支持电池模式下照常执行；检测到 colab_keepalive.STOP 时不会重启。"""
+    if (os.environ.get("QWEN4_WORK_DIR") or "").strip():
+        return True, "由全局多账号守护托管"
     if os.name != "nt":
         return False, "non-windows"
     if getattr(sys, "frozen", False):
@@ -1527,21 +1803,62 @@ def cmd_ensure():
     """自动守护入口（供计划任务/cron 定期调用）：
     - 若存在手动停止标记 colab_keepalive.STOP -> 静默退出，绝不重启；
     - 若保活循环活着 -> 静默退出；
-    - 否则（意外崩溃/被杀/重启）-> 自动重新拉起保活循环。"""
-    if STOP_FILE.exists():
+    - 否则（意外崩溃/被杀/重启）-> 自动重新拉起保活循环；
+    - 同时巡检多账号池中所有已启用的账号保活进程。"""
+    try:
+        if not STOP_FILE.exists() and not get_pid():
+            cfg = load_config()
+            pid = _spawn_loop_process()
+            say("自动守护: 检测到保活循环未运行且无手动停止标记，已自动拉起 PID %d (session=%s)"
+                % (pid, cfg["session"]))
+    finally:
+        _ensure_multi_account_profiles()
+
+
+def _ensure_multi_account_profiles():
+    """Global watchdog hook: ensure every enabled, non-stopped multi-account profile keepalive is running."""
+    if (os.environ.get("QWEN4_WORK_DIR") or "").strip():
         return
-    if get_pid():
+    accts_dir = HERE.parent / "accounts"
+    if not accts_dir.is_dir():
         return
-    cfg = load_config()
-    pid = _spawn_loop_process()
-    say("自动守护: 检测到保活循环未运行且无手动停止标记，已自动拉起 PID %d (session=%s)"
-        % (pid, cfg["session"]))
+    for pdir in sorted(accts_dir.iterdir()):
+        ka_dir = pdir / "keepalive"
+        if not (ka_dir / "colab_config.json").exists():
+            continue
+        if (ka_dir / "colab_keepalive.STOP").exists():
+            continue
+        if not (ka_dir / "colab_keepalive.ENABLED").exists():
+            continue
+        env = os.environ.copy()
+        env["QWEN4_WORK_DIR"] = str(ka_dir)
+        env["QWEN4_PROVISIONER_DIR"] = str(PROVISIONER_DIR)
+        try:
+            subprocess.run(
+                _self_cmd(["ensure"]),
+                cwd=str(ka_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+                env=env,
+                **_no_window_kwargs(),
+            )
+        except Exception:
+            pass
 
 
 def cmd_start():
     # 手动启动即清除手动停止标记，并注册/刷新自动守护任务
     was_stopped = STOP_FILE.exists()
     STOP_FILE.unlink(missing_ok=True)
+    if (os.environ.get("QWEN4_WORK_DIR") or "").strip():
+        try:
+            (HERE / "colab_keepalive.ENABLED").write_text(
+                datetime.now().isoformat(timespec="seconds") + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
     wd_ok, wd_msg = ensure_watchdog_task(quiet=True)
 
     pid = get_pid()
@@ -1565,6 +1882,7 @@ def cmd_start():
 
 def cmd_stop():
     # 先写手动停止标记，防止守护任务在杀进程瞬间拉起
+    (HERE / "colab_keepalive.ENABLED").unlink(missing_ok=True)
     try:
         STOP_FILE.write_text(
             "manual_stop %s\n" % datetime.now().isoformat(timespec="seconds"),

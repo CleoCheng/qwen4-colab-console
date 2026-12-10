@@ -397,3 +397,145 @@ def test_refresh_balance_action_and_gateway_backfill(console_server, monkeypatch
     assert n0["runtime"]["balance_cu"] == 1888.45
     assert n0["runtime"]["consumption_rate_hourly"] == 12.35
     assert n0["runtime"]["balance_updated_at"] == 1796867000.0
+
+
+def test_portable_token_roundtrip_and_multi_account_pool(console_server, tmp_path, monkeypatch) -> None:
+    from app import backend as bk
+    from app.accounts import AccountPoolManager
+
+    # 1. Portable token encode / decode round-trip & malformed rejection
+    sample_creds = {
+        "client_id": "123456.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-fake-secret",
+        "refresh_token": "1//0gFAKE_REFRESH_TOKEN",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    tok = bk.ka.encode_portable_token(sample_creds)
+    assert tok.startswith("qwen4-auth-v1:")
+    decoded = bk.ka.decode_portable_token(tok)
+    assert decoded["type"] == "authorized_user"
+    assert decoded["refresh_token"] == "1//0gFAKE_REFRESH_TOKEN"
+    assert decoded["client_id"] == sample_creds["client_id"]
+
+    # Non-token input (e.g. Google auth code) returns None cleanly
+    assert bk.ka.decode_portable_token("4/0AbcdAuthCode") is None
+
+    # 2. Isolated multi-account pool bind, export, update, per-account config & logs, delete
+    port, token, ctrl = console_server
+    hdr = {"X-App-Token": token}
+    test_pool = AccountPoolManager(
+        ka_mod=bk.ka,
+        pv_mod=bk.pv,
+        accounts_root=tmp_path / "accounts",
+        build_worker_cmd=lambda w, s, a, d: ctrl._build_worker_cmd(w, s, a, detached=d),
+        decode_output=bk._decode_subprocess_output,
+    )
+    monkeypatch.setattr(ctrl, "accounts", test_pool)
+
+    def _fake_validate(cfg, creds_dict):
+        rt = creds_dict["refresh_token"]
+        email = "alpha@example.com" if "ALPHA" in rt else "beta@example.com"
+        return {
+            "ok": True,
+            "credentials": bk.ka.normalize_authorized_user_creds(creds_dict),
+            "account": {
+                "email": email,
+                "balance_cu": 2500.0 if "ALPHA" in rt else 320.5,
+                "consumption_rate_hourly": 12.35,
+                "eligible_gpus": ["H100", "G4"],
+                "ineligible_gpus": [],
+                "fetched_at": 1796868000.0,
+            },
+            "portable_token": bk.ka.encode_portable_token(creds_dict),
+        }
+
+    monkeypatch.setattr(bk.ka, "oauth_validate_credentials", _fake_validate)
+
+    tok_a = bk.ka.encode_portable_token({**sample_creds, "refresh_token": "1//0gALPHA_TOKEN"})
+    tok_b = bk.ka.encode_portable_token({**sample_creds, "refresh_token": "1//0gBETA_TOKEN"})
+
+    st_a, _, raw_a = _req(
+        port, "POST", "/api/accounts/bind", headers=hdr,
+        body={"input": tok_a, "gpus": "G4, H100", "proxy": "http://127.0.0.1:7897", "label": "ultra-1"},
+    )
+    assert st_a == 200
+    res_a = json.loads(raw_a)
+    assert res_a["ok"] is True and res_a["mode"] == "portable_token"
+    aid_a = res_a["profile"]["id"]
+
+    st_b, _, raw_b = _req(
+        port, "POST", "/api/accounts/bind", headers=hdr,
+        body={"input": tok_b, "gpus": "G4", "proxy": "direct"},
+    )
+    assert st_b == 200
+    aid_b = json.loads(raw_b)["profile"]["id"]
+    assert aid_a != aid_b
+
+    # Verify strict isolation in generated per-account colab_config.json
+    cfg_a = json.loads((tmp_path / "accounts" / aid_a / "keepalive" / "colab_config.json").read_text(encoding="utf-8"))
+    cfg_b = json.loads((tmp_path / "accounts" / aid_b / "keepalive" / "colab_config.json").read_text(encoding="utf-8"))
+    assert cfg_a["colab_auth"] == "adc" and cfg_b["colab_auth"] == "adc"
+    assert cfg_a["colab_home"] != cfg_b["colab_home"]
+    assert cfg_a["colab_credentials_file"] != cfg_b["colab_credentials_file"]
+    assert cfg_a["provisioner_state_dir"] != cfg_b["provisioner_state_dir"]
+    assert cfg_a["provision"]["gpus"] == "G4, H100"
+    assert cfg_b["provision"]["gpus"] == "G4"
+    assert cfg_a["colab_proxy"] == "http://127.0.0.1:7897"
+    assert cfg_b["colab_proxy"] == ""
+
+    # Export portable token & check snapshot summary
+    st_exp, _, raw_exp = _req(port, "POST", "/api/accounts/export", headers=hdr, body={"account_id": aid_a})
+    assert st_exp == 200
+    assert json.loads(raw_exp)["portable_token"] == tok_a
+
+    st_sn, _, raw_sn = _req(port, "GET", "/api/snapshot", headers=hdr)
+    snap = json.loads(raw_sn)
+    assert snap["accounts_summary"]["total"] == 2
+    assert snap["accounts_summary"]["total_balance_cu"] == 2820.5
+
+    # Per-account logs endpoint
+    log_p = tmp_path / "accounts" / aid_a / "provisioner_state" / "provisioner.log"
+    log_p.write_text("[2026-12-10] Attempt #1: requesting G4\n", encoding="utf-8")
+    st_lg, _, raw_lg = _req(port, "GET", f"/api/logs?source=provisioner&account_id={aid_a}", headers=hdr)
+    assert st_lg == 200
+    assert "Attempt #1" in "\n".join(json.loads(raw_lg)["lines"])
+
+    # Update & delete
+    st_up, _, _ = _req(port, "POST", "/api/accounts/update", headers=hdr, body={"account_id": aid_b, "label": "node-b"})
+    assert st_up == 200
+    st_dl, _, _ = _req(port, "POST", "/api/accounts/delete", headers=hdr, body={"account_id": aid_b})
+    assert st_dl == 200
+    assert len(test_pool.list_profiles()) == 1
+
+
+def test_keepalive_v210_never_self_kills_and_recovers_ghost_conns(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from app.backend import ka
+
+    old_iso = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat().replace("+00:00", "Z")
+    fresh_iso = (datetime.now(timezone.utc) - timedelta(seconds=15)).isoformat().replace("+00:00", "Z")
+
+    killed, interrupted, attached = [], [], []
+    monkeypatch.setattr(ka, "say", lambda _msg: None)
+    monkeypatch.setattr(ka, "kill_stream", lambda: killed.append(1) or 999)
+    monkeypatch.setattr(ka, "interrupt_remote_kernel", lambda _cfg: interrupted.append(1) or True)
+    monkeypatch.setattr(ka, "attach_stream", lambda _cfg: (attached.append(1), (888, "mock"))[1])
+    monkeypatch.setattr(ka, "STREAM_SETTLE", 0)
+    monkeypatch.setattr(ka, "get_status", lambda _cfg, force_remote=False: ("BUSY", f"远端内核真实 BUSY (last_activity={fresh_iso}, conns=1)"))
+
+    # Alive local stream + [本地标记已清除] -> MUST NOT kill own stream
+    monkeypatch.setattr(ka, "stream_pid", lambda: 40778)
+    monkeypatch.setattr(
+        ka, "get_status_follow",
+        lambda _cfg, force_remote=False: ("BUSY", f"远端内核真实 BUSY (last_activity={old_iso}, conns=1) [本地标记已清除]"),
+    )
+    st = {"idle_streak": 0, "ghost_busy_streak": 0}
+    ka.kernel_keepalive({"session": "auto-g4"}, st)
+    assert killed == [] and interrupted == [] and attached == []
+
+    # Dead local stream + ghost conns=1 + stale last_activity -> round 1 observes, round 2 recovers
+    monkeypatch.setattr(ka, "stream_pid", lambda: None)
+    ka.kernel_keepalive({"session": "auto-g4"}, st)
+    assert st["ghost_busy_streak"] == 1 and interrupted == []
+    ka.kernel_keepalive({"session": "auto-g4"}, st)
+    assert len(interrupted) == 1 and len(attached) == 1 and st["ghost_busy_streak"] == 0

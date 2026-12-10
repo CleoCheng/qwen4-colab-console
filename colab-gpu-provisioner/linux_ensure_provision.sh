@@ -106,10 +106,9 @@ if [[ -f "${PROV_STATE_DIR}/STOP" ]]; then
   exit 0
 fi
 
-# 2. Skip if auto-deploy is actively running
+# 2. Skip if auto-deploy is actively running (do not reset streak on coincidental 1s cron tick collision)
 if [[ -e "${DEPLOY_LOCK}" ]]; then
   if ! /usr/bin/flock -n "${DEPLOY_LOCK}" true 2>/dev/null; then
-    reset_streak
     vlog "SKIP: linux_auto_deploy.sh holds ${DEPLOY_LOCK}."
     exit 0
   fi

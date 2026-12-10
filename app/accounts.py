@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Multi-account Google Colab profile manager for Qwen4 GPU Operations Console.
+
+Each bound Google account lives in an isolated directory under `<data_root>/accounts/<id>/`:
+  - profile.json          : display label, email, per-account GPU / proxy overrides
+  - credentials.json      : Google OAuth2 authorized_user ADC JSON (portable across devices!)
+  - home/                 : isolated USERPROFILE/HOME -> .config/colab-cli/sessions.json
+  - keepalive/            : isolated colab_config.json, keepalive/stream/provision PIDs & logs
+  - provisioner_state/    : isolated provisioner status/success/deploy logs & deploy_config.json
+
+This allows N Google Colab accounts to run concurrent provisioning, headless model deployment,
+gateway registration (via the dynamic port pool), and independent keepalive loops on the SAME
+machine without ever colliding on Windows Credential Manager or sessions.json.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from app import paths as app_paths
+
+
+def _now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _read_json(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, data: dict[str, Any], *, private: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if private and os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    tmp.replace(path)
+
+
+def _slugify_account_id(email: str, fallback_seed: str = "") -> str:
+    raw = str(email or "").strip().lower()
+    if raw:
+        slug = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+        if len(slug) > 40:
+            h = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+            slug = f"{slug[:31]}_{h}"
+        if slug:
+            return slug
+    seed = fallback_seed or str(time.time_ns())
+    return "acct_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+
+
+def _read_pid_alive(pid_path: Path, ka_mod: Any, *, expected_names: Optional[tuple[str, ...]] = None) -> Optional[int]:
+    if not pid_path.exists():
+        return None
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError):
+        return None
+    if ka_mod.pid_running(pid, expected_names=expected_names):
+        return pid
+    return None
+
+
+class AccountPoolManager:
+    """Manages multiple isolated Google Colab account profiles & concurrent workers."""
+
+    def __init__(
+        self,
+        *,
+        ka_mod: Any,
+        pv_mod: Any,
+        accounts_root: Optional[Path] = None,
+        shared_prov_dir: Optional[Path] = None,
+        build_worker_cmd: Callable[[str, Path, list[str], bool], list[str]],
+        decode_output: Callable[[bytes], str],
+    ) -> None:
+        self._ka = ka_mod
+        self._pv = pv_mod
+        self._root = Path(accounts_root) if accounts_root else app_paths.accounts_dir()
+        self._shared_pv_dir = Path(shared_prov_dir) if shared_prov_dir else app_paths.provisioner_dir()
+        self._build_worker_cmd = build_worker_cmd
+        self._decode_output = decode_output
+        self._lock = threading.RLock()
+        self._runtime_cache: dict[str, dict[str, Any]] = {}
+        self._migrated_checked = False
+        self._root.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def profile_dir(self, account_id: str) -> Path:
+        clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(account_id or "").strip())
+        if not clean:
+            raise ValueError("无效的账号 ID")
+        return self._root / clean
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        profiles: list[dict[str, Any]] = []
+        if not self._root.is_dir():
+            return profiles
+        for d in sorted(self._root.iterdir()):
+            if not d.is_dir():
+                continue
+            meta = _read_json(d / "profile.json")
+            if not meta:
+                continue
+            meta.setdefault("id", d.name)
+            meta.setdefault("email", "")
+            meta.setdefault("label", "")
+            meta.setdefault("gpus", "")
+            meta.setdefault("proxy", "")
+            meta.setdefault("enabled", True)
+            profiles.append(meta)
+        return profiles
+
+    def get_profile(self, account_id: str) -> Optional[dict[str, Any]]:
+        try:
+            pdir = self.profile_dir(account_id)
+        except ValueError:
+            return None
+        meta = _read_json(pdir / "profile.json")
+        if not meta:
+            return None
+        meta.setdefault("id", pdir.name)
+        return meta
+
+    def _effective_shared_prov_dir(self, global_cfg: Optional[dict[str, Any]] = None) -> Path:
+        cfg = global_cfg or self._ka.load_config()
+        raw = str(cfg.get("provisioner_dir") or "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if p.exists():
+                return p
+        return self._shared_pv_dir
+
+    def sync_profile_config(self, account_id: str, raw_global_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Write/refresh an account profile's isolated colab_config.json from global settings."""
+        pdir = self.profile_dir(account_id)
+        profile = _read_json(pdir / "profile.json")
+        if not profile:
+            raise ValueError(f"账号不存在: {account_id}")
+
+        raw_global = dict(raw_global_cfg) if isinstance(raw_global_cfg, dict) else (_read_json(self._ka.CONFIG_FILE) or {})
+        eff_global = self._ka.load_config()
+        shared_pv = self._effective_shared_prov_dir(eff_global)
+
+        ka_dir = pdir / "keepalive"
+        home_dir = pdir / "home"
+        pstate_dir = pdir / "provisioner_state"
+        cred_file = pdir / "credentials.json"
+        for d in (ka_dir, home_dir, pstate_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        cfg = copy.deepcopy(raw_global)
+        cfg["session"] = ""
+        cfg["colab_exe"] = str(raw_global.get("colab_exe") or eff_global.get("colab_exe") or "")
+        cfg["colab_auth"] = "adc"
+        cfg["colab_home"] = str(home_dir)
+        cfg["colab_credentials_file"] = str(cred_file)
+        email = str(profile.get("email") or "").strip()
+        cfg["colab_account"] = email
+        host_tag = socket.gethostname()
+        email_prefix = email.split("@", 1)[0] if "@" in email else account_id
+        cfg["node_label"] = str(profile.get("label") or "").strip() or f"{host_tag}-{email_prefix}"
+        cfg["provisioner_dir"] = str(shared_pv)
+        cfg["provisioner_state_dir"] = str(pstate_dir)
+        cfg.setdefault("keepalive_stream_cmd", self._ka.DEF_STREAM_CMD)
+
+        # Per-account proxy override (empty = inherit global; "direct" = force direct)
+        acct_proxy = str(profile.get("proxy") or "").strip()
+        if acct_proxy:
+            cfg["colab_proxy"] = "" if acct_proxy.lower() in ("direct", "none", "off") else acct_proxy
+
+        # Per-account GPU target override (empty = inherit global)
+        prov = dict(cfg.get("provision") or {}) if isinstance(cfg.get("provision"), dict) else {}
+        prov["auth"] = "adc"
+        acct_gpus = str(profile.get("gpus") or "").strip()
+        if acct_gpus:
+            prov["gpus"] = acct_gpus
+            # Keep only matching gpu_rounds keys when user overrides target GPUs
+            wanted = {g.strip().upper() for g in acct_gpus.split(",") if g.strip()}
+            old_rounds = prov.get("gpu_rounds")
+            if isinstance(old_rounds, dict):
+                kept = {k: v for k, v in old_rounds.items() if str(k).strip().upper() in wanted and int(v or 0) > 0}
+                if kept:
+                    prov["gpu_rounds"] = kept
+                else:
+                    prov.pop("gpu_rounds", None)
+        cfg["provision"] = prov
+
+        _write_json(ka_dir / "colab_config.json", cfg)
+        return cfg
+
+    def sync_all_configs(self, raw_global_cfg: Optional[dict[str, Any]] = None) -> None:
+        raw = raw_global_cfg if isinstance(raw_global_cfg, dict) else (_read_json(self._ka.CONFIG_FILE) or {})
+        for prof in self.list_profiles():
+            try:
+                self.sync_profile_config(prof["id"], raw)
+            except Exception:
+                pass
+
+    def _build_runtime_cfg(self, account_id: str) -> dict[str, Any]:
+        """Build an in-memory resolved config dict compatible with ka.run_colab / ka.detect_colab_account."""
+        pdir = self.profile_dir(account_id)
+        ka_cfg_path = pdir / "keepalive" / "colab_config.json"
+        if not ka_cfg_path.exists():
+            self.sync_profile_config(account_id)
+        raw = _read_json(ka_cfg_path) or {}
+        base = dict(self._ka.load_config())
+
+        proxy_mode = raw.get("colab_proxy", base.get("proxy_mode", "auto"))
+        if not isinstance(proxy_mode, str):
+            proxy_mode = "auto"
+        vps_proxy = str(raw.get("vps_proxy_url") or base.get("vps_proxy") or "").strip()
+        proxy_env, proxy_desc = self._ka.resolve_proxy_env(proxy_mode.strip(), vps_proxy)
+
+        pstate = Path(str(raw.get("provisioner_state_dir") or (pdir / "provisioner_state")))
+        session = str(raw.get("session") or "").strip()
+        if not session:
+            sj = _read_json(pstate / "success.json") or {}
+            session = str((sj.get("session") or {}).get("name") or "auto-g4").strip()
+
+        base.update(
+            {
+                "session": session,
+                "colab_exe": str(raw.get("colab_exe") or base.get("colab_exe") or ""),
+                "colab_auth": "adc",
+                "colab_home": str(raw.get("colab_home") or (pdir / "home")),
+                "colab_credentials_file": str(raw.get("colab_credentials_file") or (pdir / "credentials.json")),
+                "colab_account": str(raw.get("colab_account") or "").strip(),
+                "node_label": str(raw.get("node_label") or "").strip(),
+                "provisioner_dir": str(raw.get("provisioner_dir") or base.get("provisioner_dir") or self._shared_pv_dir),
+                "provisioner_state_dir": str(pstate),
+                "proxy_mode": proxy_mode.strip(),
+                "proxy_env": proxy_env,
+                "proxy_desc": proxy_desc,
+                "provision": raw.get("provision") if isinstance(raw.get("provision"), dict) else base.get("provision", {}),
+            }
+        )
+        return base
+
+    def save_profile_credentials(
+        self,
+        credentials: dict[str, Any],
+        account_info: dict[str, Any],
+        *,
+        gpus: str = "",
+        proxy: str = "",
+        label: str = "",
+    ) -> dict[str, Any]:
+        norm = self._ka.normalize_authorized_user_creds(credentials)
+        if not norm:
+            raise ValueError("凭证缺少 refresh_token / client_id / client_secret")
+        email = str((account_info or {}).get("email") or "").strip()
+        acct_id = _slugify_account_id(email, fallback_seed=norm["refresh_token"])
+        pdir = self.profile_dir(acct_id)
+        existing = _read_json(pdir / "profile.json") or {}
+        now = _now_iso()
+
+        meta = {
+            "id": acct_id,
+            "email": email or existing.get("email") or acct_id,
+            "label": str(label).strip() if label else str(existing.get("label") or "").strip(),
+            "gpus": str(gpus).strip() if gpus else str(existing.get("gpus") or "").strip(),
+            "proxy": str(proxy).strip() if proxy else str(existing.get("proxy") or "").strip(),
+            "enabled": bool(existing.get("enabled", True)),
+            "created_at": existing.get("created_at") or now,
+            "updated_at": now,
+        }
+        for sub in ("home", "keepalive", "provisioner_state"):
+            (pdir / sub).mkdir(parents=True, exist_ok=True)
+        _write_json(pdir / "credentials.json", norm, private=True)
+        _write_json(pdir / "profile.json", meta)
+        if isinstance(account_info, dict) and (account_info.get("email") or account_info.get("balance_cu") is not None):
+            acct_cache = dict(account_info)
+            acct_cache.setdefault("fetched_at", round(time.time(), 1))
+            _write_json(pdir / "keepalive" / "colab_account_cache.json", acct_cache)
+            with self._lock:
+                cur = dict(self._runtime_cache.get(acct_id) or {})
+                cur["account"] = acct_cache
+                cur["updated_at"] = now
+                self._runtime_cache[acct_id] = cur
+
+        self.sync_profile_config(acct_id)
+        return meta
+
+    def ensure_migrated_from_keyring(self) -> Optional[dict[str, Any]]:
+        """On first launch with an empty multi-account pool, auto-import any existing OS keyring account."""
+        with self._lock:
+            if self._migrated_checked:
+                return None
+            self._migrated_checked = True
+        marker = self._root / ".migrated_keyring"
+        if marker.exists() or self.list_profiles():
+            return None
+        try:
+            cfg = self._ka.load_config()
+            creds = self._ka.oauth_read_keyring_credentials(cfg)
+            if not creds:
+                return None
+            val = self._ka.oauth_validate_credentials(cfg, creds)
+            acct = val.get("account") if (val.get("ok") and isinstance(val.get("account"), dict)) else {}
+            if not acct.get("email"):
+                cached = _read_json(self._ka.ACCOUNT_CACHE) or {}
+                if cached.get("email"):
+                    acct = cached
+            meta = self.save_profile_credentials(creds, acct)
+            marker.write_text(f"migrated {meta['id']} at {_now_iso()}\n", encoding="utf-8")
+            return meta
+        except Exception:
+            return None
+
+    def bind_from_input(
+        self,
+        raw_input: str,
+        *,
+        code_verifier: str = "",
+        gpus: str = "",
+        proxy: str = "",
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Unified 1-box binder: auto-detects cross-device reusable token (`qwen4-auth-v1:...` / JSON)
+        vs. one-time Google OAuth2 authorization code (`4/0A...` or callback URL)."""
+        text = str(raw_input or "").strip()
+        if not text:
+            return {"ok": False, "error": "请输入 Google 授权码 (4/0A...) 或跨设备同步令牌 (qwen4-auth-v1:...)"}
+
+        cfg = self._ka.load_config()
+        # 1. Try cross-device portable token / raw authorized_user JSON first
+        try:
+            decoded_creds = self._ka.decode_portable_token(text)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        if decoded_creds is not None:
+            res = self._ka.oauth_validate_credentials(cfg, decoded_creds)
+            if not res.get("ok"):
+                return res
+            meta = self.save_profile_credentials(
+                res["credentials"],
+                res.get("account") or {},
+                gpus=gpus,
+                proxy=proxy,
+                label=label,
+            )
+            return {
+                "ok": True,
+                "mode": "portable_token",
+                "profile": meta,
+                "account": res.get("account") or {},
+                "portable_token": res.get("portable_token") or "",
+            }
+
+        # 2. Otherwise exchange one-time Google authorization code via PKCE
+        if not code_verifier:
+            return {
+                "ok": False,
+                "error": "请先点击「生成/刷新授权链接」打开 Google 授权页获取授权码，或直接粘贴跨设备同步令牌 (qwen4-auth-v1:...)。",
+            }
+        res = self._ka.oauth_exchange_code_to_creds(cfg, text, code_verifier=code_verifier, save_keyring=False)
+        if not res.get("ok"):
+            return res
+        meta = self.save_profile_credentials(
+            res["credentials"],
+            res.get("account") or {},
+            gpus=gpus,
+            proxy=proxy,
+            label=label,
+        )
+        return {
+            "ok": True,
+            "mode": "auth_code",
+            "profile": meta,
+            "account": res.get("account") or {},
+            "portable_token": res.get("portable_token") or "",
+        }
+
+    def export_portable_token(self, account_id: str) -> dict[str, Any]:
+        pdir = self.profile_dir(account_id)
+        meta = _read_json(pdir / "profile.json")
+        creds = _read_json(pdir / "credentials.json")
+        if not meta or not creds:
+            return {"ok": False, "error": "找不到该账号的授权凭证"}
+        try:
+            tok = self._ka.encode_portable_token(creds)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "account_id": account_id, "email": meta.get("email", ""), "portable_token": tok}
+
+    def update_profile(self, account_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        pdir = self.profile_dir(account_id)
+        meta = _read_json(pdir / "profile.json")
+        if not meta:
+            return {"ok": False, "error": f"账号不存在: {account_id}"}
+        if "label" in updates:
+            meta["label"] = str(updates["label"] or "").strip()[:48]
+        if "gpus" in updates:
+            meta["gpus"] = str(updates["gpus"] or "").strip()[:64]
+        if "proxy" in updates:
+            meta["proxy"] = str(updates["proxy"] or "").strip()[:200]
+        if "enabled" in updates:
+            meta["enabled"] = bool(updates["enabled"])
+        meta["updated_at"] = _now_iso()
+        _write_json(pdir / "profile.json", meta)
+        self.sync_profile_config(account_id)
+        return {"ok": True, "profile": meta}
+
+    def delete_profile(self, account_id: str) -> dict[str, Any]:
+        pdir = self.profile_dir(account_id)
+        if not pdir.exists():
+            return {"ok": False, "error": f"账号不存在: {account_id}"}
+        # Stop any running workers for this account first
+        for act in ("provision_stop", "keepalive_stop"):
+            try:
+                self.run_account_action(account_id, act)
+            except Exception:
+                pass
+        shutil.rmtree(pdir, ignore_errors=True)
+        with self._lock:
+            self._runtime_cache.pop(account_id, None)
+        return {"ok": True, "deleted": account_id}
+
+    # ---------- Per-Account Worker Execution ----------
+
+    def _worker_env(self, account_id: str) -> dict[str, str]:
+        pdir = self.profile_dir(account_id)
+        env = os.environ.copy()
+        env["QWEN4_WORK_DIR"] = str(pdir / "keepalive")
+        env["QWEN4_PROVISIONER_DIR"] = str(self._effective_shared_prov_dir())
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        return env
+
+    def _run_profile_cli_capture(
+        self,
+        account_id: str,
+        worker: str,
+        script: Path,
+        args: list[str],
+        timeout: int = 45,
+    ) -> tuple[int, str]:
+        pdir = self.profile_dir(account_id)
+        cmd = self._build_worker_cmd(worker, script, args, False)
+        p = subprocess.run(
+            cmd,
+            cwd=str(pdir / "keepalive"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            env=self._worker_env(account_id),
+            **self._ka._no_window_kwargs(),
+        )
+        stdout_txt = self._decode_output(p.stdout or b"")
+        stderr_txt = self._decode_output(p.stderr or b"")
+        out = (stdout_txt + ("\n" + stderr_txt if stderr_txt else "")).strip()
+        return p.returncode, out
+
+    def _spawn_profile_detached(self, account_id: str, worker: str, script: Path, args: list[str]) -> int:
+        pdir = self.profile_dir(account_id)
+        cmd = self._build_worker_cmd(worker, script, args, True)
+        p = subprocess.Popen(
+            cmd,
+            cwd=str(pdir / "keepalive"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self._worker_env(account_id),
+            **self._ka._detached_popen_kwargs(),
+        )
+        return p.pid
+
+    def run_account_action(self, account_id: str, action: str) -> dict[str, Any]:
+        meta = self.get_profile(account_id)
+        if not meta:
+            return {"ok": False, "error": f"账号不存在: {account_id}"}
+        self.sync_profile_config(account_id)
+        email = meta.get("email") or account_id
+
+        if action == "refresh":
+            info = self.poll_account_once(account_id, force_account_refresh=True)
+            bal = (info.get("account") or {}).get("balance_cu")
+            bal_s = f"（余额 {float(bal):.2f} CU）" if bal is not None else ""
+            return {"ok": True, "message": f"已刷新账号 {email} 状态{bal_s}", "snapshot": info}
+
+        if action == "provision_start":
+            rc, out = self._run_profile_cli_capture(account_id, "provision", self._pv.SELF_SCRIPT, ["start"], timeout=45)
+            ok = rc == 0
+            line0 = out.splitlines()[0] if out else ("已启动抢占流水线" if ok else f"启动失败 (rc={rc})")
+            return {"ok": ok, "message": f"[{email}] {line0}", "detail": out}
+
+        if action == "provision_stop":
+            rc, out = self._run_profile_cli_capture(account_id, "provision", self._pv.SELF_SCRIPT, ["stop"], timeout=30)
+            ok = rc == 0
+            line0 = out.splitlines()[0] if out else ("已停止抢占" if ok else f"停止失败 (rc={rc})")
+            return {"ok": ok, "message": f"[{email}] {line0}", "detail": out}
+
+        if action == "deploy_now":
+            pid = self._spawn_profile_detached(account_id, "provision", self._pv.SELF_SCRIPT, ["deploy"])
+            return {"ok": True, "message": f"[{email}] 已在后台启动一键部署 (PID {pid})"}
+
+        if action == "nightly":
+            pid = self._spawn_profile_detached(account_id, "provision", self._pv.SELF_SCRIPT, ["nightly"])
+            return {"ok": True, "message": f"[{email}] 已启动收工停旧抢新 (PID {pid})"}
+
+        if action == "stop_instance":
+            rc, out = self._run_profile_cli_capture(account_id, "provision", self._pv.SELF_SCRIPT, ["stop-instance"], timeout=100)
+            ok = rc == 0
+            last = out.splitlines()[-1] if out else ("已停止实例" if ok else f"停止失败 (rc={rc})")
+            return {"ok": ok, "message": f"[{email}] {last}", "detail": out}
+
+        if action == "keepalive_start":
+            rc, out = self._run_profile_cli_capture(account_id, "keepalive", self._ka.SELF, ["start"], timeout=30)
+            ok = rc == 0
+            line0 = out.splitlines()[0] if out else ("保活已启动" if ok else f"启动失败 (rc={rc})")
+            return {"ok": ok, "message": f"[{email}] {line0}", "detail": out}
+
+        if action == "keepalive_stop":
+            rc, out = self._run_profile_cli_capture(account_id, "keepalive", self._ka.SELF, ["stop"], timeout=30)
+            ok = rc == 0
+            return {"ok": ok, "message": f"[{email}] 已手动停止保活" if ok else f"[{email}] 停止保活失败 (rc={rc})", "detail": out}
+
+        if action == "keepalive_now":
+            pid = self._spawn_profile_detached(account_id, "keepalive", self._ka.SELF, ["now"])
+            return {"ok": True, "message": f"[{email}] 已触发立即保活探测 (PID {pid})"}
+
+        raise ValueError(f"未知账号操作: {action}")
+
+    def run_batch_action(self, action: str) -> dict[str, Any]:
+        profiles = [p for p in self.list_profiles() if p.get("enabled", True)]
+        if not profiles:
+            return {"ok": False, "message": "账号池暂无已绑定的账号，请先点击「+ 绑定账号」添加至少一个 Google 账号。"}
+
+        action_map = {
+            "provision_start_all": "provision_start",
+            "provision_stop_all": "provision_stop",
+            "keepalive_start_all": "keepalive_start",
+            "keepalive_stop_all": "keepalive_stop",
+            "refresh_all": "refresh",
+        }
+        single_act = action_map.get(action)
+        if not single_act:
+            raise ValueError(f"未知批量操作: {action}")
+
+        results: list[dict[str, Any]] = []
+        ok_cnt = 0
+        for idx, prof in enumerate(profiles):
+            if single_act == "provision_start" and idx > 0:
+                time.sleep(0.6)
+            res = self.run_account_action(prof["id"], single_act)
+            if res.get("ok"):
+                ok_cnt += 1
+            results.append({"account_id": prof["id"], "email": prof.get("email", ""), **res})
+
+        return {
+            "ok": ok_cnt > 0 or len(profiles) == 0,
+            "message": f"批量执行完成：{ok_cnt}/{len(profiles)} 个账号成功",
+            "results": results,
+        }
+
+    # ---------- Concurrent Polling & Snapshot ----------
+
+    def poll_account_once(self, account_id: str, *, force_account_refresh: bool = False) -> dict[str, Any]:
+        pdir = self.profile_dir(account_id)
+        cfg = self._build_runtime_cfg(account_id)
+        ka_dir = pdir / "keepalive"
+
+        sessions_list: list[dict[str, str]] = []
+        sess_err = ""
+        try:
+            active = self._ka.list_sessions(cfg)
+            if active is None:
+                sess_err = "查询会话失败（检查代理或凭证）"
+            else:
+                for name, hw, ep in active:
+                    sessions_list.append({"name": name, "hardware": hw, "endpoint": ep})
+        except Exception as exc:
+            sess_err = f"{type(exc).__name__}: {exc}"
+
+        k_state = "NONE"
+        k_detail = "暂无活跃 Colab 实例"
+        conns = None
+        if sessions_list:
+            try:
+                tmp_cfg = dict(cfg)
+                tmp_cfg["session"] = sessions_list[0]["name"]
+                k_state, k_detail = self._ka.get_status_follow(tmp_cfg, force_remote=True)
+                conns = self._ka._extract_remote_conns(k_detail)
+            except Exception as exc:
+                k_state = "ERR"
+                k_detail = f"{type(exc).__name__}: {exc}"
+        elif sess_err:
+            k_state = "ERR"
+            k_detail = sess_err
+
+        acct_info: dict[str, Any] = {}
+        try:
+            acct_info = self._ka.detect_colab_account(
+                cfg,
+                force_refresh=force_account_refresh,
+                ttl_s=60,
+                cache_path=ka_dir / "colab_account_cache.json",
+            )
+        except Exception:
+            acct_info = _read_json(ka_dir / "colab_account_cache.json") or {}
+
+        snap = {
+            "sessions": sessions_list,
+            "kernel_state": k_state,
+            "kernel_detail": k_detail,
+            "conns": conns,
+            "account": acct_info,
+            "error": sess_err,
+            "updated_at": _now_iso(),
+        }
+        with self._lock:
+            self._runtime_cache[account_id] = snap
+        return snap
+
+    def poll_all_once(self, *, force_account_refresh: bool = False) -> dict[str, dict[str, Any]]:
+        self.ensure_migrated_from_keyring()
+        profiles = self.list_profiles()
+        if not profiles:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(profiles))) as pool:
+            futs = {
+                pool.submit(self.poll_account_once, p["id"], force_account_refresh=force_account_refresh): p["id"]
+                for p in profiles
+            }
+            for fut, aid in futs.items():
+                try:
+                    out[aid] = fut.result()
+                except Exception:
+                    pass
+        return out
+
+    def get_accounts_snapshot(self) -> list[dict[str, Any]]:
+        profiles = self.list_profiles()
+        expected = ("python", "qwen4console") if os.name == "nt" else None
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            cache_copy = copy.deepcopy(self._runtime_cache)
+
+        for meta in profiles:
+            aid = meta["id"]
+            pdir = self.profile_dir(aid)
+            ka_dir = pdir / "keepalive"
+            pstate = pdir / "provisioner_state"
+
+            ka_pid = _read_pid_alive(ka_dir / "colab_keepalive.pid", self._ka, expected_names=expected)
+            stream_pid = _read_pid_alive(ka_dir / "colab_stream.pid", self._ka)
+            ka_stop = (ka_dir / "colab_keepalive.STOP").exists()
+
+            prov_pid = _read_pid_alive(pstate / "provisioner.pid", self._ka, expected_names=expected)
+            wrap_pid = _read_pid_alive(ka_dir / "colab_provision.pid", self._ka, expected_names=expected)
+            prov_st = _read_json(pstate / "status.json") or {}
+            pipe_st = _read_json(pstate / "pipeline_status.json") or {}
+            dep_res = _read_json(pstate / "deploy_result.json") or {}
+
+            rt_cache = cache_copy.get(aid) or {}
+            acct_info = rt_cache.get("account") if isinstance(rt_cache.get("account"), dict) else None
+            if not acct_info:
+                acct_info = _read_json(ka_dir / "colab_account_cache.json") or {"email": meta.get("email", "")}
+            if meta.get("email") and not acct_info.get("email"):
+                acct_info["email"] = meta["email"]
+
+            phase = str(pipe_st.get("phase") or "")
+            if prov_pid and not phase:
+                phase = "provisioning"
+
+            items.append(
+                {
+                    "id": aid,
+                    "email": meta.get("email") or acct_info.get("email") or aid,
+                    "label": meta.get("label") or "",
+                    "gpus": meta.get("gpus") or "",
+                    "proxy": meta.get("proxy") or "",
+                    "enabled": bool(meta.get("enabled", True)),
+                    "created_at": meta.get("created_at") or "",
+                    "account": acct_info,
+                    "sessions": rt_cache.get("sessions") or [],
+                    "kernel_state": rt_cache.get("kernel_state") or "LOADING",
+                    "kernel_detail": rt_cache.get("kernel_detail") or "",
+                    "conns": rt_cache.get("conns"),
+                    "error": rt_cache.get("error") or "",
+                    "updated_at": rt_cache.get("updated_at") or "",
+                    "provision": {
+                        "running": bool(prov_pid or wrap_pid),
+                        "pid": prov_pid,
+                        "wrapper_pid": wrap_pid,
+                        "phase": phase or ("provisioning" if prov_pid else "idle"),
+                        "attempt": prov_st.get("attempt", 0),
+                        "current_gpu": prov_st.get("current_gpu", ""),
+                        "state": prov_st.get("state", ""),
+                        "last_event": prov_st.get("last_event", ""),
+                    },
+                    "keepalive": {
+                        "running": bool(ka_pid),
+                        "pid": ka_pid,
+                        "stream_running": bool(stream_pid),
+                        "stream_pid": stream_pid,
+                        "manual_stopped": ka_stop,
+                    },
+                    "deploy": {
+                        "deployed": bool(dep_res),
+                        "quant": dep_res.get("quant", ""),
+                        "ctx_size": dep_res.get("ctx_size", 0),
+                        "parallel": dep_res.get("parallel", 0),
+                        "cloudflare_url": dep_res.get("cloudflare_url", ""),
+                        "claimed_port": pipe_st.get("claimed_port", ""),
+                    },
+                }
+            )
+        return items
+
+    def get_account_logs(self, account_id: str, source: str, lines: int = 120) -> dict[str, Any]:
+        pdir = self.profile_dir(account_id)
+        if not pdir.exists():
+            return {"source": source, "account_id": account_id, "path": "", "exists": False, "lines": []}
+        ka_dir = pdir / "keepalive"
+        pstate = pdir / "provisioner_state"
+        n = max(10, min(int(lines or 120), 600))
+        mapping: dict[str, tuple[Path, bool]] = {
+            "keepalive": (ka_dir / "colab_keepalive.log", False),
+            "stream": (ka_dir / "colab_stream.log", False),
+            "pipeline": (ka_dir / "colab_provision.log", False),
+            "provisioner": (pstate / "provisioner.log", True),
+            "deploy": (pstate / "deploy.log", False),
+        }
+        path, fmt_pv = mapping.get(source, (pstate / "provisioner.log", True))
+        tail_lines: list[str] = []
+        if path.exists():
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+                tail_lines = [self._pv._format_log_line(l) for l in raw] if fmt_pv else raw
+            except OSError:
+                tail_lines = []
+        return {
+            "source": source,
+            "account_id": account_id,
+            "path": str(path),
+            "exists": path.exists(),
+            "lines": tail_lines,
+        }
+
+    def collect_upgrade_resume_state(self) -> list[dict[str, Any]]:
+        """Capture running keepalive/provision flags across all profiles before silent upgrade."""
+        entries: list[dict[str, Any]] = []
+        for item in self.get_accounts_snapshot():
+            ka_on = bool(item["keepalive"]["running"] and not item["keepalive"]["manual_stopped"])
+            pv_on = bool(item["provision"]["running"])
+            if ka_on or pv_on:
+                entries.append({"id": item["id"], "keepalive": ka_on, "provision": pv_on})
+        return entries
+
+    def resume_after_upgrade(self, entries: list[dict[str, Any]]) -> None:
+        for ent in entries or []:
+            if not isinstance(ent, dict):
+                continue
+            aid = str(ent.get("id") or "").strip()
+            if not aid or not self.get_profile(aid):
+                continue
+            if ent.get("keepalive"):
+                try:
+                    self.run_account_action(aid, "keepalive_start")
+                except Exception:
+                    pass
+            if ent.get("provision"):
+                try:
+                    self.run_account_action(aid, "provision_start")
+                except Exception:
+                    pass

@@ -86,6 +86,10 @@ def app_profile_dir() -> Path:
     return data_root() / ".app_profile"
 
 
+def accounts_dir() -> Path:
+    return data_root() / "accounts"
+
+
 def default_starter_config(prov_dir: Path) -> dict:
     return {
         "_说明": "Qwen4 GPU 算力控制台配置（保存即生效）。支持「单机直连模式（免 VPS）」与「多节点负载均衡网关模式」自由切换。",

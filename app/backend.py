@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app import paths as app_paths
+from app.accounts import AccountPoolManager
 from app.updater import UpdateManager
 from app.version import APP_VERSION, DEFAULT_UPDATE_REPO
 
@@ -255,6 +256,7 @@ class OpsController:
         *,
         start_pollers: bool = True,
         on_request_exit: Optional[Callable[[], None]] = None,
+        accounts_root: Optional[Path] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -264,6 +266,13 @@ class OpsController:
         self.updater = UpdateManager(
             on_request_exit=on_request_exit,
             on_prepare_upgrade=self._prepare_for_inplace_upgrade,
+        )
+        self.accounts = AccountPoolManager(
+            ka_mod=ka,
+            pv_mod=pv,
+            accounts_root=accounts_root,
+            build_worker_cmd=lambda w, s, a, d: self._build_worker_cmd(w, s, a, detached=d),
+            decode_output=_decode_subprocess_output,
         )
 
         self._gateway_cache: dict[str, Any] = {
@@ -296,7 +305,7 @@ class OpsController:
             "error": "",
         }
         self._force_account_refresh = False
-        self._last_pushed_balance_key: tuple[str, Any, Any] = ("", None, None)
+        self._last_pushed_balance_keys: dict[str, tuple[Any, Any]] = {}
         self._pending_oauth: dict[str, Any] = {}
         self._watchdog_cache: dict[str, Any] = {
             "installed": False,
@@ -472,9 +481,10 @@ class OpsController:
         if not gw_url:
             return False
         fetched_at = acct_info.get("fetched_at") or round(time.time(), 1)
-        push_key = (email.lower(), bal, fetched_at)
+        email_low = email.lower()
+        push_key = (bal, fetched_at)
         with self._lock:
-            if not force and push_key == self._last_pushed_balance_key:
+            if not force and self._last_pushed_balance_keys.get(email_low) == push_key:
                 return False
         rt_payload: dict[str, Any] = {
             "account": email,
@@ -491,7 +501,7 @@ class OpsController:
         )
         if st == 200:
             with self._lock:
-                self._last_pushed_balance_key = push_key
+                self._last_pushed_balance_keys[email_low] = push_key
             return True
         return False
 
@@ -525,14 +535,24 @@ class OpsController:
             k_detail = sess_err
 
         acct_info: dict[str, Any] = {}
+        force_acct = self._force_account_refresh
+        self._force_account_refresh = False
         try:
-            force_acct = self._force_account_refresh
-            self._force_account_refresh = False
             acct_info = ka.detect_colab_account(cfg, force_refresh=force_acct, ttl_s=60)
             if isinstance(acct_info, dict) and acct_info.get("email") and acct_info.get("balance_cu") is not None:
                 self._push_local_account_balance(cfg, acct_info, force=force_acct)
         except Exception:
             acct_info = {}
+
+        # Concurrently poll all bound multi-account profiles & push their live CU balances to gateway
+        try:
+            multi_snaps = self.accounts.poll_all_once(force_account_refresh=force_acct)
+            for _aid, msnap in multi_snaps.items():
+                ma = msnap.get("account") if isinstance(msnap, dict) else None
+                if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
+                    self._push_local_account_balance(cfg, ma, force=force_acct)
+        except Exception:
+            pass
 
         with self._lock:
             self._colab_cache = {
@@ -721,22 +741,33 @@ class OpsController:
             gw_url = gw_snap.get("url") or pv._sg_fixed_url(cfg)
             gw_openai = gw_snap.get("openai_base_url") or (f"{gw_url}/v1" if gw_url else "")
             gw_anth = gw_snap.get("anthropic_base_url") or gw_url
+            # Build lookup of freshest locally known CU balances (default keyring + all bound accounts)
+            acct_pool_snap = self.accounts.get_accounts_snapshot()
+            known_balances: dict[str, dict[str, Any]] = {}
             local_acct = cb_snap.get("account") if isinstance(cb_snap.get("account"), dict) else {}
-            local_email_low = str(local_acct.get("email") or "").strip().lower()
-            local_bal = local_acct.get("balance_cu")
-            local_rate = local_acct.get("consumption_rate_hourly")
-            local_bal_ts = float(local_acct.get("fetched_at") or 0.0)
+            if local_acct.get("email") and local_acct.get("balance_cu") is not None:
+                known_balances[str(local_acct["email"]).strip().lower()] = local_acct
+            for pa in acct_pool_snap:
+                ma = pa.get("account") if isinstance(pa.get("account"), dict) else {}
+                em = str(ma.get("email") or pa.get("email") or "").strip().lower()
+                if em and ma.get("balance_cu") is not None:
+                    prev_b = known_balances.get(em)
+                    if not prev_b or float(ma.get("fetched_at") or 0.0) >= float(prev_b.get("fetched_at") or 0.0):
+                        known_balances[em] = ma
+
             for n in gw_snap.get("nodes") or []:
                 rt = n.get("runtime") if isinstance(n.get("runtime"), dict) else {}
                 node_acct = str(rt.get("account") or "").strip()
-                if local_email_low and node_acct.lower() == local_email_low and local_bal is not None:
+                kb = known_balances.get(node_acct.lower()) if node_acct else None
+                if kb and kb.get("balance_cu") is not None:
                     node_bal_ts = float(rt.get("balance_updated_at") or 0.0)
-                    if rt.get("balance_cu") is None or local_bal_ts > node_bal_ts:
-                        rt["balance_cu"] = local_bal
-                        if local_rate is not None:
-                            rt["consumption_rate_hourly"] = local_rate
-                        if local_bal_ts > 0:
-                            rt["balance_updated_at"] = local_bal_ts
+                    kb_ts = float(kb.get("fetched_at") or 0.0)
+                    if rt.get("balance_cu") is None or kb_ts > node_bal_ts:
+                        rt["balance_cu"] = kb["balance_cu"]
+                        if kb.get("consumption_rate_hourly") is not None:
+                            rt["consumption_rate_hourly"] = kb["consumption_rate_hourly"]
+                        if kb_ts > 0:
+                            rt["balance_updated_at"] = kb_ts
                         n["runtime"] = rt
                 cf_url = str(rt.get("cloudflare_url") or "").strip().rstrip("/")
                 node_models = n.get("models") or []
@@ -794,6 +825,22 @@ class OpsController:
         else:
             activity_lines = _read_tail_lines(ka.LOG_FILE, 20)
 
+        accounts_list = self.accounts.get_accounts_snapshot()
+        acct_total_cu = 0.0
+        acct_has_cu = False
+        for pa in accounts_list:
+            b = (pa.get("account") or {}).get("balance_cu")
+            if b is not None:
+                acct_total_cu += float(b)
+                acct_has_cu = True
+        accounts_summary = {
+            "total": len(accounts_list),
+            "provisioning": sum(1 for a in accounts_list if (a.get("provision") or {}).get("running")),
+            "active_sessions": sum(len(a.get("sessions") or []) for a in accounts_list),
+            "keepalive_running": sum(1 for a in accounts_list if (a.get("keepalive") or {}).get("running")),
+            "total_balance_cu": round(acct_total_cu, 2) if acct_has_cu else None,
+        }
+
         return {
             "timestamp": _now_iso(),
             "app_version": APP_VERSION,
@@ -803,6 +850,8 @@ class OpsController:
             "update_status": self.updater.get_status(),
             "mode": "gateway" if gw_enabled else "standalone",
             "gateway_enabled": gw_enabled,
+            "accounts": accounts_list,
+            "accounts_summary": accounts_summary,
             "workflow": {
                 "stages": stages,
                 "phase": pipeline_phase or ("running" if has_active_session else "idle"),
@@ -862,7 +911,9 @@ class OpsController:
             "recent_events": history[-12:],
         }
 
-    def get_logs(self, source: str, lines: int = 120) -> dict[str, Any]:
+    def get_logs(self, source: str, lines: int = 120, account_id: str = "") -> dict[str, Any]:
+        if str(account_id or "").strip():
+            return self.accounts.get_account_logs(str(account_id).strip(), source, lines)
         cfg = ka.load_config()
         sd = pv.state_dir(cfg)
         lines = max(10, min(500, int(lines)))
@@ -1027,6 +1078,7 @@ class OpsController:
         ka.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         ka.CONFIG_FILE.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         synced = pv.sync_provisioner_config(quiet=True)
+        self.accounts.sync_all_configs(raw)
         if raw.get("api_key"):
             key_file = pv.state_dir(ka.load_config()) / "fixed_api_key.txt"
             key_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1068,6 +1120,7 @@ class OpsController:
         resume = {
             "keepalive": bool(ka_pid) and not ka.STOP_FILE.exists(),
             "provision": bool(pv_pid or wrap_pid),
+            "accounts": self.accounts.collect_upgrade_resume_state(),
             "from_version": APP_VERSION,
         }
         try:
@@ -1119,6 +1172,12 @@ class OpsController:
                             resumed.append("GPU抢占")
                     except Exception:
                         pass
+            if data.get("accounts"):
+                try:
+                    self.accounts.resume_after_upgrade(data["accounts"])
+                    resumed.append(f"多账号任务({len(data['accounts'])}个)")
+                except Exception:
+                    pass
             if resumed:
                 self._record_event("post_upgrade_resume", True, f"升级至 v{APP_VERSION} 完成，已自动恢复: {'、'.join(resumed)}")
 
@@ -1171,6 +1230,11 @@ class OpsController:
             self._record_event("colab_auth_exchange", False, str(res.get("error") or "授权失败"))
             return res
         acct = res.get("account") if isinstance(res.get("account"), dict) else {}
+        if res.get("credentials"):
+            try:
+                self.accounts.save_profile_credentials(res["credentials"], acct)
+            except Exception:
+                pass
         with self._lock:
             self._pending_oauth = {}
             self._colab_cache["account"] = acct
@@ -1182,7 +1246,82 @@ class OpsController:
         msg = f"Google Colab 授权成功：{masked}{bal_str}"
         self._record_event("colab_auth_exchange", True, msg)
         self.trigger_remote_refresh()
-        return {"ok": True, "account": acct, "message": msg}
+        return {"ok": True, "account": acct, "portable_token": res.get("portable_token", ""), "message": msg}
+
+    # ---------- Multi-Account Pool Operations ----------
+
+    def accounts_bind(
+        self,
+        raw_input: str,
+        *,
+        gpus: str = "",
+        proxy: str = "",
+        label: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            verifier = str(self._pending_oauth.get("code_verifier") or "")
+        res = self.accounts.bind_from_input(
+            raw_input,
+            code_verifier=verifier,
+            gpus=gpus,
+            proxy=proxy,
+            label=label,
+        )
+        if not res.get("ok"):
+            self._record_event("accounts_bind", False, str(res.get("error") or "绑定失败"))
+            return res
+        if res.get("mode") == "auth_code":
+            with self._lock:
+                self._pending_oauth = {}
+        acct = res.get("account") if isinstance(res.get("account"), dict) else {}
+        prof = res.get("profile") if isinstance(res.get("profile"), dict) else {}
+        email = str(prof.get("email") or acct.get("email") or "")
+        masked = (email[:2] + "***" + email[email.find("@") - 2:]) if ("@" in email and email.find("@") > 3) else (email or "新账号")
+        bal = acct.get("balance_cu")
+        bal_str = f" · 剩余 {float(bal):.2f} CU" if bal is not None else ""
+        mode_lbl = "跨设备同步令牌导入" if res.get("mode") == "portable_token" else "Google 授权码绑定"
+        msg = f"{mode_lbl}成功：{masked}{bal_str}"
+        try:
+            if email and bal is not None:
+                self._push_local_account_balance(ka.load_config(), acct, force=True)
+        except Exception:
+            pass
+        self._record_event("accounts_bind", True, msg)
+        self.trigger_remote_refresh()
+        return {**res, "message": msg}
+
+    def accounts_export_token(self, account_id: str) -> dict[str, Any]:
+        return self.accounts.export_portable_token(account_id)
+
+    def accounts_update(self, account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        res = self.accounts.update_profile(account_id, payload)
+        if res.get("ok"):
+            self._record_event("accounts_update", True, f"已更新账号配置 ({account_id})")
+        return res
+
+    def accounts_delete(self, account_id: str) -> dict[str, Any]:
+        res = self.accounts.delete_profile(account_id)
+        if res.get("ok"):
+            self._record_event("accounts_delete", True, f"已移除账号 ({account_id})")
+        return res
+
+    def accounts_action(self, account_id: str, action: str) -> dict[str, Any]:
+        with self._action_lock:
+            if account_id == "all":
+                res = self.accounts.run_batch_action(action)
+            else:
+                res = self.accounts.run_account_action(account_id, action)
+            self._record_event(f"account:{action}", bool(res.get("ok", True)), str(res.get("message") or res.get("error") or action))
+            if action in ("refresh", "refresh_all"):
+                cfg_now = ka.load_config()
+                for pa in self.accounts.get_accounts_snapshot():
+                    ma = pa.get("account") if isinstance(pa.get("account"), dict) else None
+                    if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
+                        self._push_local_account_balance(cfg_now, ma, force=True)
+                self._poll_gateway_once()
+            else:
+                self.trigger_remote_refresh()
+            return res
 
     def colab_auth_logout(self) -> dict[str, Any]:
         cfg = ka.load_config()
@@ -1254,6 +1393,14 @@ class OpsController:
                             self._push_local_account_balance(cfg_now, acct_now, force=True)
                 except Exception:
                     self._force_account_refresh = True
+                try:
+                    multi_snaps = self.accounts.poll_all_once(force_account_refresh=True)
+                    for _aid, msnap in multi_snaps.items():
+                        ma = msnap.get("account") if isinstance(msnap, dict) else None
+                        if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
+                            self._push_local_account_balance(cfg_now, ma, force=True)
+                except Exception:
+                    pass
                 self._poll_gateway_once()
                 if action == "refresh":
                     self.trigger_remote_refresh()

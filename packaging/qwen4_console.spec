@@ -27,6 +27,7 @@ hiddenimports = [
     "colab_keepalive",
     "colab_provision",
     "app",
+    "app.accounts",
     "app.backend",
     "app.paths",
     "app.server",

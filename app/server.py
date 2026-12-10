@@ -92,11 +92,12 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/logs":
             source = (qs.get("source") or ["keepalive"])[0]
+            account_id = (qs.get("account_id") or [""])[0]
             try:
                 lines = int((qs.get("lines") or ["120"])[0])
             except ValueError:
                 lines = 120
-            self._send_json(200, self.server.controller.get_logs(source, lines))
+            self._send_json(200, self.server.controller.get_logs(source, lines, account_id=account_id))
             return
 
         if path == "/api/config":
@@ -189,6 +190,61 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/colab/auth/logout":
             res = self.server.controller.colab_auth_logout()
             self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/accounts/bind":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.accounts_bind(
+                    str(body.get("input") or body.get("code") or ""),
+                    gpus=str(body.get("gpus") or ""),
+                    proxy=str(body.get("proxy") or ""),
+                    label=str(body.get("label") or ""),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/accounts/export":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.accounts_export_token(str(body.get("account_id") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/accounts/update":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.accounts_update(str(body.get("account_id") or ""), body)
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/accounts/delete":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.accounts_delete(str(body.get("account_id") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/accounts/action":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.accounts_action(
+                    str(body.get("account_id") or ""),
+                    str(body.get("action") or ""),
+                )
+                self._send_json(200 if res.get("ok", True) else 400, res)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return
 
         if path.startswith("/api/action/"):

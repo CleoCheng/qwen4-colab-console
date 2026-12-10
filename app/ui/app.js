@@ -5,6 +5,7 @@
     activeView: "overview",
     ovLogMode: "auto",
     fullLogSource: "provisioner",
+    fullLogAccountId: "",
     lastSnapshot: null,
     configLoaded: false,
     busyAction: false,
@@ -13,6 +14,7 @@
     revealedAccounts: new Set(),
     topKeyRevealed: false,
     updatePollTimer: null,
+    lastBoundPortableToken: "",
   };
 
   const VIEW_TITLES = {
@@ -725,6 +727,133 @@
     gwDetailEl.innerHTML = nodes.length
       ? nodes.map((n) => renderNodeCard(n, gw.slots_by_node?.[n.id], true)).join("")
       : `<div class="empty-hint">${escHtml(gw.error || "当前暂无已发现节点")}</div>`;
+
+    renderAccountsPool(snap);
+  }
+
+  function renderAccountsPool(snap) {
+    const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
+    const summary = snap.accounts_summary || {};
+    const sumEl = document.getElementById("accounts-pool-summary");
+    if (sumEl) {
+      const cuStr = summary.total_balance_cu != null ? ` · 合计 ${formatCu(summary.total_balance_cu)} CU` : "";
+      sumEl.textContent = accounts.length
+        ? `已绑 ${accounts.length} 个 · ${summary.provisioning || 0} 路抢占中 · ${summary.active_sessions || 0} 实例在线${cuStr}`
+        : "尚未绑定账号";
+    }
+
+    // Keep Log Center account dropdown synced
+    const sel = document.getElementById("log-account-select");
+    if (sel) {
+      const curVal = state.fullLogAccountId || "";
+      const desired = [
+        `<option value="">默认 / 全局日志</option>`,
+        ...accounts.map((a) => {
+          const em = state.privacyMode ? maskAccount(a.email) : a.email;
+          const lbl = a.label ? `${a.label} (${em})` : em;
+          return `<option value="${escHtml(a.id)}">${escHtml(lbl)}</option>`;
+        }),
+      ].join("");
+      if (sel.innerHTML !== desired) {
+        sel.innerHTML = desired;
+        sel.value = accounts.some((a) => a.id === curVal) ? curVal : "";
+        if (!sel.value) state.fullLogAccountId = "";
+      }
+    }
+
+    const listEl = document.getElementById("ov-accounts-list");
+    if (!listEl) return;
+    if (!accounts.length) {
+      listEl.innerHTML = `
+        <div class="empty-hint" style="padding:18px 12px;">
+          账号池暂为空。点击右上角「<strong>+ 绑定账号 / 导入令牌</strong>」即可绑定一个或多个 Google Colab 账号，实现多路并行抢占与自动入池。
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = accounts
+      .map((a) => {
+        const aid = String(a.id || "");
+        const acct = a.account || {};
+        const pvInfo = a.provision || {};
+        const kaInfo = a.keepalive || {};
+        const sess = Array.isArray(a.sessions) ? a.sessions : [];
+        const revKey = `pool:${aid}`;
+        const revealed = !state.privacyMode || state.revealedAccounts.has(revKey);
+        const shownEmail = revealed ? (a.email || aid) : maskAccount(a.email || aid);
+
+        const hasBal = acct.balance_cu != null && Number.isFinite(Number(acct.balance_cu));
+        const balNum = hasBal ? Number(acct.balance_cu) : null;
+        const rateNum = acct.consumption_rate_hourly != null ? Number(acct.consumption_rate_hourly) : null;
+        const cuLvl = !hasBal ? "" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
+        const rateTxt = rateNum && rateNum > 0 ? ` · ${rateNum.toFixed(2)} CU/h` : "";
+        const cuPill = hasBal
+          ? `<span class="cu-pill ${cuLvl}" title="实时剩余积分${rateTxt}">⚡ ${formatCu(balNum)} CU${escHtml(rateTxt)}</span>`
+          : `<span class="rt-tag">积分查询中</span>`;
+
+        const gpusElig = Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length
+          ? `<span class="rt-tag">${escHtml(acct.eligible_gpus.join("/"))}</span>`
+          : "";
+
+        let statusBadge = `<span class="cluster-pill pill-idle">待命</span>`;
+        if (sess.length) {
+          const s0 = sess[0];
+          statusBadge = `<span class="cluster-pill pill-ok">在线 · ${escHtml(s0.hardware || "GPU")} (${escHtml(a.kernel_state || "OK")})</span>`;
+        } else if (pvInfo.running) {
+          const att = pvInfo.attempt ? `#${pvInfo.attempt}` : "";
+          const cg = pvInfo.current_gpu ? ` ${pvInfo.current_gpu}` : "";
+          statusBadge = `<span class="cluster-pill pill-warn">抢占中 ${escHtml(att)}${escHtml(cg)}</span>`;
+        } else if (a.error) {
+          statusBadge = `<span class="cluster-pill pill-err">异常</span>`;
+        }
+
+        const gpuPolicy = a.gpus ? `GPU: ${a.gpus}` : "GPU: 跟随全局";
+        const proxyPolicy = a.proxy ? `代理: ${a.proxy}` : "代理: 跟随全局";
+        const kaTxt = kaInfo.running
+          ? `保活中 (PID ${kaInfo.pid})`
+          : (kaInfo.manual_stopped ? "保活已手动停" : "保活未启动");
+        const detailLine = sess.length
+          ? `实例: ${sess[0].name} (${sess[0].endpoint})`
+          : (pvInfo.running && pvInfo.last_event ? pvInfo.last_event : (a.error || `${gpuPolicy} · ${proxyPolicy}`));
+
+        return `
+          <div class="acct-card">
+            <div class="acct-card-top">
+              <div class="acct-id-wrap">
+                <span class="acct-email" title="${revealed ? escHtml(a.email) : "已脱敏显示"}">${escHtml(shownEmail)}</span>
+                ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
+                <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-acct="${escHtml(revKey)}">${revealed ? "隐藏" : "显示"}</button>
+              </div>
+              <div class="node-top-pills">
+                ${cuPill}
+                ${statusBadge}
+              </div>
+            </div>
+            <div class="acct-meta-row">
+              ${gpusElig}
+              <span class="rt-tag">${escHtml(gpuPolicy)}</span>
+              <span class="rt-tag">${escHtml(proxyPolicy)}</span>
+              <span class="rt-tag ${kaInfo.running ? "accent" : ""}">${escHtml(kaTxt)}</span>
+            </div>
+            <div class="acct-detail-line" title="${escHtml(detailLine)}">${escHtml(detailLine)}</div>
+            <div class="acct-actions">
+              ${pvInfo.running
+                ? `<button type="button" class="btn btn-warn btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_stop">■ 停抢</button>`
+                : `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_start">▶ 抢占</button>`}
+              <button type="button" class="btn btn-secondary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now">部署</button>
+              ${kaInfo.running
+                ? `<button type="button" class="btn btn-ghost btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_stop">停保活</button>`
+                : `<button type="button" class="btn btn-emerald btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_start">保活</button>`}
+              <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">📋 跨设备令牌</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}">⚙ 策略</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}">日志</button>
+              <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}">移除</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
   }
 
   // ---------- Polling Loops ----------
@@ -756,10 +885,11 @@
     const filter = document.getElementById("log-filter").value || "";
     const autoScroll = document.getElementById("log-autoscroll").checked;
     try {
+      const acctQ = state.fullLogAccountId ? `&account_id=${encodeURIComponent(state.fullLogAccountId)}` : "";
       const data = await apiFetch(
-        `/api/logs?source=${encodeURIComponent(state.fullLogSource)}&lines=${encodeURIComponent(lines)}`
+        `/api/logs?source=${encodeURIComponent(state.fullLogSource)}&lines=${encodeURIComponent(lines)}${acctQ}`
       );
-      document.getElementById("full-log-path").textContent = `${data.label} · ${data.path}`;
+      document.getElementById("full-log-path").textContent = `${data.label || data.source} · ${data.path || "--"}`;
       document.getElementById("full-log-updated").textContent = data.updated_at
         ? `文件修改时间: ${data.updated_at}`
         : "文件尚未生成";
@@ -797,6 +927,39 @@
         state.revealedAccounts.add(nid);
       }
       if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+      return;
+    }
+    const acctActBtn = e.target.closest("[data-acct-act]");
+    if (acctActBtn) {
+      executeAccountAction(acctActBtn.dataset.acctId, acctActBtn.dataset.acctAct);
+      return;
+    }
+    const batchBtn = e.target.closest("[data-acct-batch]");
+    if (batchBtn) {
+      executeAccountAction("all", batchBtn.dataset.acctBatch);
+      return;
+    }
+    const expBtn = e.target.closest("[data-acct-export]");
+    if (expBtn) {
+      exportAccountPortableToken(expBtn.dataset.acctExport);
+      return;
+    }
+    const editBtn = e.target.closest("[data-acct-edit]");
+    if (editBtn) {
+      openAccountEditModal(editBtn.dataset.acctEdit);
+      return;
+    }
+    const logBtn = e.target.closest("[data-acct-logs]");
+    if (logBtn) {
+      state.fullLogAccountId = logBtn.dataset.acctLogs;
+      const sel = document.getElementById("log-account-select");
+      if (sel) sel.value = state.fullLogAccountId;
+      switchView("logs");
+      return;
+    }
+    const delBtn = e.target.closest("[data-acct-del]");
+    if (delBtn) {
+      deleteAccountProfile(delBtn.dataset.acctDel, delBtn.dataset.acctEmail || delBtn.dataset.acctDel);
     }
   });
 
@@ -884,23 +1047,123 @@
       refreshFullLogs();
     });
   });
+  document.getElementById("log-account-select")?.addEventListener("change", (e) => {
+    state.fullLogAccountId = e.target.value || "";
+    refreshFullLogs();
+  });
   document.getElementById("log-filter").addEventListener("input", refreshFullLogs);
   document.getElementById("log-lines").addEventListener("change", refreshFullLogs);
+
+  // ---------- Multi-Account Pool Actions & Edit Modal ----------
+
+  async function executeAccountAction(accountId, actionName) {
+    if (state.busyAction) return;
+    state.busyAction = true;
+    try {
+      const res = await apiFetch("/api/accounts/action", {
+        method: "POST",
+        body: { account_id: accountId, action: actionName },
+      });
+      showToast(res.message || "账号操作已执行", res.ok === false ? "err" : "ok");
+      await pollSnapshot();
+    } catch (err) {
+      showToast(`账号操作失败: ${err.message}`, "err");
+    } finally {
+      state.busyAction = false;
+    }
+  }
+
+  async function exportAccountPortableToken(accountId) {
+    try {
+      const res = await apiFetch("/api/accounts/export", {
+        method: "POST",
+        body: { account_id: accountId },
+      });
+      if (res.portable_token) {
+        await copyText(res.portable_token, "跨设备同步令牌 (可粘贴到其他设备免登录绑定)");
+      }
+    } catch (err) {
+      showToast(`导出令牌失败: ${err.message}`, "err");
+    }
+  }
+
+  async function deleteAccountProfile(accountId, email) {
+    const shown = state.privacyMode ? maskAccount(email) : email;
+    const ok = await askConfirm(
+      `确认从多账号池移除 ${shown}？这会停止该账号的本机抢占与保活进程（不影响云端已在跑的实例与其他账号）。`,
+      "移除绑定账号"
+    );
+    if (!ok) return;
+    try {
+      await apiFetch("/api/accounts/delete", {
+        method: "POST",
+        body: { account_id: accountId },
+      });
+      showToast(`已移除账号 ${shown}`, "ok");
+      await pollSnapshot();
+    } catch (err) {
+      showToast(`移除失败: ${err.message}`, "err");
+    }
+  }
+
+  function openAccountEditModal(accountId) {
+    const accounts = state.lastSnapshot?.accounts || [];
+    const item = accounts.find((a) => a.id === accountId);
+    if (!item) return;
+    document.getElementById("acct-edit-id").value = item.id;
+    document.getElementById("acct-edit-title").textContent = `⚙ 账号独立策略 (${state.privacyMode ? maskAccount(item.email) : item.email})`;
+    document.getElementById("acct-edit-label").value = item.label || "";
+    document.getElementById("acct-edit-gpus").value = item.gpus || "";
+    document.getElementById("acct-edit-proxy").value = item.proxy || "";
+    document.getElementById("account-edit-modal").style.display = "flex";
+  }
+
+  function closeAccountEditModal() {
+    document.getElementById("account-edit-modal").style.display = "none";
+  }
+
+  document.getElementById("btn-acct-edit-cancel")?.addEventListener("click", closeAccountEditModal);
+  document.getElementById("account-edit-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "account-edit-modal") closeAccountEditModal();
+  });
+  document.getElementById("btn-acct-edit-save")?.addEventListener("click", async () => {
+    const account_id = document.getElementById("acct-edit-id").value;
+    const label = document.getElementById("acct-edit-label").value.trim();
+    const gpus = document.getElementById("acct-edit-gpus").value.trim();
+    const proxy = document.getElementById("acct-edit-proxy").value.trim();
+    try {
+      await apiFetch("/api/accounts/update", {
+        method: "POST",
+        body: { account_id, label, gpus, proxy },
+      });
+      closeAccountEditModal();
+      showToast("账号独立策略已保存并同步", "ok");
+      await pollSnapshot();
+    } catch (err) {
+      showToast(`保存失败: ${err.message}`, "err");
+    }
+  });
 
   // ---------- Colab OAuth2 Authorization Modal ----------
 
   function refreshAuthModalAccountBox() {
     const box = document.getElementById("auth-modal-current");
     if (!box) return;
+    const pool = state.lastSnapshot?.accounts || [];
     const a = state.lastSnapshot?.colab?.account || {};
-    if (a.email) {
+    if (pool.length) {
+      const names = pool.map((x) => {
+        const em = state.privacyMode ? maskAccount(x.email) : x.email;
+        const b = x.account?.balance_cu != null ? ` (${formatCu(x.account.balance_cu)} CU)` : "";
+        return `${em}${b}`;
+      });
+      box.textContent = `已绑定 ${pool.length} 个账号：${names.join("  |  ")}`;
+    } else if (a.email) {
       const shown = state.privacyMode ? maskAccount(a.email) : a.email;
       const bal = a.balance_cu != null ? ` | 余额: ${Number(a.balance_cu).toFixed(2)} CU` : "";
-      const elig = Array.isArray(a.eligible_gpus) && a.eligible_gpus.length ? ` | 可用 GPU: ${a.eligible_gpus.join(", ")}` : "";
-      const inelig = Array.isArray(a.ineligible_gpus) && a.ineligible_gpus.length ? ` | 不可用: ${a.ineligible_gpus.join(", ")}` : "";
-      box.textContent = `当前账号: ${shown}${bal}${elig}${inelig}`;
+      box.textContent = `当前主账号: ${shown}${bal}`;
     } else {
-      box.textContent = "当前状态: 未授权（请按下方 2 步完成 Google Colab 授权）";
+      box.textContent = "当前状态: 尚未绑定账号（粘贴 4/0A... 授权码 或 qwen4-auth-v1:... 跨设备令牌即可绑定）";
     }
   }
 
@@ -940,6 +1203,13 @@
     codeInp.value = "";
     codeInp.type = "password";
     document.getElementById("btn-auth-toggle-code").textContent = "显示";
+    const gpuInp = document.getElementById("auth-acct-gpus");
+    const prxInp = document.getElementById("auth-acct-proxy");
+    if (gpuInp) gpuInp.value = "";
+    if (prxInp) prxInp.value = "";
+    const expBox = document.getElementById("auth-portable-result");
+    if (expBox) expBox.style.display = "none";
+    state.lastBoundPortableToken = "";
     setAuthFeedback("");
     refreshAuthModalAccountBox();
     modal.style.display = "flex";
@@ -983,34 +1253,51 @@
     inp.type = showing ? "password" : "text";
     e.target.textContent = showing ? "显示" : "隐藏";
   });
+  document.getElementById("btn-auth-copy-portable")?.addEventListener("click", () => {
+    if (state.lastBoundPortableToken) {
+      copyText(state.lastBoundPortableToken, "跨设备同步令牌");
+    }
+  });
   document.getElementById("btn-auth-submit")?.addEventListener("click", async () => {
     const codeInp = document.getElementById("auth-code-input");
     const btn = document.getElementById("btn-auth-submit");
-    const rawCode = codeInp.value.trim();
-    if (!rawCode) {
-      setAuthFeedback("请先粘贴浏览器中 Google 返回的授权码（例如 4/0A...）", "err");
+    const rawInput = codeInp.value.trim();
+    const gpus = document.getElementById("auth-acct-gpus")?.value.trim() || "";
+    const proxy = document.getElementById("auth-acct-proxy")?.value.trim() || "";
+    if (!rawInput) {
+      setAuthFeedback("请粘贴 Google 授权码（4/0A...）或跨设备同步令牌（qwen4-auth-v1:...）", "err");
       return;
     }
     btn.disabled = true;
-    btn.textContent = "正在交换授权凭据...";
+    btn.textContent = rawInput.startsWith("qwen4-auth-v1:") || rawInput.startsWith("{")
+      ? "正在验证跨设备同步令牌..."
+      : "正在交换 Google 授权凭据...";
     setAuthFeedback("");
+    const expBox = document.getElementById("auth-portable-result");
+    if (expBox) expBox.style.display = "none";
     try {
-      const res = await apiFetch("/api/colab/auth/exchange", {
+      const res = await apiFetch("/api/accounts/bind", {
         method: "POST",
-        body: { code: rawCode },
+        body: { input: rawInput, gpus, proxy },
       });
       codeInp.value = "";
-      document.getElementById("auth-url-box").value = "";
-      setAuthFeedback(res.message || "授权成功！", "ok");
-      showToast(res.message || "Google Colab 授权成功！", "ok");
+      if (res.mode === "auth_code") {
+        document.getElementById("auth-url-box").value = "";
+      }
+      setAuthFeedback(res.message || "账号绑定成功！", "ok");
+      showToast(res.message || "账号绑定成功！", "ok");
+      if (res.portable_token && expBox) {
+        state.lastBoundPortableToken = res.portable_token;
+        expBox.style.display = "flex";
+      }
       await pollSnapshot();
       refreshAuthModalAccountBox();
     } catch (err) {
-      setAuthFeedback(`授权失败: ${err.message}`, "err");
-      showToast(`授权失败: ${err.message}`, "err");
+      setAuthFeedback(`绑定失败: ${err.message}`, "err");
+      showToast(`绑定失败: ${err.message}`, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "✓ 提交授权码并授权";
+      btn.textContent = "✓ 绑定到多账号池";
     }
   });
   document.getElementById("btn-auth-logout")?.addEventListener("click", async () => {
