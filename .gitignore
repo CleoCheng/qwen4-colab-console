@@ -13,6 +13,9 @@ dist/
 **/colab_config.json
 colab-gpu-provisioner/config.json
 dreammeet-gateway/config.json
+rolling_config.json
+rolling_state.json
+accounts/
 **/fixed_api_key.txt
 **/qwen4_api_key.txt
 **/keys/
