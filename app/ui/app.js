@@ -1250,20 +1250,12 @@
     const box = document.getElementById("auth-modal-current");
     if (!box) return;
     const pool = state.lastSnapshot?.accounts || [];
-    const a = state.lastSnapshot?.colab?.account || {};
+    const sum = state.lastSnapshot?.accounts_summary || {};
     if (pool.length) {
-      const names = pool.map((x) => {
-        const em = state.privacyMode ? maskAccount(x.email) : x.email;
-        const b = x.account?.balance_cu != null ? ` (${formatCu(x.account.balance_cu)} CU)` : "";
-        return `${em}${b}`;
-      });
-      box.textContent = `已绑定 ${pool.length} 个账号：${names.join("  |  ")}`;
-    } else if (a.email) {
-      const shown = state.privacyMode ? maskAccount(a.email) : a.email;
-      const bal = a.balance_cu != null ? ` | 余额: ${Number(a.balance_cu).toFixed(2)} CU` : "";
-      box.textContent = `当前主账号: ${shown}${bal}`;
+      const cuTxt = sum.total_balance_cu != null ? ` · 合计 ${formatCu(sum.total_balance_cu)} CU` : "";
+      box.textContent = `当前账号池已绑定 ${pool.length} 个账号${cuTxt}（继续授权或粘贴令牌可追加更多账号）`;
     } else {
-      box.textContent = "当前状态: 尚未绑定账号（粘贴 4/0A... 授权码 或 qwen4-auth-v1:... 跨设备令牌即可绑定）";
+      box.textContent = "当前尚未绑定账号：粘贴 Google 授权码 (4/0A...) 或跨设备同步令牌 (qwen4-auth-v1:...) 即可绑定";
     }
   }
 
@@ -1384,12 +1376,11 @@
       if (res.mode === "auth_code") {
         document.getElementById("auth-url-box").value = "";
       }
-      setAuthFeedback(res.message || "账号绑定成功！", "ok");
-      showToast(res.message || "账号绑定成功！", "ok");
-      if (res.portable_token && expBox) {
-        state.lastBoundPortableToken = res.portable_token;
-        expBox.style.display = "flex";
+      if (res.profile?.id) {
+        state.focusedAccountId = res.profile.id;
       }
+      closeColabAuthModal();
+      showToast(res.message || "账号绑定成功！", "ok");
       await pollSnapshot();
       refreshAuthModalAccountBox();
     } catch (err) {
