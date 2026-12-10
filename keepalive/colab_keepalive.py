@@ -1801,12 +1801,17 @@ def ensure_watchdog_task(quiet=False):
 
 def cmd_ensure():
     """自动守护入口（供计划任务/cron 定期调用）：
-    - 若存在手动停止标记 colab_keepalive.STOP -> 静默退出，绝不重启；
-    - 若保活循环活着 -> 静默退出；
-    - 否则（意外崩溃/被杀/重启）-> 自动重新拉起保活循环；
-    - 同时巡检多账号池中所有已启用的账号保活进程。"""
+    - 若已启用多账号池（accounts/*/profile.json 存在），仅巡检多账号池中所有已启用的保活进程，
+      不再拉起旧版单账号根目录保活（避免双轨冲突）；
+    - 否则按单账号模式守护根目录保活循环（存在 STOP 标记绝不重启）。"""
+    accts_dir = HERE.parent / "accounts"
+    has_multi = (
+        not (os.environ.get("QWEN4_WORK_DIR") or "").strip()
+        and accts_dir.is_dir()
+        and any((d / "profile.json").exists() for d in accts_dir.iterdir() if d.is_dir())
+    )
     try:
-        if not STOP_FILE.exists() and not get_pid():
+        if not has_multi and not STOP_FILE.exists() and not get_pid():
             cfg = load_config()
             pid = _spawn_loop_process()
             say("自动守护: 检测到保活循环未运行且无手动停止标记，已自动拉起 PID %d (session=%s)"

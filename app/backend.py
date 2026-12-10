@@ -825,7 +825,10 @@ class OpsController:
         else:
             activity_lines = _read_tail_lines(ka.LOG_FILE, 20)
 
-        accounts_list = self.accounts.get_accounts_snapshot()
+        accounts_list = self.accounts.get_accounts_snapshot(
+            gateway_enabled=gw_enabled,
+            gateway_nodes=gw_snap.get("nodes") or [],
+        )
         acct_total_cu = 0.0
         acct_has_cu = False
         for pa in accounts_list:
@@ -833,12 +836,26 @@ class OpsController:
             if b is not None:
                 acct_total_cu += float(b)
                 acct_has_cu = True
+        default_focus_id = ""
+        for pred in (
+            lambda a: (a.get("provision") or {}).get("phase") == "deploying",
+            lambda a: (a.get("provision") or {}).get("running"),
+            lambda a: len(a.get("sessions") or []) > 0,
+            lambda a: True,
+        ):
+            picked = next((a["id"] for a in accounts_list if pred(a)), "")
+            if picked:
+                default_focus_id = picked
+                break
         accounts_summary = {
             "total": len(accounts_list),
             "provisioning": sum(1 for a in accounts_list if (a.get("provision") or {}).get("running")),
+            "deploying": sum(1 for a in accounts_list if (a.get("provision") or {}).get("phase") == "deploying"),
             "active_sessions": sum(len(a.get("sessions") or []) for a in accounts_list),
             "keepalive_running": sum(1 for a in accounts_list if (a.get("keepalive") or {}).get("running")),
+            "gateway_online": sum(1 for a in accounts_list if a.get("gateway_healthy")),
             "total_balance_cu": round(acct_total_cu, 2) if acct_has_cu else None,
+            "default_focus_id": default_focus_id,
         }
 
         return {
@@ -1156,22 +1173,24 @@ class OpsController:
 
         def _resume_bg() -> None:
             resumed: list[str] = []
-            if data.get("keepalive") and not ka.STOP_FILE.exists() and not ka.get_pid():
-                try:
-                    rc, _ = self._run_cli_capture("keepalive", ka.SELF, ["start"], timeout=30)
-                    if rc == 0:
-                        resumed.append("保活守护")
-                except Exception:
-                    pass
-            if data.get("provision"):
-                cfg = ka.load_config()
-                if not pv.provisioner_pid(cfg) and not pv.wrapper_pid():
+            has_multi = bool(self.accounts.list_profiles()) or bool(data.get("accounts"))
+            if not has_multi:
+                if data.get("keepalive") and not ka.STOP_FILE.exists() and not ka.get_pid():
                     try:
-                        rc, _ = self._run_cli_capture("provision", pv.SELF_SCRIPT, ["start"], timeout=45)
+                        rc, _ = self._run_cli_capture("keepalive", ka.SELF, ["start"], timeout=30)
                         if rc == 0:
-                            resumed.append("GPU抢占")
+                            resumed.append("保活守护")
                     except Exception:
                         pass
+                if data.get("provision"):
+                    cfg = ka.load_config()
+                    if not pv.provisioner_pid(cfg) and not pv.wrapper_pid():
+                        try:
+                            rc, _ = self._run_cli_capture("provision", pv.SELF_SCRIPT, ["start"], timeout=45)
+                            if rc == 0:
+                                resumed.append("GPU抢占")
+                        except Exception:
+                            pass
             if data.get("accounts"):
                 try:
                     self.accounts.resume_after_upgrade(data["accounts"])

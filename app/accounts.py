@@ -660,12 +660,119 @@ class AccountPoolManager:
                     pass
         return out
 
-    def get_accounts_snapshot(self) -> list[dict[str, Any]]:
+    def _compute_account_workflow(
+        self,
+        *,
+        gateway_enabled: bool,
+        prov_running: bool,
+        phase: str,
+        attempt: int,
+        current_gpu: str,
+        sessions: list[dict[str, str]],
+        dep_res: dict[str, Any],
+        in_gateway: bool,
+        gw_node_id: str,
+        ka_running: bool,
+        ka_stop: bool,
+        kernel_state: str,
+        pstate: Path,
+        ka_dir: Path,
+    ) -> dict[str, Any]:
+        has_sess = len(sessions) > 0
+        # Stage 1: Provision GPU
+        if prov_running or phase == "provisioning":
+            att_s = f"第 #{attempt} 轮" if attempt else "轮询中"
+            gpu_s = f" ({current_gpu})" if current_gpu else ""
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": f"正在抢占 {att_s}{gpu_s}..."}
+        elif has_sess:
+            s0 = sessions[0]
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": f"在线: {s0.get('hardware') or 'GPU'} ({s0.get('name') or 'session'})"}
+        elif phase == "failed":
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": "上次抢占异常退出"}
+        else:
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "idle", "detail": "待命（点「▶ 抢占」分配 GPU）"}
+
+        # Stage 2: Deploy model
+        if phase == "deploying":
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "running", "detail": "正在部署 llama-server..."}
+        elif phase == "deploy_failed":
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "error", "detail": "部署失败，请查看部署日志"}
+        elif has_sess and (phase == "done" or dep_res or in_gateway):
+            q = dep_res.get("quant") or "Q8_0"
+            ctx = dep_res.get("ctx_size") or 0
+            par = dep_res.get("parallel") or 0
+            detail = f"{q} · {ctx // 1024}K · {par}槽" if ctx else "模型服务已就绪"
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "done", "detail": detail}
+        elif has_sess:
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "warn", "detail": "实例在线，待部署模型"}
+        else:
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "idle", "detail": "抢占成功后自动触发"}
+
+        # Stage 3: Gateway / Direct exposure
+        if gateway_enabled:
+            if in_gateway:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "done", "detail": f"已入池健康服务 ({gw_node_id})"}
+            elif has_sess:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "warn", "detail": "实例在线但尚未在网关健康列表"}
+            else:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "idle", "detail": "部署完成后自动注册入池"}
+        else:
+            cf_url = str(dep_res.get("cloudflare_url") or dep_res.get("public_url") or "").strip()
+            if has_sess and cf_url:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "done", "detail": "Cloudflare 直连已就绪"}
+            elif has_sess:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "warn", "detail": "待部署生成公网直连地址"}
+            else:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "idle", "detail": "单机直连模式，部署后直出 API"}
+
+        # Stage 4: Keepalive
+        if ka_stop:
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "warn", "detail": "已手动停止（守护暂停）"}
+        elif ka_running and has_sess and kernel_state == "BUSY":
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "done", "detail": "内核 BUSY · 自动守护运行中"}
+        elif ka_running:
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "running", "detail": "保活巡检运行中"}
+        else:
+            s4 = {"id": "keepalive", "title": "4. 持久保活与守护", "state": "idle", "detail": "保活未启动（部署后自动拉起）"}
+
+        # Recommended log & live activity lines for THIS account
+        rec_log = "keepalive"
+        if phase == "deploying":
+            rec_log = "deploy"
+        elif prov_running or phase == "provisioning":
+            rec_log = "provisioner"
+        elif not (ka_dir / "colab_keepalive.log").exists() and (pstate / "provisioner.log").exists():
+            rec_log = "provisioner"
+
+        log_res = self.get_account_logs(pstate.parent.name, rec_log, lines=22)
+        eff_phase = phase or ("running" if has_sess else ("provisioning" if prov_running else "idle"))
+        return {
+            "phase": eff_phase,
+            "stages": [s1, s2, s3, s4],
+            "recommended_log": rec_log,
+            "activity_lines": log_res.get("lines") or [],
+        }
+
+    def get_accounts_snapshot(
+        self,
+        *,
+        gateway_enabled: bool = True,
+        gateway_nodes: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
         profiles = self.list_profiles()
         expected = ("python", "qwen4console") if os.name == "nt" else None
         items: list[dict[str, Any]] = []
         with self._lock:
             cache_copy = copy.deepcopy(self._runtime_cache)
+
+        gw_by_email: dict[str, dict[str, Any]] = {}
+        for gn in gateway_nodes or []:
+            if not isinstance(gn, dict):
+                continue
+            rt = gn.get("runtime") if isinstance(gn.get("runtime"), dict) else {}
+            em = str(rt.get("account") or "").strip().lower()
+            if em and (gn.get("healthy") or em not in gw_by_email):
+                gw_by_email[em] = gn
 
         for meta in profiles:
             aid = meta["id"]
@@ -690,35 +797,65 @@ class AccountPoolManager:
             if meta.get("email") and not acct_info.get("email"):
                 acct_info["email"] = meta["email"]
 
+            email = str(meta.get("email") or acct_info.get("email") or aid).strip()
+            sessions = rt_cache.get("sessions") or []
+            k_state = rt_cache.get("kernel_state") or "LOADING"
             phase = str(pipe_st.get("phase") or "")
             if prov_pid and not phase:
                 phase = "provisioning"
+            prov_running = bool(prov_pid or wrap_pid)
+            attempt_n = int(prov_st.get("attempt") or 0)
+            cur_gpu = str(prov_st.get("current_gpu") or "")
+
+            gw_node = gw_by_email.get(email.lower())
+            in_gw = bool(gw_node and gw_node.get("healthy"))
+            gw_nid = str(gw_node.get("id") or "") if gw_node else ""
+
+            wf = self._compute_account_workflow(
+                gateway_enabled=gateway_enabled,
+                prov_running=prov_running,
+                phase=phase,
+                attempt=attempt_n,
+                current_gpu=cur_gpu,
+                sessions=sessions,
+                dep_res=dep_res,
+                in_gateway=in_gw,
+                gw_node_id=gw_nid,
+                ka_running=bool(ka_pid),
+                ka_stop=ka_stop,
+                kernel_state=k_state,
+                pstate=pstate,
+                ka_dir=ka_dir,
+            )
 
             items.append(
                 {
                     "id": aid,
-                    "email": meta.get("email") or acct_info.get("email") or aid,
+                    "email": email,
                     "label": meta.get("label") or "",
                     "gpus": meta.get("gpus") or "",
                     "proxy": meta.get("proxy") or "",
                     "enabled": bool(meta.get("enabled", True)),
                     "created_at": meta.get("created_at") or "",
                     "account": acct_info,
-                    "sessions": rt_cache.get("sessions") or [],
-                    "kernel_state": rt_cache.get("kernel_state") or "LOADING",
+                    "sessions": sessions,
+                    "kernel_state": k_state,
                     "kernel_detail": rt_cache.get("kernel_detail") or "",
                     "conns": rt_cache.get("conns"),
                     "error": rt_cache.get("error") or "",
                     "updated_at": rt_cache.get("updated_at") or "",
+                    "gateway_healthy": in_gw,
+                    "gateway_node_id": gw_nid,
+                    "workflow": wf,
                     "provision": {
-                        "running": bool(prov_pid or wrap_pid),
+                        "running": prov_running,
                         "pid": prov_pid,
                         "wrapper_pid": wrap_pid,
-                        "phase": phase or ("provisioning" if prov_pid else "idle"),
-                        "attempt": prov_st.get("attempt", 0),
-                        "current_gpu": prov_st.get("current_gpu", ""),
+                        "phase": wf["phase"],
+                        "attempt": attempt_n,
+                        "current_gpu": cur_gpu,
                         "state": prov_st.get("state", ""),
-                        "last_event": prov_st.get("last_event", ""),
+                        "last_event": self._pv._format_log_line(str(prov_st.get("last_event") or "")),
                     },
                     "keepalive": {
                         "running": bool(ka_pid),
@@ -742,30 +879,35 @@ class AccountPoolManager:
     def get_account_logs(self, account_id: str, source: str, lines: int = 120) -> dict[str, Any]:
         pdir = self.profile_dir(account_id)
         if not pdir.exists():
-            return {"source": source, "account_id": account_id, "path": "", "exists": False, "lines": []}
+            return {"source": source, "account_id": account_id, "label": source, "path": "", "exists": False, "updated_at": "", "lines": []}
         ka_dir = pdir / "keepalive"
         pstate = pdir / "provisioner_state"
         n = max(10, min(int(lines or 120), 600))
-        mapping: dict[str, tuple[Path, bool]] = {
-            "keepalive": (ka_dir / "colab_keepalive.log", False),
-            "stream": (ka_dir / "colab_stream.log", False),
-            "pipeline": (ka_dir / "colab_provision.log", False),
-            "provisioner": (pstate / "provisioner.log", True),
-            "deploy": (pstate / "deploy.log", False),
+        pv_log = pstate / ("provisioner.log" if (pstate / "provisioner.log").exists() else "provisioner.out.log")
+        mapping: dict[str, tuple[Path, bool, str]] = {
+            "keepalive": (ka_dir / "colab_keepalive.log", False, "保活心跳日志 (colab_keepalive.log)"),
+            "stream": (ka_dir / "colab_stream.log", False, "保活流错误日志 (colab_stream.log)"),
+            "pipeline": (ka_dir / "colab_provision.log", False, "流水线调度日志 (colab_provision.log)"),
+            "provisioner": (pv_log, True, "抢占引擎日志 (provisioner.log)"),
+            "deploy": (pstate / "deploy.log", False, "模型无头部署日志 (deploy.log)"),
         }
-        path, fmt_pv = mapping.get(source, (pstate / "provisioner.log", True))
+        path, fmt_pv, label = mapping.get(source, mapping["provisioner"])
         tail_lines: list[str] = []
+        mtime = ""
         if path.exists():
             try:
                 raw = path.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
                 tail_lines = [self._pv._format_log_line(l) for l in raw] if fmt_pv else raw
+                mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
             except OSError:
                 tail_lines = []
         return {
             "source": source,
             "account_id": account_id,
+            "label": label,
             "path": str(path),
             "exists": path.exists(),
+            "updated_at": mtime,
             "lines": tail_lines,
         }
 

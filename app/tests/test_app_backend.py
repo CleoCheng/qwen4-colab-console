@@ -492,6 +492,8 @@ def test_portable_token_roundtrip_and_multi_account_pool(console_server, tmp_pat
     snap = json.loads(raw_sn)
     assert snap["accounts_summary"]["total"] == 2
     assert snap["accounts_summary"]["total_balance_cu"] == 2820.5
+    assert snap["accounts_summary"]["default_focus_id"] in (aid_a, aid_b)
+    assert len(snap["accounts"][0]["workflow"]["stages"]) == 4
 
     # Per-account logs endpoint
     log_p = tmp_path / "accounts" / aid_a / "provisioner_state" / "provisioner.log"

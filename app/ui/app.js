@@ -6,6 +6,7 @@
     ovLogMode: "auto",
     fullLogSource: "provisioner",
     fullLogAccountId: "",
+    focusedAccountId: "",
     lastSnapshot: null,
     configLoaded: false,
     busyAction: false,
@@ -563,77 +564,48 @@
         `空闲槽位 ${gw.free_slots ?? 0}/${gw.total_slots ?? 0} · 路由 ${rs.total_routed ?? 0} · 切换 ${rs.total_failovers ?? 0}`;
     }
 
-    // KPI 2: Colab
-    const sessions = cb.sessions || [];
-    const kpiCb = document.getElementById("kpi-colab-state");
-    if (sessions.length > 0) {
-      const s0 = sessions[0];
-      kpiCb.textContent = `${s0.name} · ${s0.hardware}`;
-      kpiCb.className = `kpi-value ${cb.kernel_state === "BUSY" ? "text-emerald" : "text-amber"}`;
-      const connsTxt = cb.conns !== null && cb.conns !== undefined ? ` · conns=${cb.conns}` : "";
-      document.getElementById("kpi-colab-sub").textContent = `${cb.kernel_state}${connsTxt} · ${s0.endpoint}`;
-    } else if (pv.running) {
-      kpiCb.textContent = `抢占中 #${pv.status?.attempt || 0}`;
-      kpiCb.className = "kpi-value text-sky";
-      document.getElementById("kpi-colab-sub").textContent = pv.status?.last_event || "正在轮询分配 GPU...";
+    // Resolve multi-account pool & focused account
+    const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
+    const acctSum = snap.accounts_summary || {};
+    if (accounts.length) {
+      if (!state.focusedAccountId || !accounts.some((a) => a.id === state.focusedAccountId)) {
+        state.focusedAccountId = acctSum.default_focus_id || accounts[0].id;
+      }
     } else {
-      kpiCb.textContent = "无活跃实例";
-      kpiCb.className = "kpi-value text-amber";
-      document.getElementById("kpi-colab-sub").textContent = cb.error || "可点击「启动全自动抢占」分配 GPU";
+      state.focusedAccountId = "";
     }
+    const focused = accounts.find((a) => a.id === state.focusedAccountId) || null;
+
+    // KPI 2: Multi-Account Pool Summary
+    const kpiCb = document.getElementById("kpi-colab-state");
+    const kpiCbSub = document.getElementById("kpi-colab-sub");
     const acctEl = document.getElementById("kpi-colab-acct");
-    if (acctEl) {
-      const a = cb.account || {};
-      const parts = [];
-      if (a.email) {
-        parts.push(`账号: ${state.privacyMode ? maskAccount(a.email) : a.email}`);
+    if (accounts.length > 0) {
+      const onlineSess = Number(acctSum.active_sessions || 0);
+      kpiCb.textContent = `已绑 ${accounts.length} 个账号`;
+      kpiCb.className = `kpi-value ${onlineSess > 0 ? "text-emerald" : "text-sky"}`;
+      const cuTxt = acctSum.total_balance_cu != null ? `合计 ${formatCu(acctSum.total_balance_cu)} CU` : "积分查询中";
+      kpiCbSub.textContent = `${onlineSess} 台实例在线 · ${cuTxt}`;
+      if (acctEl) {
+        const preview = accounts.slice(0, 2).map((a) => {
+          const em = state.privacyMode ? maskAccount(a.email) : a.email;
+          const b = a.account?.balance_cu != null ? ` ${formatCu(a.account.balance_cu)} CU` : "";
+          return `${em}${b}`;
+        });
+        if (accounts.length > 2) preview.push(`+${accounts.length - 2}`);
+        acctEl.textContent = preview.join(" · ");
       }
-      if (a.balance_cu != null) {
-        const rateS = a.consumption_rate_hourly > 0 ? ` (${Number(a.consumption_rate_hourly).toFixed(2)} CU/h)` : "";
-        parts.push(`剩余 ${formatCu(a.balance_cu)} CU${rateS}`);
-      }
-      if (Array.isArray(a.eligible_gpus) && a.eligible_gpus.length) {
-        parts.push(`可用: ${a.eligible_gpus.join("/")}`);
-      }
-      acctEl.textContent = parts.join(" · ");
-      acctEl.title = Array.isArray(a.ineligible_gpus) && a.ineligible_gpus.length
-        ? `当前账号不可用 GPU: ${a.ineligible_gpus.join(", ")}`
-        : "";
-    }
-    const cfgAuthSum = document.getElementById("cfg-auth-summary");
-    if (cfgAuthSum) {
-      const a = cb.account || {};
-      if (a.email) {
-        const shownEmail = state.privacyMode ? maskAccount(a.email) : a.email;
-        const bal = a.balance_cu != null ? ` · 余额 ${Number(a.balance_cu).toFixed(1)} CU` : "";
-        const gpus = Array.isArray(a.eligible_gpus) && a.eligible_gpus.length ? ` · 可用 GPU: ${a.eligible_gpus.join("/")}` : "";
-        const inelig = Array.isArray(a.ineligible_gpus) && a.ineligible_gpus.length ? `（不可用: ${a.ineligible_gpus.join("/")}）` : "";
-        cfgAuthSum.textContent = `当前已授权账号: ${shownEmail}${bal}${gpus}${inelig}`;
-      } else {
-        cfgAuthSum.textContent = "尚未检测到已登录的 Google Colab 账号，点击右侧按钮获取授权链接并粘贴授权码即可完成授权。";
-      }
+    } else {
+      kpiCb.textContent = "未绑定账号";
+      kpiCb.className = "kpi-value text-amber";
+      kpiCbSub.textContent = "点击右上角「+ 绑定账号」开始使用";
+      if (acctEl) acctEl.textContent = "";
     }
     refreshAuthModalAccountBox();
 
-    // KPI 3: Keepalive
-    const kpiKa = document.getElementById("kpi-ka-state");
-    if (ka.running) {
-      kpiKa.textContent = `运行中 · PID ${ka.pid}`;
-      kpiKa.className = "kpi-value text-emerald";
-      const sTxt = ka.stream_running ? `心跳流 PID ${ka.stream_pid}` : "心跳流待挂接";
-      document.getElementById("kpi-ka-sub").textContent = `${sTxt} · 守护${ka.watchdog?.installed ? "已启用" : "未注册"}`;
-    } else if (ka.manual_stopped) {
-      kpiKa.textContent = "已手动停止";
-      kpiKa.className = "kpi-value text-amber";
-      document.getElementById("kpi-ka-sub").textContent = "存在 STOP 标记，守护已暂停不重启";
-    } else {
-      kpiKa.textContent = "未运行";
-      kpiKa.className = "kpi-value text-rose";
-      document.getElementById("kpi-ka-sub").textContent = "等待守护任务自动拉起或手动启动";
-    }
-
-    // KPI 4: Provision / Pipeline
+    // KPI 3: Parallel Provisioning & Deployment (Aggregated across all accounts)
     const kpiPv = document.getElementById("kpi-pv-state");
+    const kpiPvSub = document.getElementById("kpi-pv-sub");
     const phaseMap = {
       provisioning: ["抢占轮询中", "text-sky"],
       deploying: ["自动部署中", "text-sky"],
@@ -644,44 +616,113 @@
       running: ["正常运行", "text-emerald"],
       idle: ["空闲待命", ""],
     };
-    const [pLabel, pCls] = phaseMap[wf.phase] || [wf.phase || "待命", ""];
-    kpiPv.textContent = pLabel;
-    kpiPv.className = `kpi-value ${pCls}`;
-    const sched = (pv.status?.gpu_schedule || []).join(", ") || "G4";
-    document.getElementById("kpi-pv-sub").textContent = pv.running
-      ? `监督 PID ${pv.wrapper_pid || pv.provisioner_pid} · 目标 ${sched}`
-      : pv.pipeline?.claimed_port
-      ? `上次接入端口 127.0.0.1:${pv.pipeline.claimed_port}`
-      : `目标策略: ${sched}`;
+    const runningProvs = accounts.filter((a) => a.provision?.running);
+    const deployingAccts = accounts.filter((a) => a.provision?.phase === "deploying");
+    if (deployingAccts.length > 0) {
+      kpiPv.textContent = `${deployingAccts.length} 路部署中`;
+      kpiPv.className = "kpi-value text-sky";
+      kpiPvSub.textContent = deployingAccts.map((a) => state.privacyMode ? maskAccount(a.email) : a.email).join(" · ");
+    } else if (runningProvs.length > 0) {
+      kpiPv.textContent = `${runningProvs.length} 路抢占中`;
+      kpiPv.className = "kpi-value text-sky";
+      kpiPvSub.textContent = runningProvs
+        .map((a) => {
+          const em = state.privacyMode ? maskAccount(a.email) : a.email;
+          const att = a.provision?.attempt ? `#${a.provision.attempt}` : "";
+          const cg = a.provision?.current_gpu ? ` ${a.provision.current_gpu}` : "";
+          return `${em} ${att}${cg}`.trim();
+        })
+        .join(" · ");
+    } else if ((acctSum.active_sessions || 0) > 0) {
+      kpiPv.textContent = `${acctSum.active_sessions} 台运行中`;
+      kpiPv.className = "kpi-value text-emerald";
+      kpiPvSub.textContent = `网关健康入池 ${acctSum.gateway_online || 0} 台`;
+    } else {
+      kpiPv.textContent = "全员待命";
+      kpiPv.className = "kpi-value";
+      kpiPvSub.textContent = accounts.length ? "点「▶ 全部抢占」或单账号「▶ 抢占」启动" : "请先绑定至少一个账号";
+    }
 
-    // Stepper & Action Buttons
-    document.getElementById("workflow-phase-tag").textContent = `阶段: ${pLabel}`;
+    // KPI 4: Multi-Account Keepalive & Watchdog
+    const kpiKa = document.getElementById("kpi-ka-state");
+    const kpiKaSub = document.getElementById("kpi-ka-sub");
+    const kaRunningCnt = Number(acctSum.keepalive_running || 0);
+    const wdInstalled = Boolean(ka.watchdog?.installed);
+    if (accounts.length > 0) {
+      if (kaRunningCnt > 0) {
+        kpiKa.textContent = `${kaRunningCnt} / ${accounts.length} 路保活中`;
+        kpiKa.className = "kpi-value text-emerald";
+      } else {
+        kpiKa.textContent = `0 / ${accounts.length} 路保活`;
+        kpiKa.className = "kpi-value text-amber";
+      }
+      kpiKaSub.textContent = wdInstalled
+        ? "全局多账号守护已启用 (每 2 分钟巡检)"
+        : "部署完成后自动启动保活并启用守护";
+    } else {
+      kpiKa.textContent = "未启用";
+      kpiKa.className = "kpi-value";
+      kpiKaSub.textContent = wdInstalled ? "守护任务已注册" : "绑定账号后自动托管";
+    }
+
+    // Focused Account 4-Stage Workflow Stepper & Action Bar
+    const wfTabsEl = document.getElementById("wf-account-tabs");
+    if (wfTabsEl) {
+      wfTabsEl.innerHTML = accounts
+        .map((a) => {
+          const isFocus = focused && a.id === focused.id;
+          const em = state.privacyMode ? maskAccount(a.email) : a.email;
+          const dotCls = (a.sessions || []).length
+            ? "dot-emerald"
+            : a.provision?.running
+            ? "dot-sky"
+            : "dot-dim";
+          return `<button type="button" class="wf-acct-tab ${isFocus ? "active" : ""}" data-focus-acct="${escHtml(a.id)}"><span class="dot ${dotCls}"></span>${escHtml(em)}</button>`;
+        })
+        .join("");
+    }
+
+    const activeWf = focused?.workflow || wf;
+    const activePhase = activeWf.phase || "idle";
+    const [pLabel] = phaseMap[activePhase] || [activePhase || "待命", ""];
+    document.getElementById("workflow-phase-tag").textContent = focused
+      ? `${state.privacyMode ? maskAccount(focused.email) : focused.email} · ${pLabel}`
+      : "未绑定账号";
     document.getElementById("btn-deploy-now").textContent = isStandalone ? "一键单机部署" : "一键部署并入池";
-    const stepperEl = document.getElementById("workflow-stepper");
-    stepperEl.innerHTML = (wf.stages || [])
-      .map(
-        (st) => `
-        <div class="step-box state-${escHtml(st.state)}">
-          <div class="step-top">
-            <span class="step-title">${escHtml(st.title)}</span>
-            <span class="step-badge state-${escHtml(st.state)}">${STAGE_LABELS[st.state] || st.state}</span>
-          </div>
-          <div class="step-detail" title="${escHtml(st.detail)}">${escHtml(st.detail)}</div>
-        </div>
-      `
-      )
-      .join("");
 
+    const stepperEl = document.getElementById("workflow-stepper");
+    if (focused) {
+      stepperEl.innerHTML = (activeWf.stages || [])
+        .map(
+          (st) => `
+          <div class="step-box state-${escHtml(st.state)}">
+            <div class="step-top">
+              <span class="step-title">${escHtml(st.title)}</span>
+              <span class="step-badge state-${escHtml(st.state)}">${STAGE_LABELS[st.state] || st.state}</span>
+            </div>
+            <div class="step-detail" title="${escHtml(st.detail)}">${escHtml(st.detail)}</div>
+          </div>
+        `
+        )
+        .join("");
+    } else {
+      stepperEl.innerHTML = `<div class="empty-hint" style="grid-column:1/-1;">尚未绑定 Google Colab 账号，点击上方「+ 绑定账号 / 导入令牌」即可启用多账号自动化流水线。</div>`;
+    }
+
+    const wfActBar = document.getElementById("wf-actions-bar");
+    if (wfActBar) {
+      wfActBar.style.display = focused ? "flex" : "none";
+    }
     const btnProvStart = document.getElementById("btn-prov-start");
     const btnProvStop = document.getElementById("btn-prov-stop");
-    if (pv.running) {
+    if (focused?.provision?.running) {
       btnProvStart.style.display = "none";
       btnProvStop.style.display = "inline-flex";
     } else {
       btnProvStart.style.display = "inline-flex";
       btnProvStop.style.display = "none";
     }
-    document.getElementById("btn-deploy-now").disabled = Boolean(pv.manual_deploying || wf.phase === "deploying");
+    document.getElementById("btn-deploy-now").disabled = Boolean(!focused || activePhase === "deploying");
 
     // Overview Nodes
     document.getElementById("ov-gw-url").textContent = isStandalone
@@ -691,12 +732,19 @@
     const ovNodesEl = document.getElementById("ov-node-list");
     ovNodesEl.innerHTML = nodes.length
       ? nodes.map((n) => renderNodeCard(n, gw.slots_by_node?.[n.id], false)).join("")
-      : `<div class="empty-hint">${escHtml(gw.error || (isStandalone ? "当前暂无在线实例，点击「启动全自动抢占」开始" : "当前暂无在线节点"))}</div>`;
+      : `<div class="empty-hint">${escHtml(gw.error || (isStandalone ? "当前暂无在线实例，可在上方多账号池启动抢占" : "当前暂无在线节点"))}</div>`;
 
-    // Overview Log
+    // Overview Live Log (follows focused account!)
+    const ovLogBadge = document.getElementById("ov-log-acct-badge");
+    if (ovLogBadge) {
+      ovLogBadge.textContent = focused
+        ? `${state.privacyMode ? maskAccount(focused.email) : focused.email} · ${activeWf.recommended_log || "auto"}`
+        : "未选择账号";
+    }
     if (state.ovLogMode === "auto") {
       const box = document.getElementById("ov-log-box");
-      box.innerHTML = colorizeLogLines(wf.activity_lines || []);
+      const lines = focused ? (activeWf.activity_lines || []) : (wf.activity_lines || []);
+      box.innerHTML = colorizeLogLines(lines);
       box.scrollTop = box.scrollHeight;
     }
 
@@ -742,22 +790,25 @@
         : "尚未绑定账号";
     }
 
-    // Keep Log Center account dropdown synced
+    // Keep Log Center account dropdown synced (bound accounts first!)
     const sel = document.getElementById("log-account-select");
     if (sel) {
+      if (!state.fullLogAccountId && state.focusedAccountId) {
+        state.fullLogAccountId = state.focusedAccountId;
+      }
       const curVal = state.fullLogAccountId || "";
       const desired = [
-        `<option value="">默认 / 全局日志</option>`,
         ...accounts.map((a) => {
           const em = state.privacyMode ? maskAccount(a.email) : a.email;
           const lbl = a.label ? `${a.label} (${em})` : em;
           return `<option value="${escHtml(a.id)}">${escHtml(lbl)}</option>`;
         }),
+        `<option value="">旧版全局日志 (兼容)</option>`,
       ].join("");
       if (sel.innerHTML !== desired) {
         sel.innerHTML = desired;
-        sel.value = accounts.some((a) => a.id === curVal) ? curVal : "";
-        if (!sel.value) state.fullLogAccountId = "";
+        sel.value = accounts.some((a) => a.id === curVal) ? curVal : (accounts[0]?.id || "");
+        state.fullLogAccountId = sel.value;
       }
     }
 
@@ -817,10 +868,12 @@
           ? `实例: ${sess[0].name} (${sess[0].endpoint})`
           : (pvInfo.running && pvInfo.last_event ? pvInfo.last_event : (a.error || `${gpuPolicy} · ${proxyPolicy}`));
 
+        const isFocused = aid === state.focusedAccountId;
         return `
-          <div class="acct-card">
+          <div class="acct-card ${isFocused ? "focused" : ""}" data-select-acct-card="${escHtml(aid)}">
             <div class="acct-card-top">
               <div class="acct-id-wrap">
+                ${isFocused ? `<span class="acct-focus-tag">● 当前聚焦</span>` : ""}
                 <span class="acct-email" title="${revealed ? escHtml(a.email) : "已脱敏显示"}">${escHtml(shownEmail)}</span>
                 ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
                 <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-acct="${escHtml(revKey)}">${revealed ? "隐藏" : "显示"}</button>
@@ -872,7 +925,8 @@
   async function refreshOverviewManualLog() {
     if (state.activeView !== "overview" || state.ovLogMode === "auto") return;
     try {
-      const data = await apiFetch(`/api/logs?source=${encodeURIComponent(state.ovLogMode)}&lines=24`);
+      const acctQ = state.focusedAccountId ? `&account_id=${encodeURIComponent(state.focusedAccountId)}` : "";
+      const data = await apiFetch(`/api/logs?source=${encodeURIComponent(state.ovLogMode)}&lines=24${acctQ}`);
       const box = document.getElementById("ov-log-box");
       box.innerHTML = colorizeLogLines(data.lines || []);
       box.scrollTop = box.scrollHeight;
@@ -960,7 +1014,48 @@
     const delBtn = e.target.closest("[data-acct-del]");
     if (delBtn) {
       deleteAccountProfile(delBtn.dataset.acctDel, delBtn.dataset.acctEmail || delBtn.dataset.acctDel);
+      return;
     }
+    const focusTab = e.target.closest("[data-focus-acct]");
+    if (focusTab) {
+      setFocusedAccount(focusTab.dataset.focusAcct);
+      return;
+    }
+    const cardEl = e.target.closest("[data-select-acct-card]");
+    if (cardEl && !e.target.closest("button, a, input, select")) {
+      setFocusedAccount(cardEl.dataset.selectAcctCard);
+    }
+  });
+
+  function setFocusedAccount(accountId) {
+    if (!accountId || state.focusedAccountId === accountId) return;
+    state.focusedAccountId = accountId;
+    if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+    refreshOverviewManualLog();
+  }
+
+  document.querySelectorAll("[data-focused-act]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.focusedAccountId) {
+        showToast("请先绑定并选择一个 Google 账号", "err");
+        return;
+      }
+      const confirmMsg = btn.dataset.confirm || "";
+      if (confirmMsg) {
+        const ok = await askConfirm(confirmMsg);
+        if (!ok) return;
+      }
+      await executeAccountAction(state.focusedAccountId, btn.dataset.focusedAct);
+    });
+  });
+
+  document.getElementById("btn-ov-open-full-logs")?.addEventListener("click", () => {
+    if (state.focusedAccountId) {
+      state.fullLogAccountId = state.focusedAccountId;
+      const sel = document.getElementById("log-account-select");
+      if (sel) sel.value = state.fullLogAccountId;
+    }
+    switchView("logs");
   });
 
   document.getElementById("btn-privacy-toggle")?.addEventListener("click", () => {
@@ -1520,7 +1615,6 @@
     const payload = {
       gateway_enabled: chk("gateway_enabled"),
       colab_exe: val("colab_exe").trim(),
-      colab_account: val("colab_account").trim(),
       node_label: val("node_label").trim(),
       colab_proxy: val("colab_proxy").trim(),
       sg_fixed_url: fixedUrl,
