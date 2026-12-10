@@ -587,13 +587,18 @@
       const cuTxt = acctSum.total_balance_cu != null ? `合计 ${formatCu(acctSum.total_balance_cu)} CU` : "积分查询中";
       kpiCbSub.textContent = `${onlineSess} 台实例在线 · ${cuTxt}`;
       if (acctEl) {
-        const preview = accounts.slice(0, 2).map((a) => {
+        const fullList = accounts.map((a) => {
           const em = state.privacyMode ? maskAccount(a.email) : a.email;
-          const b = a.account?.balance_cu != null ? ` ${formatCu(a.account.balance_cu)} CU` : "";
+          const b = a.account?.balance_cu != null ? ` (${formatCu(a.account.balance_cu)} CU)` : "";
           return `${em}${b}`;
         });
-        if (accounts.length > 2) preview.push(`+${accounts.length - 2}`);
-        acctEl.textContent = preview.join(" · ");
+        const shortList = accounts.slice(0, 3).map((a) => {
+          const em = state.privacyMode ? maskAccount(a.email) : a.email;
+          return em.split("@")[0];
+        });
+        if (accounts.length > 3) shortList.push(`+${accounts.length - 3}`);
+        acctEl.textContent = shortList.join(" · ");
+        acctEl.title = fullList.join(" | ");
       }
     } else {
       kpiCb.textContent = "未绑定账号";
@@ -784,9 +789,9 @@
     const summary = snap.accounts_summary || {};
     const sumEl = document.getElementById("accounts-pool-summary");
     if (sumEl) {
-      const cuStr = summary.total_balance_cu != null ? ` · 合计 ${formatCu(summary.total_balance_cu)} CU` : "";
+      const cuStr = summary.total_balance_cu != null ? ` · ${formatCu(summary.total_balance_cu)} CU` : "";
       sumEl.textContent = accounts.length
-        ? `已绑 ${accounts.length} 个 · ${summary.provisioning || 0} 路抢占中 · ${summary.active_sessions || 0} 实例在线${cuStr}`
+        ? `${accounts.length} 账号 · ${summary.provisioning || 0} 抢占中 · ${summary.active_sessions || 0} 在线${cuStr}`
         : "尚未绑定账号";
     }
 
@@ -873,7 +878,7 @@
           <div class="acct-card ${isFocused ? "focused" : ""}" data-select-acct-card="${escHtml(aid)}">
             <div class="acct-card-top">
               <div class="acct-id-wrap">
-                ${isFocused ? `<span class="acct-focus-tag">● 当前聚焦</span>` : ""}
+                ${isFocused ? `<span class="acct-focus-tag">● 聚焦</span>` : ""}
                 <span class="acct-email" title="${revealed ? escHtml(a.email) : "已脱敏显示"}">${escHtml(shownEmail)}</span>
                 ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
                 <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-acct="${escHtml(revKey)}">${revealed ? "隐藏" : "显示"}</button>
