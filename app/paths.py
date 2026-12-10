@@ -149,13 +149,18 @@ def ensure_user_data_seeded() -> None:
     (pv_dir / "state").mkdir(parents=True, exist_ok=True)
 
     # Refresh immutable deployment scripts from bundle into user provisioner dir
+    # Always normalize `.sh` files to Unix LF so Linux bash on Colab never fails with exit status 2.
     src_pv = bundle_root() / "colab-gpu-provisioner"
     for fname in ("colab_provisioner.py", "deploy_qwen4.py", "start_sg_tunnel.sh", "sync_ccswitch.py"):
         src = src_pv / fname
         if src.is_file():
             dst = pv_dir / fname
             try:
-                shutil.copy2(src, dst)
+                if fname.endswith(".sh"):
+                    raw = src.read_bytes().replace(b"\r\n", b"\n")
+                    dst.write_bytes(raw)
+                else:
+                    shutil.copy2(src, dst)
             except OSError:
                 pass
 

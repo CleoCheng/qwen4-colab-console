@@ -115,10 +115,10 @@
               </div>
               <div class="card-head-actions">
                 <button type="button" class="btn btn-primary btn-xs" data-open-auth-modal="1">+ 绑定账号 / 导入令牌</button>
-                <button type="button" class="btn btn-emerald btn-xs" data-acct-batch="provision_start_all">▶ 全部抢占</button>
-                <button type="button" class="btn btn-warn btn-xs" data-acct-batch="provision_stop_all">■ 全部停抢</button>
-                <button type="button" class="btn btn-secondary btn-xs" data-acct-batch="keepalive_start_all">全部保活</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-acct-batch="refresh_all">↻ 刷新全部</button>
+                <button type="button" class="btn btn-emerald btn-xs" id="btn-batch-prov-start" data-acct-batch="provision_start_all">▶ 全部抢占</button>
+                <button type="button" class="btn btn-warn btn-xs" id="btn-batch-prov-stop" data-acct-batch="provision_stop_all">■ 全部停抢</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-batch-ka-start" data-acct-batch="keepalive_start_all">全部保活</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-batch-refresh" data-acct-batch="refresh_all">↻ 刷新全部</button>
               </div>
             </div>
             <div class="accounts-grid" id="ov-accounts-list">
@@ -147,19 +147,19 @@
                 <button class="btn btn-primary" data-focused-act="provision_start" id="btn-prov-start">▶ 启动全自动抢占</button>
                 <button class="btn btn-warn" data-focused-act="provision_stop" id="btn-prov-stop" style="display:none;">■ 停止抢占</button>
                 <button class="btn btn-secondary" data-focused-act="deploy_now" id="btn-deploy-now">一键部署模型</button>
-                <button class="btn btn-secondary" data-focused-act="nightly" data-confirm="确认对当前聚焦账号执行「收工停旧抢新」？这会先停止该账号当前实例，然后立即重新抢占。">收工停旧抢新</button>
+                <button class="btn btn-secondary" data-focused-act="nightly" id="btn-nightly" data-confirm="确认对当前聚焦账号执行「收工停旧抢新」？这会先停止该账号当前实例，然后立即重新抢占。">收工停旧抢新</button>
               </div>
 
               <div class="action-group">
                 <span class="group-label">当前账号保活</span>
                 <button class="btn btn-emerald" data-focused-act="keepalive_start" id="btn-ka-start">启动保活</button>
                 <button class="btn btn-ghost" data-focused-act="keepalive_stop" id="btn-ka-stop" data-confirm="确认手动停止当前聚焦账号的保活？停止后全局守护不会再自动拉起该账号保活，直到再次手动启动。">手动停止保活</button>
-                <button class="btn btn-ghost" data-focused-act="keepalive_now">立即 Hello 探测</button>
+                <button class="btn btn-ghost" data-focused-act="keepalive_now" id="btn-ka-now">立即 Hello 探测</button>
               </div>
 
               <div class="action-group action-group-danger">
                 <span class="group-label">当前实例</span>
-                <button class="btn btn-danger-outline" data-focused-act="stop_instance" data-confirm="危险操作：确认立即释放并停止当前聚焦账号的 Colab GPU 实例？">停止实例</button>
+                <button class="btn btn-danger-outline" data-focused-act="stop_instance" id="btn-stop-instance" data-confirm="危险操作：确认立即释放并停止当前聚焦账号的 Colab GPU 实例？">停止实例</button>
               </div>
             </div>
           </div>

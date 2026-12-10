@@ -8,14 +8,15 @@ so existing active providers are never hijacked unexpectedly.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sqlite3
 import time
 from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent
-CONFIG_JSON = ROOT / "config.json"
-DEPLOY_JSON = ROOT / "state" / "deploy_result.json"
+CONFIG_JSON = pathlib.Path(os.environ.get("QWEN4_DEPLOY_CONFIG_JSON") or (ROOT / "config.json"))
+DEPLOY_JSON = pathlib.Path(os.environ.get("QWEN4_DEPLOY_RESULT_JSON") or (ROOT / "state" / "deploy_result.json"))
 CC_DIR = pathlib.Path.home() / ".cc-switch"
 DB_PATH = CC_DIR / "cc-switch.db"
 BACKUP_DIR = CC_DIR / "backups"

@@ -277,7 +277,7 @@
     const rateNum = rt.consumption_rate_hourly != null && Number.isFinite(Number(rt.consumption_rate_hourly))
       ? Number(rt.consumption_rate_hourly)
       : null;
-    const cuLevel = !hasBalance ? "" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
+    const cuLevel = !hasBalance ? "" : balNum <= 0 ? "cu-zero" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
     const etaHours = hasBalance && rateNum && rateNum > 0 ? balNum / rateNum : null;
     const balAge = rt.balance_updated_at ? formatAgeShort(rt.balance_updated_at) : "";
     const balUpdatedStr = rt.balance_updated_at ? formatEpochTime(rt.balance_updated_at) : "";
@@ -287,7 +287,7 @@
     if (etaHours != null) cuTooltipParts.push(`按当前速率预计可用: ~${etaHours >= 24 ? `${(etaHours / 24).toFixed(1)} 天 (${etaHours.toFixed(0)}h)` : `${etaHours.toFixed(1)} 小时`}`);
     if (balUpdatedStr) cuTooltipParts.push(`最近刷新: ${balUpdatedStr} (${balAge})`);
     const cuBadge = hasBalance
-      ? `<span class="cu-pill ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">⚡ 剩余 ${formatCu(balNum)} CU</span>`
+      ? `<span class="cu-pill ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span></span>`
       : "";
     const topPillsHtml = (cuBadge || uptimeBadge)
       ? `<div class="node-top-pills">${cuBadge}${uptimeBadge}</div>`
@@ -653,12 +653,27 @@
       running: ["正常运行", "text-emerald"],
       idle: ["空闲待命", ""],
     };
-    const runningProvs = accounts.filter((a) => a.provision?.running);
-    const deployingAccts = accounts.filter((a) => a.provision?.phase === "deploying");
-    if (deployingAccts.length > 0) {
+    const runningProvs = accounts.filter((a) => Boolean(a.provision?.provisioning));
+    const deployingAccts = accounts.filter((a) => Boolean(a.deploy?.deploying || a.provision?.phase === "deploying"));
+    if (deployingAccts.length > 0 && runningProvs.length > 0) {
+      kpiPv.textContent = `${deployingAccts.length} 部署 · ${runningProvs.length} 抢占`;
+      kpiPv.className = "kpi-value text-sky";
+      const d0 = deployingAccts[0];
+      const dp = d0.deploy?.progress;
+      const dEm = state.privacyMode ? maskAccount(d0.email) : d0.email;
+      kpiPvSub.textContent = dp
+        ? `${dEm} [${dp.step_tag}] ${dp.title} (${dp.percent}%)`
+        : `${dEm} 正在部署模型...`;
+    } else if (deployingAccts.length > 0) {
       kpiPv.textContent = `${deployingAccts.length} 路部署中`;
       kpiPv.className = "kpi-value text-sky";
-      kpiPvSub.textContent = deployingAccts.map((a) => state.privacyMode ? maskAccount(a.email) : a.email).join(" · ");
+      kpiPvSub.textContent = deployingAccts
+        .map((a) => {
+          const em = state.privacyMode ? maskAccount(a.email) : a.email;
+          const dp = a.deploy?.progress;
+          return dp ? `${em} ${dp.title} (${dp.percent}%)` : em;
+        })
+        .join(" · ");
     } else if (runningProvs.length > 0) {
       kpiPv.textContent = `${runningProvs.length} 路抢占中`;
       kpiPv.className = "kpi-value text-sky";
@@ -677,7 +692,7 @@
     } else {
       kpiPv.textContent = "全员待命";
       kpiPv.className = "kpi-value";
-      kpiPvSub.textContent = accounts.length ? "点「▶ 全部抢占」或单账号「▶ 抢占」启动" : "请先绑定至少一个账号";
+      kpiPvSub.textContent = accounts.length ? "点「▶ 抢占空闲」或单账号「▶ 抢占」启动" : "请先绑定至少一个账号";
     }
 
     // KPI 4: Multi-Account Keepalive & Watchdog
@@ -730,17 +745,25 @@
     const stepperEl = document.getElementById("workflow-stepper");
     if (focused) {
       stepperEl.innerHTML = (activeWf.stages || [])
-        .map(
-          (st) => `
+        .map((st) => {
+          const hasPct = st.state === "running" && st.percent != null && Number.isFinite(Number(st.percent));
+          const pctNum = hasPct ? Math.min(100, Math.max(0, Math.round(Number(st.percent)))) : 0;
+          const elapTxt = hasPct && st.elapsed_s ? ` · 已耗时 ${formatDuration(st.elapsed_s)}` : "";
+          const badgeTxt = hasPct ? `${pctNum}%` : (STAGE_LABELS[st.state] || st.state);
+          const barHtml = hasPct
+            ? `<div class="step-progress"><div class="dp-bar"><div class="dp-bar-fill" style="width:${pctNum}%"></div></div><span class="step-progress-meta">${pctNum}%${escHtml(elapTxt)}</span></div>`
+            : "";
+          return `
           <div class="step-box state-${escHtml(st.state)}">
             <div class="step-top">
               <span class="step-title">${escHtml(st.title)}</span>
-              <span class="step-badge state-${escHtml(st.state)}">${STAGE_LABELS[st.state] || st.state}</span>
+              <span class="step-badge state-${escHtml(st.state)}">${escHtml(badgeTxt)}</span>
             </div>
             <div class="step-detail" title="${escHtml(st.detail)}">${escHtml(st.detail)}</div>
+            ${barHtml}
           </div>
-        `
-        )
+        `;
+        })
         .join("");
     } else {
       stepperEl.innerHTML = `<div class="empty-hint" style="grid-column:1/-1;">尚未绑定 Google Colab 账号，点击上方「+ 绑定账号 / 导入令牌」即可启用多账号自动化流水线。</div>`;
@@ -750,16 +773,95 @@
     if (wfActBar) {
       wfActBar.style.display = focused ? "flex" : "none";
     }
+    const fHasSess = Boolean((focused?.sessions || []).length > 0);
+    const fIsDep = Boolean(focused?.deploy?.deploying || activePhase === "deploying");
+    const fIsProv = Boolean(focused?.provision?.provisioning);
+    const fIsDeployed = Boolean(focused?.deploy?.deployed || focused?.gateway_healthy);
+    const fNeedsDeploy = fHasSess && !fIsDep && (!fIsDeployed || (!isStandalone && !focused?.gateway_healthy));
+    const fKaRun = Boolean(focused?.keepalive?.running);
+    const fDpPct = focused?.deploy?.progress?.percent;
+
     const btnProvStart = document.getElementById("btn-prov-start");
     const btnProvStop = document.getElementById("btn-prov-stop");
-    if (focused?.provision?.running) {
+    if (fIsProv) {
       btnProvStart.style.display = "none";
       btnProvStop.style.display = "inline-flex";
     } else {
       btnProvStart.style.display = "inline-flex";
       btnProvStop.style.display = "none";
+      if (fIsDep) {
+        btnProvStart.disabled = true;
+        btnProvStart.className = "btn btn-deploying";
+        btnProvStart.textContent = fDpPct != null ? `⏳ 自动部署中 (${fDpPct}%)` : "⏳ 自动部署中...";
+        btnProvStart.title = focused?.deploy?.progress?.title || "实例已分配，正在部署模型";
+      } else if (fHasSess) {
+        btnProvStart.disabled = true;
+        btnProvStart.className = "btn btn-online-done";
+        btnProvStart.textContent = "✓ 已有在线实例";
+        btnProvStart.title = "当前账号已持有在线 GPU 实例，无需重复抢占；如需换机请使用「收工停旧抢新」";
+      } else {
+        btnProvStart.disabled = !focused;
+        btnProvStart.className = "btn btn-primary";
+        btnProvStart.textContent = "▶ 启动全自动抢占";
+        btnProvStart.title = "为当前聚焦账号启动抢占 → 自动部署 → 自动保活全流水线";
+      }
     }
-    document.getElementById("btn-deploy-now").disabled = Boolean(!focused || activePhase === "deploying");
+
+    const btnDeployNow = document.getElementById("btn-deploy-now");
+    if (btnDeployNow) {
+      if (fIsDep) {
+        btnDeployNow.disabled = true;
+        btnDeployNow.className = "btn btn-deploying";
+        btnDeployNow.textContent = fDpPct != null ? `⏳ 部署中 (${fDpPct}%)` : "⏳ 正在部署...";
+        btnDeployNow.dataset.confirm = "";
+        btnDeployNow.title = focused?.deploy?.progress?.detail || "模型部署进行中";
+      } else if (!fHasSess) {
+        btnDeployNow.disabled = true;
+        btnDeployNow.className = "btn btn-secondary";
+        btnDeployNow.textContent = isStandalone ? "一键单机部署" : "一键部署并入池";
+        btnDeployNow.dataset.confirm = "";
+        btnDeployNow.title = "当前账号暂无在线 GPU 实例，请先启动抢占";
+      } else if (fNeedsDeploy) {
+        btnDeployNow.disabled = false;
+        btnDeployNow.className = "btn btn-primary";
+        btnDeployNow.textContent = isStandalone ? "🚀 一键单机部署" : "🚀 一键部署并入池";
+        btnDeployNow.dataset.confirm = "";
+        btnDeployNow.title = "在当前在线实例上部署模型并接入公网入口";
+      } else {
+        btnDeployNow.disabled = false;
+        btnDeployNow.className = "btn btn-secondary";
+        btnDeployNow.textContent = "↻ 重新部署模型";
+        btnDeployNow.dataset.confirm = "当前聚焦账号的模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）";
+        btnDeployNow.title = "重新拉起模型服务与反向隧道（会短暂重启模型）";
+      }
+    }
+
+    const btnNightly = document.getElementById("btn-nightly");
+    if (btnNightly) {
+      btnNightly.disabled = Boolean(!focused || !fHasSess || fIsDep);
+      btnNightly.title = !fHasSess ? "当前无在线旧实例，直接点「启动全自动抢占」即可" : (fIsDep ? "部署进行中，暂不可停旧抢新" : "释放当前旧实例并立即抢占新实例");
+    }
+    const btnKaStart = document.getElementById("btn-ka-start");
+    if (btnKaStart) {
+      btnKaStart.disabled = Boolean(!focused || !fHasSess || fIsDep || fKaRun);
+      btnKaStart.textContent = fKaRun ? "✓ 保活运行中" : "启动保活";
+      btnKaStart.title = fKaRun ? "该账号保活守护已在运行中" : (!fHasSess ? "暂无在线实例，部署后会自动启动保活" : (fIsDep ? "部署完成后将自动启动保活" : "启动该账号的持久化保活与守护"));
+    }
+    const btnKaStop = document.getElementById("btn-ka-stop");
+    if (btnKaStop) {
+      btnKaStop.disabled = Boolean(!focused || !fKaRun);
+      btnKaStop.title = fKaRun ? "手动停止保活并暂停该账号自动守护" : "当前账号未运行保活";
+    }
+    const btnKaNow = document.getElementById("btn-ka-now");
+    if (btnKaNow) {
+      btnKaNow.disabled = Boolean(!focused || !fHasSess || fIsDep);
+      btnKaNow.title = !fHasSess ? "暂无在线实例" : (fIsDep ? "部署进行中，请稍候" : "立即触发一次心跳与模型 Hello 探活");
+    }
+    const btnStopInst = document.getElementById("btn-stop-instance");
+    if (btnStopInst) {
+      btnStopInst.disabled = Boolean(!focused || !fHasSess || fIsDep);
+      btnStopInst.title = !fHasSess ? "当前无在线 GPU 实例" : (fIsDep ? "部署进行中，请稍候" : "立即销毁并释放该账号的 Colab GPU 实例");
+    }
 
     // Overview Nodes
     document.getElementById("ov-gw-url").textContent = isStandalone
@@ -819,12 +921,58 @@
   function renderAccountsPool(snap) {
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
     const summary = snap.accounts_summary || {};
+    const isStandalone = snap.gateway_enabled === false || snap.mode === "standalone";
     const sumEl = document.getElementById("accounts-pool-summary");
     if (sumEl) {
-      const cuStr = summary.total_balance_cu != null ? ` · ${formatCu(summary.total_balance_cu)} CU` : "";
-      sumEl.textContent = accounts.length
-        ? `${accounts.length} 账号 · ${summary.provisioning || 0} 抢占中 · ${summary.active_sessions || 0} 在线${cuStr}`
-        : "尚未绑定账号";
+      if (!accounts.length) {
+        sumEl.textContent = "尚未绑定账号";
+      } else {
+        const bits = [`${accounts.length} 账号`];
+        if (summary.deploying > 0) bits.push(`${summary.deploying} 部署中`);
+        if (summary.provisioning > 0) bits.push(`${summary.provisioning} 抢占中`);
+        bits.push(`${summary.active_sessions || 0} 在线`);
+        if (summary.total_balance_cu != null) bits.push(`${formatCu(summary.total_balance_cu)} CU`);
+        sumEl.textContent = bits.join(" · ");
+      }
+    }
+
+    // Update top batch toolbar buttons cleanly based on actual account pool states
+    const idleCount = accounts.filter(
+      (a) => a.enabled !== false && !(a.sessions || []).length && !a.provision?.provisioning && !(a.deploy?.deploying || a.provision?.phase === "deploying")
+    ).length;
+    const provCount = accounts.filter((a) => Boolean(a.provision?.provisioning)).length;
+    const onlineCount = accounts.filter((a) => (a.sessions || []).length > 0).length;
+    const needKaCount = accounts.filter(
+      (a) => (a.sessions || []).length > 0 && !a.keepalive?.running && !(a.deploy?.deploying || a.provision?.phase === "deploying")
+    ).length;
+
+    const bProvStart = document.getElementById("btn-batch-prov-start");
+    if (bProvStart) {
+      bProvStart.disabled = idleCount === 0;
+      bProvStart.textContent = idleCount > 0 ? `▶ 抢占空闲 (${idleCount})` : (accounts.length ? "✓ 无空闲可抢" : "▶ 全部抢占");
+      bProvStart.title = idleCount > 0
+        ? `仅对 ${idleCount} 个空闲无实例账号启动抢占（自动跳过已在线/部署中账号）`
+        : "所有已绑定账号均已在线或在抢占/部署中";
+    }
+    const bProvStop = document.getElementById("btn-batch-prov-stop");
+    if (bProvStop) {
+      bProvStop.disabled = provCount === 0;
+      bProvStop.textContent = provCount > 0 ? `■ 停抢 (${provCount})` : "■ 全部停抢";
+      bProvStop.title = provCount > 0 ? `停止正在抢占轮询的 ${provCount} 路任务` : "当前没有进行中的抢占任务";
+    }
+    const bKaStart = document.getElementById("btn-batch-ka-start");
+    if (bKaStart) {
+      bKaStart.disabled = needKaCount === 0;
+      bKaStart.textContent = needKaCount > 0
+        ? `▶ 保活在线 (${needKaCount})`
+        : (onlineCount > 0 ? "✓ 在线均已保活" : "全部保活");
+      bKaStart.title = needKaCount > 0
+        ? `为 ${needKaCount} 台未开启保活的在线实例启动持久保活`
+        : (onlineCount > 0 ? "所有在线实例均已处于保活守护状态" : "当前暂无在线实例");
+    }
+    const bRefresh = document.getElementById("btn-batch-refresh");
+    if (bRefresh) {
+      bRefresh.disabled = accounts.length === 0;
     }
 
     // Keep Log Center account dropdown synced (bound accounts first!)
@@ -865,8 +1013,14 @@
         const aid = String(a.id || "");
         const acct = a.account || {};
         const pvInfo = a.provision || {};
+        const depInfo = a.deploy || {};
         const kaInfo = a.keepalive || {};
         const sess = Array.isArray(a.sessions) ? a.sessions : [];
+        const hasSess = sess.length > 0;
+        const isDeploying = Boolean(depInfo.deploying || pvInfo.phase === "deploying");
+        const isProvisioning = Boolean(pvInfo.provisioning);
+        const isDeployed = Boolean(depInfo.deployed || a.gateway_healthy);
+        const dp = depInfo.progress || null;
         const revKey = `pool:${aid}`;
         const revealed = !state.privacyMode || state.revealedAccounts.has(revKey);
         const shownEmail = revealed ? (a.email || aid) : maskAccount(a.email || aid);
@@ -874,10 +1028,11 @@
         const hasBal = acct.balance_cu != null && Number.isFinite(Number(acct.balance_cu));
         const balNum = hasBal ? Number(acct.balance_cu) : null;
         const rateNum = acct.consumption_rate_hourly != null ? Number(acct.consumption_rate_hourly) : null;
-        const cuLvl = !hasBal ? "" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
+        const cuLvl = !hasBal ? "" : balNum <= 0 ? "cu-zero" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
         const rateTxt = rateNum && rateNum > 0 ? ` · ${rateNum.toFixed(2)} CU/h` : "";
+        const rateHtml = rateNum && rateNum > 0 ? `<span class="cu-rate">· ${rateNum.toFixed(1)}/h</span>` : "";
         const cuPill = hasBal
-          ? `<span class="cu-pill ${cuLvl}" title="实时剩余积分${rateTxt}">⚡ ${formatCu(balNum)} CU${escHtml(rateTxt)}</span>`
+          ? `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>`
           : `<span class="rt-tag">积分查询中</span>`;
 
         const gpusElig = Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length
@@ -885,13 +1040,23 @@
           : "";
 
         let statusBadge = `<span class="cluster-pill pill-idle">待命</span>`;
-        if (sess.length) {
+        if (isDeploying) {
+          const pctTxt = dp?.percent != null ? ` ${dp.percent}%` : "";
+          statusBadge = `<span class="cluster-pill pill-deploying">⚙ 部署中${escHtml(pctTxt)}</span>`;
+        } else if (hasSess) {
           const s0 = sess[0];
-          statusBadge = `<span class="cluster-pill pill-ok">在线 · ${escHtml(s0.hardware || "GPU")} (${escHtml(a.kernel_state || "OK")})</span>`;
-        } else if (pvInfo.running) {
+          const hwTxt = s0.hardware || "GPU";
+          if (!isStandalone && !a.gateway_healthy) {
+            statusBadge = `<span class="cluster-pill pill-warn">在线 · ${escHtml(hwTxt)} (未入池)</span>`;
+          } else {
+            statusBadge = `<span class="cluster-pill pill-ok">在线 · ${escHtml(hwTxt)} (${escHtml(a.kernel_state || "OK")})</span>`;
+          }
+        } else if (isProvisioning) {
           const att = pvInfo.attempt ? `#${pvInfo.attempt}` : "";
           const cg = pvInfo.current_gpu ? ` ${pvInfo.current_gpu}` : "";
           statusBadge = `<span class="cluster-pill pill-warn">抢占中 ${escHtml(att)}${escHtml(cg)}</span>`;
+        } else if (pvInfo.phase === "deploy_failed") {
+          statusBadge = `<span class="cluster-pill pill-err">部署失败</span>`;
         } else if (a.error) {
           statusBadge = `<span class="cluster-pill pill-err">异常</span>`;
         }
@@ -901,10 +1066,61 @@
         const kaTxt = kaInfo.running
           ? `保活中 (PID ${kaInfo.pid})`
           : (kaInfo.manual_stopped ? "保活已手动停" : "保活未启动");
-        const detailLine = sess.length
-          ? `实例: ${sess[0].name} (${sess[0].endpoint})`
-          : (pvInfo.running && pvInfo.last_event ? pvInfo.last_event : (a.error || `${gpuPolicy} · ${proxyPolicy}`));
 
+        let detailBlockHtml = "";
+        if (isDeploying && dp) {
+          const pct = Math.min(100, Math.max(5, Number(dp.percent || 10)));
+          const elap = dp.elapsed_s ? ` · 已耗时 ${formatDuration(dp.elapsed_s)}` : "";
+          detailBlockHtml = `
+            <div class="deploy-progress-box">
+              <div class="dp-head">
+                <span class="dp-step" title="${escHtml(dp.title)}">[${escHtml(dp.step_tag || "部署中")}] ${escHtml(dp.title || "正在部署模型...")}</span>
+                <span class="dp-meta">${pct}%${escHtml(elap)}</span>
+              </div>
+              <div class="dp-bar"><div class="dp-bar-fill" style="width:${pct}%"></div></div>
+              <div class="dp-sub" title="${escHtml(dp.detail || dp.last_line || "")}">${escHtml(dp.detail || dp.last_line || "部署脚本运行中...")}</div>
+            </div>
+          `;
+        } else {
+          const gwTag = hasSess && a.gateway_node_id ? ` · 网关 ${a.gateway_node_id}` : "";
+          const detailLine = hasSess
+            ? `实例: ${sess[0].name} (${sess[0].endpoint})${gwTag}`
+            : (isProvisioning && pvInfo.last_event ? pvInfo.last_event : (a.error || `${gpuPolicy} · ${proxyPolicy}`));
+          detailBlockHtml = `<div class="acct-detail-line" title="${escHtml(detailLine)}">${escHtml(detailLine)}</div>`;
+        }
+
+        // Strict state-machine buttons for this account card
+        let btnSlot1 = "";
+        if (isProvisioning) {
+          btnSlot1 = `<button type="button" class="btn btn-warn btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_stop">■ 停抢</button>`;
+        } else if (isDeploying || hasSess) {
+          btnSlot1 = `<button type="button" class="btn btn-online-done btn-xs" disabled title="该账号已持有在线 GPU 实例，无需重复抢占；如需换机请聚焦后点「收工停旧抢新」">✓ 已抢到</button>`;
+        } else {
+          btnSlot1 = `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_start">▶ 抢占</button>`;
+        }
+
+        let btnSlot2 = "";
+        if (isDeploying) {
+          const pctS = dp?.percent != null ? ` ${dp.percent}%` : "";
+          btnSlot2 = `<button type="button" class="btn btn-deploying btn-xs" disabled title="${escHtml(dp?.title || "正在部署模型...")}">⏳ 部署中${escHtml(pctS)}</button>`;
+        } else if (!hasSess) {
+          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" disabled title="请先抢占到 GPU 实例后再部署">部署</button>`;
+        } else if (!isDeployed || (!isStandalone && !a.gateway_healthy)) {
+          btnSlot2 = `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" title="立即在当前实例上部署模型并接入网关">🚀 ${isStandalone ? "部署" : "部署入池"}</button>`;
+        } else {
+          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" data-acct-confirm="该账号模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）" title="重新部署模型与隧道">↻ 重部署</button>`;
+        }
+
+        let btnSlot3 = "";
+        if (kaInfo.running) {
+          btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_stop" data-acct-confirm="确认手动停止 ${escHtml(shownEmail)} 的保活？停止后全局守护将暂停自动拉起。" title="手动停止该账号保活守护">停保活</button>`;
+        } else if (hasSess && !isDeploying) {
+          btnSlot3 = `<button type="button" class="btn btn-emerald btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_start" title="启动持久保活与自动守护">▶ 保活</button>`;
+        } else {
+          btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" disabled title="${isDeploying ? "部署完成后将自动启动保活" : "暂无在线实例，部署完成后会自动启动保活"}">保活</button>`;
+        }
+
+        const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
         const isFocused = aid === state.focusedAccountId;
         return `
           <div class="acct-card ${isFocused ? "focused" : ""}" data-select-acct-card="${escHtml(aid)}">
@@ -926,19 +1142,15 @@
               <span class="rt-tag">${escHtml(proxyPolicy)}</span>
               <span class="rt-tag ${kaInfo.running ? "accent" : ""}">${escHtml(kaTxt)}</span>
             </div>
-            <div class="acct-detail-line" title="${escHtml(detailLine)}">${escHtml(detailLine)}</div>
+            ${detailBlockHtml}
             <div class="acct-actions">
-              ${pvInfo.running
-                ? `<button type="button" class="btn btn-warn btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_stop">■ 停抢</button>`
-                : `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_start">▶ 抢占</button>`}
-              <button type="button" class="btn btn-secondary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now">部署</button>
-              ${kaInfo.running
-                ? `<button type="button" class="btn btn-ghost btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_stop">停保活</button>`
-                : `<button type="button" class="btn btn-emerald btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_start">保活</button>`}
+              ${btnSlot1}
+              ${btnSlot2}
+              ${btnSlot3}
               <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">📋 跨设备令牌</button>
               <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}">⚙ 策略</button>
-              <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}">日志</button>
-              <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}">移除</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}" data-acct-log-src="${escHtml(recLogTab)}">日志</button>
+              <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}">移除</button>
             </div>
           </div>
         `;
@@ -1021,12 +1233,19 @@
       return;
     }
     const acctActBtn = e.target.closest("[data-acct-act]");
-    if (acctActBtn) {
-      executeAccountAction(acctActBtn.dataset.acctId, acctActBtn.dataset.acctAct);
+    if (acctActBtn && !acctActBtn.disabled) {
+      const confirmMsg = acctActBtn.dataset.acctConfirm || "";
+      if (confirmMsg) {
+        askConfirm(confirmMsg).then((ok) => {
+          if (ok) executeAccountAction(acctActBtn.dataset.acctId, acctActBtn.dataset.acctAct);
+        });
+      } else {
+        executeAccountAction(acctActBtn.dataset.acctId, acctActBtn.dataset.acctAct);
+      }
       return;
     }
     const batchBtn = e.target.closest("[data-acct-batch]");
-    if (batchBtn) {
+    if (batchBtn && !batchBtn.disabled) {
       executeAccountAction("all", batchBtn.dataset.acctBatch);
       return;
     }
@@ -1043,6 +1262,13 @@
     const logBtn = e.target.closest("[data-acct-logs]");
     if (logBtn) {
       state.fullLogAccountId = logBtn.dataset.acctLogs;
+      const targetSrc = logBtn.dataset.acctLogSrc || "";
+      if (targetSrc) {
+        state.fullLogSource = targetSrc;
+        document.querySelectorAll("[data-full-log]").forEach((b) =>
+          b.classList.toggle("active", b.dataset.fullLog === targetSrc)
+        );
+      }
       const sel = document.getElementById("log-account-select");
       if (sel) sel.value = state.fullLogAccountId;
       switchView("logs");
@@ -1050,7 +1276,11 @@
     }
     const delBtn = e.target.closest("[data-acct-del]");
     if (delBtn) {
-      deleteAccountProfile(delBtn.dataset.acctDel, delBtn.dataset.acctEmail || delBtn.dataset.acctDel);
+      deleteAccountProfile(
+        delBtn.dataset.acctDel,
+        delBtn.dataset.acctEmail || delBtn.dataset.acctDel,
+        delBtn.dataset.acctOnline === "1"
+      );
       return;
     }
     const focusTab = e.target.closest("[data-focus-acct]");
@@ -1219,10 +1449,13 @@
     }
   }
 
-  async function deleteAccountProfile(accountId, email) {
+  async function deleteAccountProfile(accountId, email, isOnline = false) {
     const shown = state.privacyMode ? maskAccount(email) : email;
+    const onlineWarn = isOnline
+      ? "⚠ 注意：该账号当前有在线 GPU 实例，移除会停止本机保活（实例可能因空闲被回收），但不会直接销毁云端实例。"
+      : "这会停止该账号的本机抢占与保活进程（不影响其他账号）。";
     const ok = await askConfirm(
-      `确认从多账号池移除 ${shown}？这会停止该账号的本机抢占与保活进程（不影响云端已在跑的实例与其他账号）。`,
+      `确认从多账号池移除 ${shown}？${onlineWarn}`,
       "移除绑定账号"
     );
     if (!ok) return;

@@ -562,6 +562,15 @@ def run_deploy(
 
     gw_enabled = _gateway_enabled(cfg)
     mode_label = "接入多节点负载均衡网关" if gw_enabled else "单机直连模式（Cloudflare 隧道，免 VPS）"
+    deploy_started_at = round(time.time(), 1)
+    _write_pipeline_status(
+        cfg,
+        "deploying",
+        session=sess,
+        deploy_stage="init",
+        deploy_started_at=deploy_started_at,
+        deploy_pid=os.getpid(),
+    )
     _emit("=== 开始一键部署（%s | session=%s, proxy=%s） ==="
           % (mode_label, sess, cfg.get("proxy_desc", "?")))
 
@@ -649,8 +658,23 @@ def run_deploy(
         return False, {"error": msg}
     uploads.append((dep_lp, "/content/deploy_qwen4.py", "无头部署脚本"))
 
+    _write_pipeline_status(
+        cfg,
+        "deploying",
+        session=sess,
+        deploy_stage="upload",
+        deploy_started_at=deploy_started_at,
+        deploy_pid=os.getpid(),
+    )
     _emit("[1/4] 上传配置、统一 API Key、隧道脚本与部署程序 (%d 项)..." % len(uploads))
     for lp, remote, desc in uploads:
+        if lp.suffix == ".sh":
+            try:
+                raw_sh = lp.read_bytes()
+                if b"\r\n" in raw_sh:
+                    lp.write_bytes(raw_sh.replace(b"\r\n", b"\n"))
+            except OSError:
+                pass
         rc, out = ka.run_colab(["upload", "-s", sess, str(lp), remote], cfg, timeout=60)
         if rc != 0:
             msg = "上传失败 [%s -> %s]: rc=%s %s" % (desc, remote, rc, out[:200])
@@ -659,6 +683,14 @@ def run_deploy(
 
     # 4. 执行无头部署（编译/下载/启动 llama-server + 自动抢占 VPS 18080/18100-18199 隧道）
     deploy_log = sd / "deploy.log"
+    _write_pipeline_status(
+        cfg,
+        "deploying",
+        session=sess,
+        deploy_stage="run_script",
+        deploy_started_at=deploy_started_at,
+        deploy_pid=os.getpid(),
+    )
     _emit("[2/4] 执行 deploy_qwen4.py（首次约 5-8 分钟，热重启约 15-30 秒；日志见 state/deploy.log）...")
     rc = _exec_deploy_script(cfg, sess, deploy_script, deploy_log, echo=echo, timeout=1200)
     if rc != 0:
@@ -667,6 +699,14 @@ def run_deploy(
         return False, {"error": msg, "rc": rc}
 
     # 5. 拉取 deploy_result.json 并核验入池 / 单机公网入口
+    _write_pipeline_status(
+        cfg,
+        "deploying",
+        session=sess,
+        deploy_stage="verify",
+        deploy_started_at=deploy_started_at,
+        deploy_pid=os.getpid(),
+    )
     _emit("[3/4] 拉取部署结果并核验公网入口状态...")
     result_path = sd / "deploy_result.json"
     rc_dl, out_dl = ka.run_colab(["download", "-s", sess, "/content/deploy_result.json", str(result_path)], cfg, timeout=45)
@@ -698,7 +738,7 @@ def run_deploy(
                         for n in (data_gw.get("nodes") or [])
                     )
                 else:
-                    node_registered = gw_nodes > 0
+                    node_registered = False
                 if node_registered:
                     break
             if attempt < 2:
@@ -706,7 +746,7 @@ def run_deploy(
 
         _emit("网关核验: %s | 抢占端口=%s | 本节点入池=%s | 当前总活跃节点=%d"
               % (_sg_fixed_url(cfg), claimed_port or "未知",
-                 "已上线" if node_registered else ("待探活" if gw_ok else "查询失败"), gw_nodes))
+                 "已上线" if node_registered else ("隧道未绑定端口" if not claimed_port else ("待探活" if gw_ok else "查询失败")), gw_nodes))
     else:
         if result_path.exists():
             try:
@@ -718,6 +758,14 @@ def run_deploy(
               % (standalone_url or "未获取"))
 
     # 6. 可选同步 CC Switch
+    _write_pipeline_status(
+        cfg,
+        "deploying",
+        session=sess,
+        deploy_stage="sync",
+        deploy_started_at=deploy_started_at,
+        deploy_pid=os.getpid(),
+    )
     cc_synced = False
     cc_db = Path.home() / ".cc-switch" / "cc-switch.db"
     sync_script = prov_dir / "sync_ccswitch.py"
@@ -727,7 +775,11 @@ def run_deploy(
             cc_cmd = [sys.executable, "--worker", "sync_ccswitch"]
         else:
             cc_cmd = [sys.executable, str(sync_script)]
-        p_cc = subprocess.run(cc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **ka._no_window_kwargs())
+        cc_env = os.environ.copy()
+        cc_env["QWEN4_DEPLOY_RESULT_JSON"] = str(result_path)
+        if cfg_json.exists():
+            cc_env["QWEN4_DEPLOY_CONFIG_JSON"] = str(cfg_json)
+        p_cc = subprocess.run(cc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=cc_env, **ka._no_window_kwargs())
         if p_cc.returncode == 0:
             cc_synced = True
             _emit("OK CC Switch 同步完成。")
@@ -780,7 +832,7 @@ def cmd_deploy(cfg, extra_args=None):
             i += 1
         else:
             i += 1
-    ok, _ = run_deploy(
+    ok, info = run_deploy(
         cfg,
         session=sess,
         skip_if_serving=False,
@@ -789,7 +841,22 @@ def cmd_deploy(cfg, extra_args=None):
         sync_ccswitch=sync_cc,
         echo=True,
     )
-    if not ok:
+    if ok:
+        _write_pipeline_status(
+            cfg,
+            "done",
+            session=info.get("session") or sess or "",
+            claimed_port=info.get("claimed_port", ""),
+            node_registered=bool(info.get("node_registered")),
+            healthy_nodes=info.get("healthy_nodes", 0),
+        )
+    else:
+        _write_pipeline_status(
+            cfg,
+            "deploy_failed",
+            session=sess or "",
+            error=info.get("error", ""),
+        )
         sys.exit(1)
 
 

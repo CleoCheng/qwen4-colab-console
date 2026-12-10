@@ -541,3 +541,67 @@ def test_keepalive_v210_never_self_kills_and_recovers_ghost_conns(monkeypatch) -
     assert st["ghost_busy_streak"] == 1 and interrupted == []
     ka.kernel_keepalive({"session": "auto-g4"}, st)
     assert len(interrupted) == 1 and len(attached) == 1 and st["ghost_busy_streak"] == 0
+
+
+def test_deploy_progress_parsing_and_stage_separation(tmp_path: Path, monkeypatch):
+    """During deployment, Stage 1 must be DONE, Stage 2 must report real-time progress %,
+    and batch provision_start_all must skip accounts that already have an active instance."""
+    from app.accounts import AccountPoolManager
+    from app.backend import ka, pv
+
+    mgr = AccountPoolManager(
+        ka_mod=ka,
+        pv_mod=pv,
+        accounts_root=tmp_path / "accounts",
+        shared_prov_dir=tmp_path / "prov",
+        build_worker_cmd=lambda _w, _s, _a, _d: ["python"],
+        decode_output=lambda b: b.decode("utf-8", errors="replace"),
+    )
+    fake_creds = {
+        "type": "authorized_user",
+        "client_id": "cid.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-test",
+        "refresh_token": "1//test-refresh-token",
+    }
+    m1 = mgr.save_profile_credentials(fake_creds, {"email": "deploying@example.com", "balance_cu": 2500.0})
+    m2 = mgr.save_profile_credentials(fake_creds, {"email": "idle@example.com", "balance_cu": 300.0})
+
+    pstate1 = mgr.profile_dir(m1["id"]) / "provisioner_state"
+    (pstate1 / "deploy.log").write_text(
+        "=== [3/6] Building llama.cpp (llama-server) ===\n"
+        "=== [4/6] Downloading Hugging Face weights ===\n"
+        "Downloading OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/Qwen4-35B-A3B-Uncensored-Q8_0.gguf ...\n"
+        "Qwen4-35B-A3B-Uncensored-Q8_0.gguf:  50%|█████     | 29.7GB/59.4GB\n",
+        encoding="utf-8",
+    )
+    (pstate1 / "pipeline_status.json").write_text(
+        json.dumps({"phase": "deploying", "deploy_stage": "run_script", "deploy_started_at": time.time() - 95, "updated_at": "2026-12-10T13:15:00"}),
+        encoding="utf-8",
+    )
+    mgr._runtime_cache[m1["id"]] = {
+        "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": "gpu-g4-test"}],
+        "kernel_state": "BUSY",
+        "kernel_detail": "BUSY",
+        "conns": 1,
+        "account": {"email": "deploying@example.com", "balance_cu": 2500.0},
+        "error": "",
+        "updated_at": "2026-12-10 13:16:00",
+    }
+
+    snaps = {x["id"]: x for x in mgr.get_accounts_snapshot(gateway_enabled=True, gateway_nodes=[])}
+    s1 = snaps[m1["id"]]
+    assert s1["deploy"]["deploying"] is True
+    assert s1["provision"]["provisioning"] is False
+    assert s1["workflow"]["stages"][0]["state"] == "done"
+    assert s1["workflow"]["stages"][1]["state"] == "running"
+    assert s1["deploy"]["progress"]["step_tag"] == "2/4 · 4/6"
+    assert 60 <= s1["deploy"]["progress"]["percent"] <= 76
+    assert "50%" in s1["deploy"]["progress"]["detail"]
+
+    # Smart batch provision_start_all must ONLY target idle@example.com and skip deploying@example.com
+    called = []
+    monkeypatch.setattr(mgr, "run_account_action", lambda aid, act: called.append((aid, act)) or {"ok": True, "message": "ok"})
+    res = mgr.run_batch_action("provision_start_all")
+    assert res["ok"] is True
+    assert res["skipped"] == 1
+    assert called == [(m2["id"], "provision_start")]

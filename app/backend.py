@@ -623,10 +623,13 @@ class OpsController:
         kernel_state: str,
     ) -> list[dict[str, str]]:
         # Stage 1: Provision GPU
-        if prov_running or pipeline_phase == "provisioning":
-            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": "正在轮询分配空闲 GPU..."}
-        elif has_active_session:
+        is_dep_legacy = manual_deploying or pipeline_phase == "deploying"
+        if has_active_session:
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": "已获取活跃 Colab GPU 实例"}
+        elif is_dep_legacy:
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": "已获取 GPU，正在自动部署"}
+        elif prov_running or pipeline_phase == "provisioning":
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": "正在轮询分配空闲 GPU..."}
         elif pipeline_phase == "failed":
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": "上次抢占异常退出"}
         else:
@@ -838,8 +841,8 @@ class OpsController:
                 acct_has_cu = True
         default_focus_id = ""
         for pred in (
-            lambda a: (a.get("provision") or {}).get("phase") == "deploying",
-            lambda a: (a.get("provision") or {}).get("running"),
+            lambda a: bool((a.get("deploy") or {}).get("deploying")),
+            lambda a: bool((a.get("provision") or {}).get("provisioning")),
             lambda a: len(a.get("sessions") or []) > 0,
             lambda a: True,
         ):
@@ -849,8 +852,8 @@ class OpsController:
                 break
         accounts_summary = {
             "total": len(accounts_list),
-            "provisioning": sum(1 for a in accounts_list if (a.get("provision") or {}).get("running")),
-            "deploying": sum(1 for a in accounts_list if (a.get("provision") or {}).get("phase") == "deploying"),
+            "provisioning": sum(1 for a in accounts_list if (a.get("provision") or {}).get("provisioning")),
+            "deploying": sum(1 for a in accounts_list if (a.get("deploy") or {}).get("deploying")),
             "active_sessions": sum(len(a.get("sessions") or []) for a in accounts_list),
             "keepalive_running": sum(1 for a in accounts_list if (a.get("keepalive") or {}).get("running")),
             "gateway_online": sum(1 for a in accounts_list if a.get("gateway_healthy")),

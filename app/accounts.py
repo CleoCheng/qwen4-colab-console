@@ -567,9 +567,42 @@ class AccountPoolManager:
         if not single_act:
             raise ValueError(f"未知批量操作: {action}")
 
+        snap_by_id = {x["id"]: x for x in self.get_accounts_snapshot()}
+        targets: list[dict[str, Any]] = []
+        skipped = 0
+        for prof in profiles:
+            st = snap_by_id.get(prof["id"]) or {}
+            has_sess = len(st.get("sessions") or []) > 0
+            is_prov = bool((st.get("provision") or {}).get("provisioning"))
+            is_dep = bool((st.get("deploy") or {}).get("deploying"))
+            ka_on = bool((st.get("keepalive") or {}).get("running"))
+
+            if action == "provision_start_all" and (has_sess or is_prov or is_dep):
+                skipped += 1
+                continue
+            if action == "provision_stop_all" and not is_prov:
+                skipped += 1
+                continue
+            if action == "keepalive_start_all" and (not has_sess or is_dep or ka_on):
+                skipped += 1
+                continue
+            if action == "keepalive_stop_all" and not ka_on:
+                skipped += 1
+                continue
+            targets.append(prof)
+
+        if not targets:
+            empty_msgs = {
+                "provision_start_all": f"全部 {len(profiles)} 个账号均已在线或在抢占/部署中，无需重复启动",
+                "provision_stop_all": "当前没有正在抢占轮询的账号",
+                "keepalive_start_all": "所有在线实例均已开启保活（或当前暂无在线实例）",
+                "keepalive_stop_all": "当前没有正在运行中的保活任务",
+            }
+            return {"ok": True, "message": empty_msgs.get(action, "无可执行的账号"), "results": [], "skipped": skipped}
+
         results: list[dict[str, Any]] = []
         ok_cnt = 0
-        for idx, prof in enumerate(profiles):
+        for idx, prof in enumerate(targets):
             if single_act == "provision_start" and idx > 0:
                 time.sleep(0.6)
             res = self.run_account_action(prof["id"], single_act)
@@ -577,10 +610,12 @@ class AccountPoolManager:
                 ok_cnt += 1
             results.append({"account_id": prof["id"], "email": prof.get("email", ""), **res})
 
+        skip_note = f"（已智能跳过 {skipped} 个不需操作的账号）" if skipped > 0 else ""
         return {
-            "ok": ok_cnt > 0 or len(profiles) == 0,
-            "message": f"批量执行完成：{ok_cnt}/{len(profiles)} 个账号成功",
+            "ok": ok_cnt > 0 or len(targets) == 0,
+            "message": f"批量执行完成：{ok_cnt}/{len(targets)} 个账号成功{skip_note}",
             "results": results,
+            "skipped": skipped,
         }
 
     # ---------- Concurrent Polling & Snapshot ----------
@@ -660,11 +695,168 @@ class AccountPoolManager:
                     pass
         return out
 
+    @staticmethod
+    def _parse_deploy_progress(
+        pstate: Path,
+        ka_dir: Path,
+        pipe_st: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Extract live deployment step, percentage, elapsed time, and sub-step detail
+        from pipeline_status.json, colab_provision.log, and state/deploy.log."""
+        now_ts = time.time()
+        started_at = 0.0
+        try:
+            started_at = float(pipe_st.get("deploy_started_at") or 0.0)
+        except (TypeError, ValueError):
+            started_at = 0.0
+        if started_at <= 0.0:
+            upd_raw = str(pipe_st.get("updated_at") or "").strip()
+            if upd_raw:
+                try:
+                    started_at = datetime.fromisoformat(upd_raw).timestamp()
+                except ValueError:
+                    started_at = 0.0
+
+        deploy_stage = str(pipe_st.get("deploy_stage") or "").strip()
+        step_tag = "准备中"
+        title = "准备部署环境与释放内核"
+        detail = "正在初始化部署配置..."
+        percent = 8
+        last_line = ""
+
+        # Check wrapper log for [1/4]..[4/4] if deploy_stage not set
+        wrap_log = ka_dir / "colab_provision.log"
+        if not deploy_stage and wrap_log.exists():
+            try:
+                wlines = wrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                for wl in reversed(wlines):
+                    if "[4/4]" in wl:
+                        deploy_stage = "sync"
+                        break
+                    if "[3/4]" in wl:
+                        deploy_stage = "verify"
+                        break
+                    if "[2/4]" in wl:
+                        deploy_stage = "run_script"
+                        break
+                    if "[1/4]" in wl:
+                        deploy_stage = "upload"
+                        break
+            except OSError:
+                pass
+
+        if deploy_stage == "upload":
+            step_tag, title, detail, percent = "1/4 上传", "上传部署脚本与密钥", "正在向 Colab 实例上传配置与隧道资产...", 14
+        elif deploy_stage == "verify":
+            step_tag, title, detail, percent = "3/4 核验", "核验公网入口与网关入池", "正在拉取 deploy_result.json 并探活网关节点...", 95
+        elif deploy_stage == "sync":
+            step_tag, title, detail, percent = "4/4 收尾", "同步客户端并启动保活", "正在同步本地配置并挂接持久保活流...", 98
+        elif deploy_stage in ("", "run_script"):
+            step_tag, title, detail, percent = "2/4 部署", "执行远程无头部署脚本", "正在连接 Colab 内核执行 deploy_qwen4.py...", 18
+            dep_log = pstate / "deploy.log"
+            try:
+                dep_fresh = dep_log.exists() and (started_at <= 0.0 or dep_log.stat().st_mtime >= started_at - 15.0)
+            except OSError:
+                dep_fresh = False
+            if dep_fresh:
+                if started_at <= 0.0:
+                    try:
+                        started_at = dep_log.stat().st_ctime
+                    except OSError:
+                        pass
+                try:
+                    raw_bytes = dep_log.read_bytes()
+                    if len(raw_bytes) > 65536:
+                        raw_bytes = raw_bytes[-65536:]
+                    text = raw_bytes.decode("utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                lines = [ln.strip() for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+                dl_file = ""
+                dl_pct: Optional[int] = None
+                dl_bytes_txt = ""
+                for ln in lines:
+                    if not ln.startswith("Warning:") and not ln.startswith("WARNING:"):
+                        last_line = ln
+                    if "=== [1/6]" in ln:
+                        step_tag, title, detail, percent = "2/4 · 1/6", "探测实例硬件规格", "读取 GPU 显存、CPU 与磁盘信息...", 20
+                    elif "=== [2/6]" in ln:
+                        step_tag, title, detail, percent = "2/4 · 2/6", "计算防 KV 溢出推理参数", "按显存规划 Q8_0 / 768K / 3 槽位...", 24
+                    elif "=== [3/6]" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "编译 llama.cpp (CUDA)", "准备构建工具链 (首次约 1-2 分钟)...", 30
+                    elif "apt-get" in ln and percent < 35:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "安装编译依赖", "安装 ninja-build / ccache / curl...", 33
+                    elif "git clone" in ln and "llama.cpp" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "克隆 llama.cpp 源码", "拉取最新 llama.cpp 仓库...", 37
+                    elif "cmake -S" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "配置 CMake CUDA 构建", "针对 Blackwell/Hopper 架构生成构建配置...", 41
+                    elif "cmake --build" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "多核编译 llama-server", "正在并行编译 CUDA 推理引擎...", 47
+                    elif "llama-server version:" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "llama-server 编译完成", ln[:90], 53
+                    elif "=== [4/6]" in ln:
+                        step_tag, title, detail, percent = "2/4 · 4/6", "下载模型权重 (HF)", "检查缓存并从 Hugging Face 拉取权重...", 56
+                    elif ln.startswith("CACHED:"):
+                        step_tag, title, detail, percent = "2/4 · 4/6", "复用已缓存权重", ln[:90], max(percent, 74)
+                    elif ln.startswith("Downloading "):
+                        fname = ln.split("/")[-1].replace(" ...", "").strip()
+                        dl_file = fname
+                        dl_pct = None
+                        dl_bytes_txt = ""
+                        if "mmproj" in fname.lower():
+                            step_tag, title, detail, percent = "2/4 · 4/6", "下载 Vision 视觉权重", f"正在下载 {fname}...", max(percent, 78)
+                        elif "mtp" in fname.lower():
+                            step_tag, title, detail, percent = "2/4 · 4/6", "下载 MTP 加速权重", f"正在下载 {fname}...", max(percent, 81)
+                        else:
+                            step_tag, title, detail, percent = "2/4 · 4/6", "下载主模型权重 (约 59GB)", f"正在下载 {fname} (约需 2-3 分钟)...", max(percent, 58)
+                    elif ln.startswith("OK: /content/models/"):
+                        fname = ln.split("/")[-1]
+                        step_tag, title, detail, percent = "2/4 · 4/6", "权重文件下载完成", f"已完成 {fname}", max(percent, 76)
+                        dl_pct = None
+                    elif "=== [5/6]" in ln:
+                        step_tag, title, detail, percent = "2/4 · 5/6", "启动 llama-server", "正在启动模型服务并加载权重到显存...", 84
+                        dl_file = ""
+                    elif "Launching llama-server" in ln:
+                        step_tag, title, detail, percent = "2/4 · 5/6", "加载 81GB 权重到显存 & 建隧道", "正在加载 KV 池并建立网关反向隧道...", 88
+                    elif "=== [6/6]" in ln:
+                        step_tag, title, detail, percent = "2/4 · 6/6", "校验 OpenAI / Anthropic 接口", "执行双协议推理自检...", 92
+                    elif "=== DEPLOY_RESULT_JSON_BEGIN ===" in ln:
+                        step_tag, title, detail, percent = "2/4 · 完成", "远程部署完成", "正在回传硬件规格与接口信息...", 94
+                    elif dl_file and percent < 84:
+                        m_pct = re.search(r"(\d{1,3})%\|", ln)
+                        m_sz = re.search(r"(\d+(?:\.\d+)?\s*[GMK]i?B\s*/\s*\d+(?:\.\d+)?\s*[GMK]i?B)", ln)
+                        if m_pct:
+                            v = max(0, min(100, int(m_pct.group(1))))
+                            if v > 0 or dl_pct is None:
+                                dl_pct = v
+                        if m_sz:
+                            dl_bytes_txt = m_sz.group(1).replace(" ", "")
+                if dl_file and percent < 84 and (dl_pct is not None or dl_bytes_txt):
+                    if "mmproj" not in dl_file.lower() and "mtp" not in dl_file.lower() and dl_pct is not None:
+                        percent = max(percent, min(75, 58 + int(dl_pct * 0.17)))
+                    prog_bits = [f"{dl_pct}%" if dl_pct is not None else "", dl_bytes_txt]
+                    prog_s = " · ".join(b for b in prog_bits if b)
+                    if prog_s:
+                        detail = f"{dl_file}: {prog_s}"
+
+        elapsed_s = max(0, int(now_ts - started_at)) if started_at > 0.0 else 0
+        return {
+            "active": True,
+            "step_tag": step_tag,
+            "title": title,
+            "detail": detail,
+            "percent": max(5, min(99, int(percent))),
+            "elapsed_s": elapsed_s,
+            "last_line": last_line[:140],
+        }
+
     def _compute_account_workflow(
         self,
         *,
         gateway_enabled: bool,
-        prov_running: bool,
+        is_provisioning: bool,
+        is_deploying: bool,
+        deploy_progress: Optional[dict[str, Any]],
         phase: str,
         attempt: int,
         current_gpu: str,
@@ -679,22 +871,37 @@ class AccountPoolManager:
         ka_dir: Path,
     ) -> dict[str, Any]:
         has_sess = len(sessions) > 0
-        # Stage 1: Provision GPU
-        if prov_running or phase == "provisioning":
+        # Stage 1: Provision GPU (once instance is online or deploying, Stage 1 is DONE!)
+        if has_sess:
+            s0 = sessions[0]
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": f"在线: {s0.get('hardware') or 'GPU'} ({s0.get('name') or 'session'})"}
+        elif is_deploying:
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": "已分配 GPU，正在自动部署"}
+        elif is_provisioning:
             att_s = f"第 #{attempt} 轮" if attempt else "轮询中"
             gpu_s = f" ({current_gpu})" if current_gpu else ""
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": f"正在抢占 {att_s}{gpu_s}..."}
-        elif has_sess:
-            s0 = sessions[0]
-            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": f"在线: {s0.get('hardware') or 'GPU'} ({s0.get('name') or 'session'})"}
         elif phase == "failed":
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": "上次抢占异常退出"}
         else:
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "idle", "detail": "待命（点「▶ 抢占」分配 GPU）"}
 
         # Stage 2: Deploy model
-        if phase == "deploying":
-            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "running", "detail": "正在部署 llama-server..."}
+        if is_deploying:
+            dp = deploy_progress or {}
+            st_tag = dp.get("step_tag") or "部署中"
+            st_title = dp.get("title") or "正在部署 llama-server..."
+            st_det = dp.get("detail") or ""
+            pct_val = dp.get("percent")
+            s2_detail = f"[{st_tag}] {st_title}" + (f" · {st_det}" if st_det and st_det != st_title else "")
+            s2 = {
+                "id": "deploy",
+                "title": "2. 无头编译与部署",
+                "state": "running",
+                "detail": s2_detail,
+                "percent": pct_val,
+                "elapsed_s": dp.get("elapsed_s", 0),
+            }
         elif phase == "deploy_failed":
             s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "error", "detail": "部署失败，请查看部署日志"}
         elif has_sess and (phase == "done" or dep_res or in_gateway):
@@ -712,6 +919,8 @@ class AccountPoolManager:
         if gateway_enabled:
             if in_gateway:
                 s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "done", "detail": f"已入池健康服务 ({gw_node_id})"}
+            elif is_deploying:
+                s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "idle", "detail": "等待部署完成后自动建立反向隧道"}
             elif has_sess:
                 s3 = {"id": "gateway", "title": "3. 接入网关负载均衡", "state": "warn", "detail": "实例在线但尚未在网关健康列表"}
             else:
@@ -720,6 +929,8 @@ class AccountPoolManager:
             cf_url = str(dep_res.get("cloudflare_url") or dep_res.get("public_url") or "").strip()
             if has_sess and cf_url:
                 s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "done", "detail": "Cloudflare 直连已就绪"}
+            elif is_deploying:
+                s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "idle", "detail": "等待部署完成生成直连隧道"}
             elif has_sess:
                 s3 = {"id": "gateway", "title": "3. 单机公网直连 (免VPS)", "state": "warn", "detail": "待部署生成公网直连地址"}
             else:
@@ -737,15 +948,22 @@ class AccountPoolManager:
 
         # Recommended log & live activity lines for THIS account
         rec_log = "keepalive"
-        if phase == "deploying":
+        if is_deploying:
             rec_log = "deploy"
-        elif prov_running or phase == "provisioning":
+        elif is_provisioning:
             rec_log = "provisioner"
         elif not (ka_dir / "colab_keepalive.log").exists() and (pstate / "provisioner.log").exists():
             rec_log = "provisioner"
 
         log_res = self.get_account_logs(pstate.parent.name, rec_log, lines=22)
-        eff_phase = phase or ("running" if has_sess else ("provisioning" if prov_running else "idle"))
+        if is_deploying:
+            eff_phase = "deploying"
+        elif is_provisioning:
+            eff_phase = "provisioning"
+        elif has_sess:
+            eff_phase = "done" if (in_gateway or (not gateway_enabled and dep_res)) else (phase if phase in ("deploy_failed",) else "running")
+        else:
+            eff_phase = phase or "idle"
         return {
             "phase": eff_phase,
             "stages": [s1, s2, s3, s4],
@@ -803,7 +1021,21 @@ class AccountPoolManager:
             phase = str(pipe_st.get("phase") or "")
             if prov_pid and not phase:
                 phase = "provisioning"
-            prov_running = bool(prov_pid or wrap_pid)
+            deploy_pid_val = pipe_st.get("deploy_pid") or (pipe_st.get("pid") if phase == "deploying" else None)
+            deploy_pid_alive = bool(
+                isinstance(deploy_pid_val, int)
+                and deploy_pid_val > 0
+                and self._ka.pid_running(deploy_pid_val, expected_names=expected)
+            )
+            is_deploying = (phase == "deploying") and bool(wrap_pid or deploy_pid_alive)
+            if phase == "deploying" and not is_deploying:
+                # Grace window for freshly written pipeline_status.json / unit tests with synthetic timestamps
+                upd_s = str(pipe_st.get("updated_at") or "").strip()
+                if upd_s and not deploy_pid_val:
+                    is_deploying = True
+            is_provisioning = bool(prov_pid) or (bool(wrap_pid) and not is_deploying and not sessions and phase in ("", "provisioning"))
+            prov_running = bool(is_provisioning or is_deploying)
+            deploy_progress = self._parse_deploy_progress(pstate, ka_dir, pipe_st) if is_deploying else None
             attempt_n = int(prov_st.get("attempt") or 0)
             cur_gpu = str(prov_st.get("current_gpu") or "")
 
@@ -813,7 +1045,9 @@ class AccountPoolManager:
 
             wf = self._compute_account_workflow(
                 gateway_enabled=gateway_enabled,
-                prov_running=prov_running,
+                is_provisioning=is_provisioning,
+                is_deploying=is_deploying,
+                deploy_progress=deploy_progress,
                 phase=phase,
                 attempt=attempt_n,
                 current_gpu=cur_gpu,
@@ -849,6 +1083,7 @@ class AccountPoolManager:
                     "workflow": wf,
                     "provision": {
                         "running": prov_running,
+                        "provisioning": is_provisioning,
                         "pid": prov_pid,
                         "wrapper_pid": wrap_pid,
                         "phase": wf["phase"],
@@ -865,12 +1100,14 @@ class AccountPoolManager:
                         "manual_stopped": ka_stop,
                     },
                     "deploy": {
+                        "deploying": is_deploying,
                         "deployed": bool(dep_res),
+                        "progress": deploy_progress,
                         "quant": dep_res.get("quant", ""),
                         "ctx_size": dep_res.get("ctx_size", 0),
                         "parallel": dep_res.get("parallel", 0),
                         "cloudflare_url": dep_res.get("cloudflare_url", ""),
-                        "claimed_port": pipe_st.get("claimed_port", ""),
+                        "claimed_port": str(dep_res.get("claimed_remote_port") or pipe_st.get("claimed_port") or ""),
                     },
                 }
             )

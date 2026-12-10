@@ -24,6 +24,8 @@ for fname in ("colab_provisioner.py", "deploy_qwen4.py", "start_sg_tunnel.sh", "
 
 binaries = []
 hiddenimports = [
+    "sqlite3",
+    "_sqlite3",
     "colab_keepalive",
     "colab_provision",
     "app",

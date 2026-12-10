@@ -114,9 +114,20 @@ def _find_chromium_app_browser() -> str | None:
 
 
 def main() -> int:
-    # Fast-path worker dispatch BEFORE argparse so worker flags pass through untouched
+    # Fast-path worker dispatch BEFORE argparse so worker flags pass through untouched.
+    # Catch all exceptions here so headless `--worker` invocations NEVER trigger a
+    # PyInstaller `--windowed` Win32 popup dialog on error.
     if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
-        return _dispatch_worker(sys.argv[2], sys.argv[3:])
+        try:
+            return _dispatch_worker(sys.argv[2], sys.argv[3:])
+        except SystemExit as exc:
+            code = exc.code
+            return code if isinstance(code, int) else (1 if code else 0)
+        except Exception:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+            return 1
 
     parser = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION}")
     parser.add_argument("--port", type=int, default=0, help="Local loopback port (0 = ephemeral)")
