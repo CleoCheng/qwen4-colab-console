@@ -771,7 +771,7 @@ def test_truncated_request_body_rejected_without_forwarding(live_cluster) -> Non
 
     raw_req = (
         b"POST /v1/chat/completions HTTP/1.1\r\n"
-        b"Host: dreammeet.cn\r\n"
+        b"Host: gateway.example.com\r\n"
         b"Authorization: Bearer sk-gateway-client\r\n"
         b"Content-Type: application/json\r\n"
         b"Content-Length: 500\r\n"
@@ -799,7 +799,7 @@ def test_mid_stream_client_disconnect_keeps_backend_healthy(live_cluster) -> Non
     ).encode("utf-8")
     raw_req = (
         b"POST /v1/chat/completions HTTP/1.1\r\n"
-        b"Host: dreammeet.cn\r\n"
+        b"Host: gateway.example.com\r\n"
         b"Authorization: Bearer sk-gateway-client\r\n"
         b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")

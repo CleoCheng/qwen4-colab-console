@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SG_HOST="${SG_TUNNEL_HOST:-43.134.63.122}"
+SG_HOST="${SG_TUNNEL_HOST:-YOUR_VPS_IP}"
 SG_PORT="${SG_TUNNEL_PORT:-22}"
 SG_USER="${SG_TUNNEL_USER:-colabtun}"
 LOCAL_PORT="${QWEN4_PORT:-18080}"

@@ -13,19 +13,32 @@ ROOT = Path(__file__).resolve().parent.parent
 FORBIDDEN_FILENAMES = {
     "colab_config.json",
     "config.json",
+    "credentials.json",
+    "sessions.json",
+    "deploy_result.json",
+    "deploy_config.json",
     "fixed_api_key.txt",
     "qwen4_api_key.txt",
     "colab_sg_tunnel_ed25519",
     "sg_known_hosts",
 }
 
-FORBIDDEN_SUFFIXES = (".pem", ".key", ".log", ".pid", ".STOP")
+FORBIDDEN_SUFFIXES = (".pem", ".key", ".log", ".pid", ".STOP", ".db")
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Private key header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("Live Qwen4 hex API key", re.compile(r"sk-qwen4-[0-9a-f]{32,}", re.IGNORECASE)),
     ("GitHub personal access token", re.compile(r"\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{20,}\b")),
-    ("Google OAuth client secret / auth code", re.compile(r"\b4/0A[A-Za-z0-9_\-]{20,}\b")),
+    ("Google OAuth auth code", re.compile(r"\b4/0A[A-Za-z0-9_\-]{20,}\b")),
+    ("Portable auth token", re.compile(r"\bqwen4-auth-v1:[A-Za-z0-9_\-]{20,}\b")),
+    ("Hardcoded public IPv4 address", re.compile(
+        r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b|1\.2\.3\.4\b|192\.0\.2\.\d+\b|198\.51\.100\.\d+\b|203\.0\.113\.\d+\b|10\.\d+\.\d+\.\d+\b|192\.168\.\d+\.\d+\b|255\.\d+\.\d+\.\d+\b)"
+        r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d?)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|\d)){3}\b"
+    )),
+    ("Hardcoded personal Gmail address", re.compile(
+        r"\b(?!(?:user|alice|bob|demo|example|test|your[-_.]?email)@gmail\.com\b)[A-Za-z0-9._%+-]+@gmail\.com\b",
+        re.IGNORECASE,
+    )),
     ("Hardcoded Windows personal user path", re.compile(r"[A-Za-z]:\\Users\\(?!YOUR_USER|<user>|Example)[A-Za-z0-9._\-]+\\")),
 ]
 
