@@ -308,3 +308,92 @@ def test_oauth_code_extraction_and_validation(console_server) -> None:
     st2, _, raw2 = _req(port, "POST", "/api/colab/auth/exchange", headers=hdr, body={"code": "4/0FakeCode"})
     assert st2 == 400
     assert "生成授权链接" in json.loads(raw2).get("error", "")
+
+
+def test_refresh_balance_action_and_gateway_backfill(console_server, monkeypatch) -> None:
+    port, token, ctrl = console_server
+    hdr = {"X-App-Token": token}
+    pushed: list[tuple[str, dict]] = []
+
+    from app import backend as bk
+
+    orig_load = bk.ka.load_config
+
+    def _gw_load_config():
+        cfg = dict(orig_load())
+        cfg["gateway_enabled"] = True
+        cfg["sg_fixed_url"] = "https://gateway.example.invalid/qwen"
+        cfg["base_url"] = "https://gateway.example.invalid/qwen/v1"
+        cfg["api_key"] = "sk-test-balance"
+        return cfg
+
+    monkeypatch.setattr(bk.ka, "load_config", _gw_load_config)
+    monkeypatch.setattr(
+        bk.ka,
+        "detect_colab_account",
+        lambda cfg, force_refresh=False, ttl_s=60: {
+            "email": "node-owner@example.com",
+            "balance_cu": 1888.45,
+            "consumption_rate_hourly": 12.35,
+            "eligible_gpus": ["G4", "H100"],
+            "ineligible_gpus": [],
+            "fetched_at": 1796867000.0,
+            "error": "",
+        },
+    )
+
+    def _fake_post(url: str, payload: dict, api_key: str = "", timeout: float = 6.0):
+        pushed.append((url, payload))
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(bk, "_http_post_json_direct", _fake_post)
+    monkeypatch.setattr(ctrl, "_poll_gateway_once", lambda: None)
+
+    # Simulate a gateway node belonging to node-owner@example.com that hasn't yet received balance_cu
+    with ctrl._lock:
+        ctrl._gateway_cache = {
+            "ok": True,
+            "gateway_enabled": True,
+            "mode": "gateway",
+            "url": "https://gateway.example.invalid/qwen",
+            "openai_base_url": "https://gateway.example.invalid/qwen/v1",
+            "anthropic_base_url": "https://gateway.example.invalid/qwen",
+            "status": "ok",
+            "uptime_s": 100.0,
+            "healthy_nodes": 1,
+            "total_discovered_nodes": 1,
+            "models": {"Qwen4-35B-A3B-Uncensored": ["127.0.0.1:18080"]},
+            "routing_stats": {},
+            "nodes": [
+                {
+                    "id": "127.0.0.1:18080",
+                    "healthy": True,
+                    "models": ["Qwen4-35B-A3B-Uncensored"],
+                    "slots_busy": 0,
+                    "slots_total": 3,
+                    "runtime": {"account": "node-owner@example.com"},
+                }
+            ],
+            "slots_by_node": {},
+            "error": "",
+            "updated_at": "2026-12-10 09:45:00",
+        }
+
+    st, _, raw = _req(port, "POST", "/api/action/refresh_balance", headers=hdr)
+    assert st == 200
+    body = json.loads(raw)
+    assert body["ok"] is True
+    assert "1888.45 CU" in body["message"]
+    assert len(pushed) == 1
+    assert pushed[0][0] == "https://gateway.example.invalid/qwen/_gateway/node_meta"
+    assert pushed[0][1]["runtime"]["balance_cu"] == 1888.45
+    assert pushed[0][1]["runtime"]["consumption_rate_hourly"] == 12.35
+
+    # Snapshot must show backfilled live CU, burn rate, and timestamp on the matching gateway node
+    st_s, _, snap_raw = _req(port, "GET", "/api/snapshot", headers=hdr)
+    assert st_s == 200
+    snap = json.loads(snap_raw)
+    n0 = snap["gateway"]["nodes"][0]
+    assert n0["runtime"]["balance_cu"] == 1888.45
+    assert n0["runtime"]["consumption_rate_hourly"] == 12.35
+    assert n0["runtime"]["balance_updated_at"] == 1796867000.0

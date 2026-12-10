@@ -497,15 +497,49 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
     assert n1_p["hardware"]["cpu_model"] == "Intel(R) Xeon(R) CPU @ 2.20GHz"
     assert n1_p["uptime_source"] == "started_at"
 
-    # 5. Persistence via meta_state_file across registry restart
+    # 5. Account-level live balance update (without port) propagates to matching nodes and survives hardware-only refreshes
+    st_bal, _, res_bal = _http_req(
+        gw_port,
+        "POST",
+        "/_gateway/node_meta",
+        headers=auth,
+        body={
+            "account": "DEMO-OWNER@example.com",
+            "balance_cu": 2127.92,
+            "consumption_rate_hourly": 12.35,
+        },
+    )
+    assert st_bal == 200
+    assert res_bal["ok"] is True
+    assert f"127.0.0.1:{b_qwen1.port}" in res_bal["meta"]["matched_nodes"]
+
+    # Hardware-only update from VM tunnel must NOT wipe balance_cu / consumption_rate_hourly
+    st_hw2, _, _ = _http_req(
+        gw_port,
+        "POST",
+        "/_gateway/node_meta",
+        headers=auth,
+        body={"port": b_qwen1.port, "hardware": {"vram_used_gib": 85.0}, "runtime": {"account": "demo-owner@example.com"}},
+    )
+    assert st_hw2 == 200
+    st4, _, status_bal = _http_req(gw_port, "GET", "/_gateway/status", headers=auth)
+    n1_b = next(n for n in status_bal["nodes"] if n["id"] == f"127.0.0.1:{b_qwen1.port}")
+    assert n1_b["hardware"]["vram_used_gib"] == 85.0
+    assert n1_b["runtime"]["balance_cu"] == 2127.92
+    assert n1_b["runtime"]["consumption_rate_hourly"] == 12.35
+    assert n1_b["runtime"]["balance_updated_at"] > 0
+
+    # 6. Persistence via meta_state_file across registry restart (including account balances)
     meta_file = tmp_path / "node_meta.json"
     cfg_p = dict(gw.DEFAULT_CONFIG)
     cfg_p["meta_state_file"] = str(meta_file)
     reg_a = gw.BackendRegistry(cfg_p)
-    reg_a.update_node_meta({"port": 18199, "hardware": {"gpu_name": "H100"}, "started_at": started_at})
+    reg_a.update_node_meta({"port": 18199, "hardware": {"gpu_name": "H100"}, "runtime": {"account": "owner@example.com"}, "started_at": started_at})
+    reg_a.update_node_meta({"account": "owner@example.com", "balance_cu": 999.5, "consumption_rate_hourly": 10.0})
     assert meta_file.exists()
     reg_b = gw.BackendRegistry(cfg_p)
     assert reg_b._meta_store["127.0.0.1:18199"]["hardware"]["gpu_name"] == "H100"
+    assert reg_b._account_balances["owner@example.com"]["balance_cu"] == 999.5
     target = b_qwen1 if body["backend"] == "qwen-1" else b_qwen2
     assert target.received_requests[-1]["headers"]["x-api-key"] == "sk-backend-secret"
 
@@ -737,7 +771,7 @@ def test_truncated_request_body_rejected_without_forwarding(live_cluster) -> Non
 
     raw_req = (
         b"POST /v1/chat/completions HTTP/1.1\r\n"
-        b"Host: your-domain.example\r\n"
+        b"Host: dreammeet.cn\r\n"
         b"Authorization: Bearer sk-gateway-client\r\n"
         b"Content-Type: application/json\r\n"
         b"Content-Length: 500\r\n"
@@ -765,7 +799,7 @@ def test_mid_stream_client_disconnect_keeps_backend_healthy(live_cluster) -> Non
     ).encode("utf-8")
     raw_req = (
         b"POST /v1/chat/completions HTTP/1.1\r\n"
-        b"Host: your-domain.example\r\n"
+        b"Host: dreammeet.cn\r\n"
         b"Authorization: Bearer sk-gateway-client\r\n"
         b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
@@ -869,12 +903,46 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
     assert n1_p["hardware"]["cpu_model"] == "Intel(R) Xeon(R) CPU @ 2.20GHz"
     assert n1_p["uptime_source"] == "started_at"
 
-    # 5. Persistence via meta_state_file across registry restart
+    # 5. Account-level live balance update (without port) propagates to matching nodes and survives hardware-only refreshes
+    st_bal, _, res_bal = _http_req(
+        gw_port,
+        "POST",
+        "/_gateway/node_meta",
+        headers=auth,
+        body={
+            "account": "DEMO-OWNER@example.com",
+            "balance_cu": 2127.92,
+            "consumption_rate_hourly": 12.35,
+        },
+    )
+    assert st_bal == 200
+    assert res_bal["ok"] is True
+    assert f"127.0.0.1:{b_qwen1.port}" in res_bal["meta"]["matched_nodes"]
+
+    # Hardware-only update from VM tunnel must NOT wipe balance_cu / consumption_rate_hourly
+    st_hw2, _, _ = _http_req(
+        gw_port,
+        "POST",
+        "/_gateway/node_meta",
+        headers=auth,
+        body={"port": b_qwen1.port, "hardware": {"vram_used_gib": 85.0}, "runtime": {"account": "demo-owner@example.com"}},
+    )
+    assert st_hw2 == 200
+    st4, _, status_bal = _http_req(gw_port, "GET", "/_gateway/status", headers=auth)
+    n1_b = next(n for n in status_bal["nodes"] if n["id"] == f"127.0.0.1:{b_qwen1.port}")
+    assert n1_b["hardware"]["vram_used_gib"] == 85.0
+    assert n1_b["runtime"]["balance_cu"] == 2127.92
+    assert n1_b["runtime"]["consumption_rate_hourly"] == 12.35
+    assert n1_b["runtime"]["balance_updated_at"] > 0
+
+    # 6. Persistence via meta_state_file across registry restart (including account balances)
     meta_file = tmp_path / "node_meta.json"
     cfg_p = dict(gw.DEFAULT_CONFIG)
     cfg_p["meta_state_file"] = str(meta_file)
     reg_a = gw.BackendRegistry(cfg_p)
-    reg_a.update_node_meta({"port": 18199, "hardware": {"gpu_name": "H100"}, "started_at": started_at})
+    reg_a.update_node_meta({"port": 18199, "hardware": {"gpu_name": "H100"}, "runtime": {"account": "owner@example.com"}, "started_at": started_at})
+    reg_a.update_node_meta({"account": "owner@example.com", "balance_cu": 999.5, "consumption_rate_hourly": 10.0})
     assert meta_file.exists()
     reg_b = gw.BackendRegistry(cfg_p)
     assert reg_b._meta_store["127.0.0.1:18199"]["hardware"]["gpu_name"] == "H100"
+    assert reg_b._account_balances["owner@example.com"]["balance_cu"] == 999.5

@@ -98,6 +98,21 @@
     }
   }
 
+  function formatAgeShort(ts) {
+    if (!ts) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
+    if (diff < 15) return "刚刚";
+    if (diff < 60) return `${diff}s前`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m前`;
+    return `${Math.floor(diff / 3600)}h前`;
+  }
+
+  function formatCu(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return "--";
+    return num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
   function shortCpuName(raw) {
     const s = String(raw || "").trim();
     if (!s) return "";
@@ -246,12 +261,33 @@
     const rt = n.runtime || {};
     const acc = n.access || {};
 
-    // Real running uptime
+    // Real running uptime & live CU balance badge
     const upSec = Number(n.uptime_s || 0);
     const startedStr = formatEpochTime(n.started_at);
     const uptimeTitle = startedStr ? `实际启动于 ${startedStr} (来源: ${n.uptime_source || "gateway"})` : "节点实际运行时长";
     const uptimeBadge = upSec > 0
       ? `<span class="uptime-pill" title="${escHtml(uptimeTitle)}">⏱ 运行 ${formatDuration(upSec)}</span>`
+      : "";
+
+    const hasBalance = rt.balance_cu != null && Number.isFinite(Number(rt.balance_cu));
+    const balNum = hasBalance ? Number(rt.balance_cu) : null;
+    const rateNum = rt.consumption_rate_hourly != null && Number.isFinite(Number(rt.consumption_rate_hourly))
+      ? Number(rt.consumption_rate_hourly)
+      : null;
+    const cuLevel = !hasBalance ? "" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
+    const etaHours = hasBalance && rateNum && rateNum > 0 ? balNum / rateNum : null;
+    const balAge = rt.balance_updated_at ? formatAgeShort(rt.balance_updated_at) : "";
+    const balUpdatedStr = rt.balance_updated_at ? formatEpochTime(rt.balance_updated_at) : "";
+    const cuTooltipParts = [];
+    if (hasBalance) cuTooltipParts.push(`账号剩余积分: ${formatCu(balNum)} CU`);
+    if (rateNum != null && rateNum > 0) cuTooltipParts.push(`当前消耗速率: ${rateNum.toFixed(2)} CU/h`);
+    if (etaHours != null) cuTooltipParts.push(`按当前速率预计可用: ~${etaHours >= 24 ? `${(etaHours / 24).toFixed(1)} 天 (${etaHours.toFixed(0)}h)` : `${etaHours.toFixed(1)} 小时`}`);
+    if (balUpdatedStr) cuTooltipParts.push(`最近刷新: ${balUpdatedStr} (${balAge})`);
+    const cuBadge = hasBalance
+      ? `<span class="cu-pill ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">⚡ 剩余 ${formatCu(balNum)} CU</span>`
+      : "";
+    const topPillsHtml = (cuBadge || uptimeBadge)
+      ? `<div class="node-top-pills">${cuBadge}${uptimeBadge}</div>`
       : "";
 
     const instBadge = hw.instance_type
@@ -335,21 +371,27 @@
     const keyDisplay = keyRevealed ? (rawKey || "未配置") : maskSecret(rawKey);
     const rawAcct = String(rt.account || acc.account || "").trim();
     const acctDisplay = rawAcct ? (acctRevealed ? rawAcct : maskAccount(rawAcct)) : "";
-    const balanceTxt = rt.balance_cu != null ? ` · 余额 ${Number(rt.balance_cu).toFixed(1)} CU` : "";
+    const ratePart = rateNum != null && rateNum > 0 ? ` · ${rateNum.toFixed(2)} CU/h` : "";
+    const etaPart = etaHours != null ? ` · 约 ${etaHours >= 48 ? `${(etaHours / 24).toFixed(1)}天` : `${etaHours.toFixed(0)}h`}` : "";
+    const agePart = balAge ? `<span class="cu-age">(${escHtml(balAge)}更新)</span>` : "";
+    const inlineCuHtml = hasBalance
+      ? `<span class="cu-inline ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">剩余 ${formatCu(balNum)} CU${escHtml(ratePart)}${escHtml(etaPart)}</span>${agePart}`
+      : "";
     const showDirect = Boolean(acc.direct_openai_url && acc.direct_openai_url !== acc.openai_base_url);
 
     let credsHtml = "";
-    if (rawAcct || acc.openai_base_url || acc.direct_openai_url || rawKey) {
+    if (rawAcct || hasBalance || acc.openai_base_url || acc.direct_openai_url || rawKey) {
       const rows = [];
-      if (rawAcct) {
+      if (rawAcct || hasBalance) {
         rows.push(`
           <div class="cred-row">
-            <span class="cred-label">所属账号</span>
-            <span class="cred-val account" title="${acctRevealed ? escHtml(rawAcct) : "已脱敏显示，点击显示查看完整账号"}">${escHtml(acctDisplay)}${escHtml(balanceTxt)}</span>
+            <span class="cred-label">所属账号 &amp; 积分</span>
+            <span class="cred-val account" title="${acctRevealed ? escHtml(rawAcct) : "已脱敏显示，点击显示查看完整账号"}">${rawAcct ? escHtml(acctDisplay) : "<span style=\"color:#64748b\">未上报账号</span>"}${inlineCuHtml ? " " + inlineCuHtml : ""}</span>
+            ${rawAcct ? `
             <div class="cred-actions">
               <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-acct="${escHtml(nodeKey)}">${acctRevealed ? "隐藏" : "显示"}</button>
               <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escHtml(rawAcct)}" data-copy-lbl="所属账号">复制</button>
-            </div>
+            </div>` : ""}
           </div>
         `);
       }
@@ -427,7 +469,7 @@
               ${startedStr && detailed ? `<span>启动: ${escHtml(startedStr)}</span>` : ""}
             </div>
           </div>
-          ${uptimeBadge}
+          ${topPillsHtml}
         </div>
         ${hwGridHtml}
         ${rtTagsHtml}
@@ -545,7 +587,8 @@
         parts.push(`账号: ${state.privacyMode ? maskAccount(a.email) : a.email}`);
       }
       if (a.balance_cu != null) {
-        parts.push(`余额 ${Number(a.balance_cu).toFixed(1)} CU`);
+        const rateS = a.consumption_rate_hourly > 0 ? ` (${Number(a.consumption_rate_hourly).toFixed(2)} CU/h)` : "";
+        parts.push(`剩余 ${formatCu(a.balance_cu)} CU${rateS}`);
       }
       if (Array.isArray(a.eligible_gpus) && a.eligible_gpus.length) {
         parts.push(`可用: ${a.eligible_gpus.join("/")}`);

@@ -112,8 +112,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Helper: extract active endpoint for $SESSION via read-only `colab sessions`
-get_active_endpoint() {
+# Helper: resolve active (session_name, endpoint) for $SESSION via read-only `colab sessions`
+resolve_active_session() {
   local out
   out="$("${COLAB_BASE[@]}" sessions 2>/dev/null || true)"
   SESS_OUT="${out}" python3 - "${SESSION}" <<'PYEOF'
@@ -124,11 +124,19 @@ pat = re.compile(r"\[([^\]]+)\]\s+(\S+)\s*\|\s*Hardware:\s*([A-Za-z0-9_]+)")
 matches = [m.groups() for line in text.splitlines() if (m := pat.match(line.strip()))]
 for name, ep, _hw in matches:
     if name == target:
-        print(ep)
+        print(f"{name}\t{ep}")
         raise SystemExit(0)
 if len(matches) == 1:
-    print(matches[0][1])
+    print(f"{matches[0][0]}\t{matches[0][1]}")
 PYEOF
+}
+
+get_active_endpoint() {
+  local resolved
+  resolved="$(resolve_active_session)"
+  if [[ -n "${resolved}" ]]; then
+    printf '%s\n' "${resolved#*$'\t'}"
+  fi
 }
 
 # Helper: check whether 127.0.0.1:<port> is healthy in dreammeet-gateway
@@ -149,7 +157,17 @@ PYEOF
 }
 
 # 0. ZERO-DISRUPTION fast pre-check (runs BEFORE pausing keepalive or touching kernel!)
-ACTIVE_ENDPOINT="$(get_active_endpoint)"
+RESOLVED_SESS="$(resolve_active_session)"
+ACTIVE_SESSION_NAME=""
+ACTIVE_ENDPOINT=""
+if [[ -n "${RESOLVED_SESS}" ]]; then
+  ACTIVE_SESSION_NAME="${RESOLVED_SESS%%$'\t'*}"
+  ACTIVE_ENDPOINT="${RESOLVED_SESS#*$'\t'}"
+  if [[ -n "${ACTIVE_SESSION_NAME}" && "${ACTIVE_SESSION_NAME}" != "${SESSION}" ]]; then
+    log "Auto-adopting single active session '${ACTIVE_SESSION_NAME}' (configured: '${SESSION}')."
+    SESSION="${ACTIVE_SESSION_NAME}"
+  fi
+fi
 if [[ "${SKIP_IF_SERVING}" -eq 1 ]]; then
   if [[ -z "${ACTIVE_ENDPOINT}" ]]; then
     # No active Colab VM (e.g. nightly provisioner is currently allocating a new GPU)

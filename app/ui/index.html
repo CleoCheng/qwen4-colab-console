@@ -147,7 +147,10 @@
                   <div class="card-title">在线节点硬件与 API 接入</div>
                   <div class="card-desc" id="ov-gw-url">入口地址加载中...</div>
                 </div>
-                <button class="btn btn-ghost btn-xs" data-nav-jump="gateway">展开全部配置与凭证 →</button>
+                <div class="card-head-actions">
+                  <button class="btn btn-ghost btn-xs" data-action="refresh_balance" title="立即刷新各节点与本机账号剩余积分 (CU)">↻ 刷新积分</button>
+                  <button class="btn btn-ghost btn-xs" data-nav-jump="gateway">展开全部配置与凭证 →</button>
+                </div>
               </div>
               <div class="node-list" id="ov-node-list">
                 <div class="empty-hint">正在拉取节点状态...</div>
@@ -222,8 +225,11 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">服务器节点硬件配置、运行时间与独立接入凭证</div>
-                <div class="card-desc">实时展示每台实例的 GPU / 显存 / CPU / 内存 / 磁盘 / 实际运行时长 / KV 槽位，以及该节点实际 API 地址与 Key</div>
+                <div class="card-title">服务器节点硬件配置、运行时间、剩余积分与独立接入凭证</div>
+                <div class="card-desc">实时展示每台实例的 GPU / 显存 / CPU / 内存 / 磁盘 / 运行时长 / 账号剩余积分 (CU) 及消耗速率，以及节点 API 地址与 Key</div>
+              </div>
+              <div class="card-head-actions">
+                <button class="btn btn-ghost btn-xs" data-action="refresh_balance" title="立即刷新各节点与本机账号剩余积分 (CU)">↻ 刷新积分</button>
               </div>
             </div>
             <div class="gw-nodes-detail" id="gw-nodes-detail">

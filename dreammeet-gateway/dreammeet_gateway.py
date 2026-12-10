@@ -403,6 +403,8 @@ _RT_META_KEYS = (
     "session",
     "account",
     "balance_cu",
+    "consumption_rate_hourly",
+    "balance_updated_at",
 )
 
 
@@ -444,11 +446,29 @@ class BackendNode:
     def load_ratio(self, default_capacity: int) -> float:
         return self.effective_busy() / float(self.effective_capacity(default_capacity))
 
-    def to_status_dict(self, default_capacity: int) -> dict[str, Any]:
+    def to_status_dict(
+        self,
+        default_capacity: int,
+        account_balances: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
         now = time.time()
         meta = self.node_meta if isinstance(self.node_meta, dict) else {}
         hw = dict(meta.get("hardware") or {}) if isinstance(meta.get("hardware"), dict) else {}
         rt = dict(meta.get("runtime") or {}) if isinstance(meta.get("runtime"), dict) else {}
+
+        # Overlay latest account-level live CU balance if newer or missing on this node
+        acct_key = str(rt.get("account") or "").strip().lower()
+        if acct_key and isinstance(account_balances, dict):
+            bal_info = account_balances.get(acct_key)
+            if isinstance(bal_info, dict) and bal_info.get("balance_cu") is not None:
+                cur_ts = float(rt.get("balance_updated_at") or 0.0)
+                new_ts = float(bal_info.get("balance_updated_at") or 0.0)
+                if rt.get("balance_cu") is None or new_ts >= cur_ts:
+                    rt["balance_cu"] = bal_info["balance_cu"]
+                    if bal_info.get("consumption_rate_hourly") is not None:
+                        rt["consumption_rate_hourly"] = bal_info["consumption_rate_hourly"]
+                    if bal_info.get("balance_updated_at") is not None:
+                        rt["balance_updated_at"] = bal_info["balance_updated_at"]
 
         # Backfill runtime details from llama-server /props when push telemetry is absent
         if self.props_info:
@@ -610,6 +630,7 @@ class BackendRegistry:
         self.total_routed = 0
         self.total_failovers = 0
         self._meta_store: dict[str, dict[str, Any]] = {}
+        self._account_balances: dict[str, dict[str, Any]] = {}
         self._meta_state_file: Optional[Path] = (
             Path(str(cfg["meta_state_file"])) if str(cfg.get("meta_state_file") or "").strip() else None
         )
@@ -645,7 +666,14 @@ class BackendRegistry:
         try:
             raw = json.loads(self._meta_state_file.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
+                acct_bals = raw.get("__account_balances__")
+                if isinstance(acct_bals, dict):
+                    for acct_k, bal_v in acct_bals.items():
+                        if isinstance(acct_k, str) and isinstance(bal_v, dict):
+                            self._account_balances[acct_k.strip().lower()] = dict(bal_v)
                 for nid, entry in raw.items():
+                    if nid == "__account_balances__":
+                        continue
                     if isinstance(nid, str) and isinstance(entry, dict):
                         self._meta_store[nid] = entry
         except (OSError, ValueError) as exc:
@@ -657,28 +685,38 @@ class BackendRegistry:
         try:
             self._meta_state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._meta_state_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._meta_store, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            out_data: dict[str, Any] = dict(self._meta_store)
+            if self._account_balances:
+                out_data["__account_balances__"] = dict(self._account_balances)
+            tmp.write_text(json.dumps(out_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.replace(self._meta_state_file)
         except OSError as exc:
             LOGGER.warning("Could not save node_meta state file %s: %s", self._meta_state_file, exc)
 
+    def _propagate_account_balance_locked(self, acct_low: str, bal_entry: dict[str, Any]) -> list[str]:
+        """Propagate live account CU balance into all cached & active nodes belonging to acct_low."""
+        updated_nids: list[str] = []
+        for nid, entry in self._meta_store.items():
+            rt = entry.get("runtime")
+            if isinstance(rt, dict) and str(rt.get("account") or "").strip().lower() == acct_low:
+                rt["balance_cu"] = bal_entry["balance_cu"]
+                if bal_entry.get("consumption_rate_hourly") is not None:
+                    rt["consumption_rate_hourly"] = bal_entry["consumption_rate_hourly"]
+                if bal_entry.get("balance_updated_at") is not None:
+                    rt["balance_updated_at"] = bal_entry["balance_updated_at"]
+                node = self._nodes.get(nid)
+                if node is not None:
+                    node.node_meta = dict(entry)
+                updated_nids.append(nid)
+        return updated_nids
+
     def update_node_meta(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if not isinstance(payload, dict):
             raise ValueError("JSON object expected")
-        raw_nid = str(payload.get("node_id") or "").strip()
-        if not raw_nid:
-            port_val = payload.get("port")
-            if port_val is None:
-                raise ValueError("Missing required 'node_id' or 'port'")
-            port_num = int(port_val)
-            if not (1 <= port_num <= 65535):
-                raise ValueError("Invalid port number")
-            host = str(payload.get("host") or "127.0.0.1").strip() or "127.0.0.1"
-            raw_nid = f"{host}:{port_num}"
 
         hw_in = _sanitize_meta_dict(payload.get("hardware"), _HW_META_KEYS)
         rt_in = _sanitize_meta_dict(payload.get("runtime"), _RT_META_KEYS)
-        # Allow flat convenience keys too (e.g., cloudflare_url / label / endpoint at top level)
+        # Allow flat convenience keys too (e.g., cloudflare_url / label / endpoint / account / balance_cu)
         for k in _HW_META_KEYS:
             if k in payload and k not in hw_in and payload[k] is not None:
                 hw_in.update(_sanitize_meta_dict({k: payload[k]}, (k,)))
@@ -687,12 +725,75 @@ class BackendRegistry:
                 rt_in.update(_sanitize_meta_dict({k: payload[k]}, (k,)))
 
         now = time.time()
+        raw_nid = str(payload.get("node_id") or "").strip()
+        port_val = payload.get("port")
+        if not raw_nid and port_val is not None:
+            port_num = int(port_val)
+            if not (1 <= port_num <= 65535):
+                raise ValueError("Invalid port number")
+            host = str(payload.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+            raw_nid = f"{host}:{port_num}"
+
+        # Account-only live balance update mode (matches any online node belonging to this account)
+        if not raw_nid:
+            acct_str = str(rt_in.get("account") or "").strip()
+            if not acct_str:
+                raise ValueError("Missing required 'node_id', 'port', or 'account'")
+            if rt_in.get("balance_cu") is None:
+                raise ValueError("Missing 'balance_cu' for account balance update")
+            acct_low = acct_str.lower()
+            bal_ts = _parse_epoch_ts(rt_in.get("balance_updated_at"))
+            bal_entry: dict[str, Any] = {
+                "account": acct_str,
+                "balance_cu": round(float(rt_in["balance_cu"]), 2),
+                "balance_updated_at": round(bal_ts if bal_ts is not None else now, 1),
+            }
+            if rt_in.get("consumption_rate_hourly") is not None:
+                bal_entry["consumption_rate_hourly"] = round(float(rt_in["consumption_rate_hourly"]), 2)
+            with self._lock:
+                self._account_balances[acct_low] = bal_entry
+                matched_nids = self._propagate_account_balance_locked(acct_low, bal_entry)
+                self._save_meta_store()
+                return f"account:{acct_low}", {**bal_entry, "matched_nodes": matched_nids}
+
         with self._lock:
             existing = dict(self._meta_store.get(raw_nid) or {})
             merged_hw = dict(existing.get("hardware") or {})
             merged_hw.update(hw_in)
             merged_rt = dict(existing.get("runtime") or {})
             merged_rt.update(rt_in)
+
+            # Record or backfill account-level live CU balance
+            acct_str = str(merged_rt.get("account") or "").strip()
+            acct_low = acct_str.lower()
+            if acct_low:
+                if rt_in.get("balance_cu") is not None:
+                    bal_ts = _parse_epoch_ts(rt_in.get("balance_updated_at"))
+                    bal_entry = {
+                        "account": acct_str,
+                        "balance_cu": round(float(rt_in["balance_cu"]), 2),
+                        "balance_updated_at": round(bal_ts if bal_ts is not None else now, 1),
+                    }
+                    if rt_in.get("consumption_rate_hourly") is not None:
+                        bal_entry["consumption_rate_hourly"] = round(float(rt_in["consumption_rate_hourly"]), 2)
+                    elif merged_rt.get("consumption_rate_hourly") is not None:
+                        bal_entry["consumption_rate_hourly"] = round(float(merged_rt["consumption_rate_hourly"]), 2)
+                    merged_rt["balance_cu"] = bal_entry["balance_cu"]
+                    merged_rt["balance_updated_at"] = bal_entry["balance_updated_at"]
+                    if "consumption_rate_hourly" in bal_entry:
+                        merged_rt["consumption_rate_hourly"] = bal_entry["consumption_rate_hourly"]
+                    self._account_balances[acct_low] = bal_entry
+                elif acct_low in self._account_balances:
+                    cached_bal = self._account_balances[acct_low]
+                    cur_ts = float(merged_rt.get("balance_updated_at") or 0.0)
+                    new_ts = float(cached_bal.get("balance_updated_at") or 0.0)
+                    if merged_rt.get("balance_cu") is None or new_ts >= cur_ts:
+                        merged_rt["balance_cu"] = cached_bal["balance_cu"]
+                        if cached_bal.get("consumption_rate_hourly") is not None:
+                            merged_rt["consumption_rate_hourly"] = cached_bal["consumption_rate_hourly"]
+                        if cached_bal.get("balance_updated_at") is not None:
+                            merged_rt["balance_updated_at"] = cached_bal["balance_updated_at"]
+
             entry: dict[str, Any] = {
                 "hardware": merged_hw,
                 "runtime": merged_rt,
@@ -718,6 +819,8 @@ class BackendRegistry:
             node = self._nodes.get(raw_nid)
             if node is not None:
                 node.node_meta = dict(entry)
+            if acct_low and rt_in.get("balance_cu") is not None:
+                self._propagate_account_balance_locked(acct_low, self._account_balances[acct_low])
             self._save_meta_store()
             return raw_nid, entry
 
@@ -1171,7 +1274,7 @@ class BackendRegistry:
                     "affinity_hits": self.affinity.hits,
                     "affinity_misses": self.affinity.misses,
                 },
-                "nodes": [n.to_status_dict(default_cap) for n in nodes_sorted],
+                "nodes": [n.to_status_dict(default_cap, account_balances=self._account_balances) for n in nodes_sorted],
             }
 
 

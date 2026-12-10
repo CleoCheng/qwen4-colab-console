@@ -107,6 +107,31 @@ def _http_get_json_direct(url: str, api_key: str = "", timeout: float = 8.0) -> 
         return 0, f"{type(exc).__name__}: {exc}"
 
 
+def _http_post_json_direct(
+    url: str,
+    payload: dict[str, Any],
+    api_key: str = "",
+    timeout: float = 6.0,
+) -> tuple[int, Any]:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(body) if body.strip() else {}
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
+    except Exception as exc:
+        return 0, f"{type(exc).__name__}: {exc}"
+
+
 def _parse_vram_used_from_text(vram_text: str) -> Optional[float]:
     lines = str(vram_text or "").splitlines()
     for ln in lines[1:]:
@@ -184,6 +209,8 @@ def _build_standalone_node(
         "session": s0.get("name") or cfg.get("session") or "",
         "account": owner_account,
         "balance_cu": balance_cu,
+        "consumption_rate_hourly": acct.get("consumption_rate_hourly"),
+        "balance_updated_at": acct.get("fetched_at"),
     }
     healthy = bool(sessions) and bool(cf_url or deploy_res)
     slots_total = int(dep.get("parallel") or 0)
@@ -269,6 +296,7 @@ class OpsController:
             "error": "",
         }
         self._force_account_refresh = False
+        self._last_pushed_balance_key: tuple[str, Any, Any] = ("", None, None)
         self._pending_oauth: dict[str, Any] = {}
         self._watchdog_cache: dict[str, Any] = {
             "installed": False,
@@ -426,6 +454,47 @@ class OpsController:
         with self._lock:
             self._gateway_cache = snap
 
+    def _push_local_account_balance(
+        self,
+        cfg: dict[str, Any],
+        acct_info: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Push local Colab account's live CU balance to the gateway (account-scoped)."""
+        if not bool(cfg.get("gateway_enabled", True)):
+            return False
+        email = str(acct_info.get("email") or "").strip()
+        bal = acct_info.get("balance_cu")
+        if not email or bal is None:
+            return False
+        gw_url = pv._sg_fixed_url(cfg)
+        if not gw_url:
+            return False
+        fetched_at = acct_info.get("fetched_at") or round(time.time(), 1)
+        push_key = (email.lower(), bal, fetched_at)
+        with self._lock:
+            if not force and push_key == self._last_pushed_balance_key:
+                return False
+        rt_payload: dict[str, Any] = {
+            "account": email,
+            "balance_cu": bal,
+            "balance_updated_at": fetched_at,
+        }
+        if acct_info.get("consumption_rate_hourly") is not None:
+            rt_payload["consumption_rate_hourly"] = acct_info["consumption_rate_hourly"]
+        st, _ = _http_post_json_direct(
+            f"{gw_url}/_gateway/node_meta",
+            {"account": email, "runtime": rt_payload},
+            api_key=str(cfg.get("api_key") or ""),
+            timeout=5.0,
+        )
+        if st == 200:
+            with self._lock:
+                self._last_pushed_balance_key = push_key
+            return True
+        return False
+
     def _poll_colab_once(self) -> None:
         cfg = ka.load_config()
         sid = ka.stream_pid()
@@ -459,7 +528,9 @@ class OpsController:
         try:
             force_acct = self._force_account_refresh
             self._force_account_refresh = False
-            acct_info = ka.detect_colab_account(cfg, force_refresh=force_acct, ttl_s=600)
+            acct_info = ka.detect_colab_account(cfg, force_refresh=force_acct, ttl_s=60)
+            if isinstance(acct_info, dict) and acct_info.get("email") and acct_info.get("balance_cu") is not None:
+                self._push_local_account_balance(cfg, acct_info, force=force_acct)
         except Exception:
             acct_info = {}
 
@@ -650,8 +721,23 @@ class OpsController:
             gw_url = gw_snap.get("url") or pv._sg_fixed_url(cfg)
             gw_openai = gw_snap.get("openai_base_url") or (f"{gw_url}/v1" if gw_url else "")
             gw_anth = gw_snap.get("anthropic_base_url") or gw_url
+            local_acct = cb_snap.get("account") if isinstance(cb_snap.get("account"), dict) else {}
+            local_email_low = str(local_acct.get("email") or "").strip().lower()
+            local_bal = local_acct.get("balance_cu")
+            local_rate = local_acct.get("consumption_rate_hourly")
+            local_bal_ts = float(local_acct.get("fetched_at") or 0.0)
             for n in gw_snap.get("nodes") or []:
                 rt = n.get("runtime") if isinstance(n.get("runtime"), dict) else {}
+                node_acct = str(rt.get("account") or "").strip()
+                if local_email_low and node_acct.lower() == local_email_low and local_bal is not None:
+                    node_bal_ts = float(rt.get("balance_updated_at") or 0.0)
+                    if rt.get("balance_cu") is None or local_bal_ts > node_bal_ts:
+                        rt["balance_cu"] = local_bal
+                        if local_rate is not None:
+                            rt["consumption_rate_hourly"] = local_rate
+                        if local_bal_ts > 0:
+                            rt["balance_updated_at"] = local_bal_ts
+                        n["runtime"] = rt
                 cf_url = str(rt.get("cloudflare_url") or "").strip().rstrip("/")
                 node_models = n.get("models") or []
                 n["access"] = {
@@ -661,7 +747,7 @@ class OpsController:
                     "direct_anthropic_url": cf_url,
                     "api_key": api_key,
                     "model": node_models[0] if node_models else model_default,
-                    "account": str(rt.get("account") or "").strip(),
+                    "account": node_acct,
                 }
 
         # Compute total slots across all healthy nodes
@@ -1156,11 +1242,27 @@ class OpsController:
 
     def run_action(self, action: str) -> dict[str, Any]:
         with self._action_lock:
-            if action == "refresh":
-                self._force_account_refresh = True
+            if action in ("refresh", "refresh_balance"):
+                cfg_now = ka.load_config()
+                acct_now: dict[str, Any] = {}
+                try:
+                    acct_now = ka.detect_colab_account(cfg_now, force_refresh=True, ttl_s=60)
+                    if isinstance(acct_now, dict):
+                        with self._lock:
+                            self._colab_cache["account"] = acct_now
+                        if acct_now.get("email") and acct_now.get("balance_cu") is not None:
+                            self._push_local_account_balance(cfg_now, acct_now, force=True)
+                except Exception:
+                    self._force_account_refresh = True
                 self._poll_gateway_once()
-                self.trigger_remote_refresh()
-                ev = self._record_event(action, True, "已触发节点、账号额度与远端 Colab 状态刷新")
+                if action == "refresh":
+                    self.trigger_remote_refresh()
+                    msg = "已刷新节点、账号剩余积分与远端 Colab 状态"
+                else:
+                    bal = acct_now.get("balance_cu")
+                    bal_tip = f"（本机账号余额 {float(bal):.2f} CU）" if bal is not None else ""
+                    msg = f"已刷新在线节点与账号实时剩余积分{bal_tip}"
+                ev = self._record_event(action, True, msg)
                 return {"ok": True, "message": ev["message"]}
 
             if action == "keepalive_start":
