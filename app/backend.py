@@ -92,27 +92,57 @@ def _read_json_safe(path: Path) -> Optional[dict[str, Any]]:
         return None
 
 
-def _http_get_json_direct(url: str, api_key: str = "", timeout: float = 8.0) -> tuple[int, Any]:
+def _is_loopback_url(url: str) -> bool:
+    low = str(url or "").lower()
+    return "://127.0.0.1" in low or "://localhost" in low or "://[::1]" in low
+
+
+def _http_get_json_direct(
+    url: str,
+    api_key: str = "",
+    timeout: float = 10.0,
+    *,
+    allow_proxy_fallback: bool = True,
+    prefer_proxy: bool = False,
+) -> tuple[int, Any]:
     headers = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(body)
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
-    except Exception as exc:
-        return 0, f"{type(exc).__name__}: {exc}"
+
+    def _do(proxies: dict[str, str], to: float) -> tuple[int, Any]:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+        try:
+            with opener.open(req, timeout=to) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(body)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
+        except Exception as exc:
+            return 0, f"{type(exc).__name__}: {exc}"
+
+    sys_proxies = {} if _is_loopback_url(url) else (urllib.request.getproxies() or {})
+    if prefer_proxy and sys_proxies and allow_proxy_fallback:
+        st, data = _do(sys_proxies, min(timeout, 8.0))
+        if st != 0:
+            return st, data
+        return _do({}, timeout)
+
+    st, data = _do({}, timeout)
+    if st == 0 and allow_proxy_fallback and sys_proxies:
+        st2, data2 = _do(sys_proxies, min(timeout, 8.0))
+        if st2 != 0:
+            return st2, data2
+    return st, data
 
 
 def _http_post_json_direct(
     url: str,
     payload: dict[str, Any],
     api_key: str = "",
-    timeout: float = 6.0,
+    timeout: float = 8.0,
+    *,
+    allow_proxy_fallback: bool = True,
 ) -> tuple[int, Any]:
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
@@ -121,16 +151,27 @@ def _http_post_json_direct(
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(body) if body.strip() else {}
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
-    except Exception as exc:
-        return 0, f"{type(exc).__name__}: {exc}"
+
+    def _do(proxies: dict[str, str], to: float) -> tuple[int, Any]:
+        req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+        try:
+            with opener.open(req, timeout=to) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(body) if body.strip() else {}
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
+        except Exception as exc:
+            return 0, f"{type(exc).__name__}: {exc}"
+
+    st, data = _do({}, timeout)
+    if st == 0 and allow_proxy_fallback and not _is_loopback_url(url):
+        sys_proxies = urllib.request.getproxies() or {}
+        if sys_proxies:
+            st2, data2 = _do(sys_proxies, min(timeout, 8.0))
+            if st2 != 0:
+                return st2, data2
+    return st, data
 
 
 def _parse_vram_used_from_text(vram_text: str) -> Optional[float]:
@@ -307,6 +348,10 @@ class OpsController:
         self._force_account_refresh = False
         self._last_pushed_balance_keys: dict[str, tuple[Any, Any]] = {}
         self._pending_oauth: dict[str, Any] = {}
+        self._gw_fail_streak: int = 0
+        self._gw_last_slots_ts: float = 0.0
+        self._gw_slots_cache: dict[str, list[dict[str, Any]]] = {}
+        self._gw_prefer_proxy_until: float = 0.0
         self._watchdog_cache: dict[str, Any] = {
             "installed": False,
             "summary": "检测中...",
@@ -401,26 +446,54 @@ class OpsController:
             return
 
         api_key = str(cfg.get("api_key") or "")
-        st, data = _http_get_json_direct(f"{gw_url}/_gateway/status", api_key=api_key, timeout=6.0)
-        slots_by_node: dict[str, list[dict[str, Any]]] = {}
+        now_m = time.monotonic()
+        prefer_proxy = now_m < self._gw_prefer_proxy_until
+        t0 = time.monotonic()
+        st, data = _http_get_json_direct(
+            f"{gw_url}/_gateway/status",
+            api_key=api_key,
+            timeout=10.0,
+            allow_proxy_fallback=True,
+            prefer_proxy=prefer_proxy,
+        )
+        elapsed_s = time.monotonic() - t0
+        # If direct route was slow/flaky (>5s) and system proxy exists, prefer proxy for 60s
+        if st == 200 and not prefer_proxy and elapsed_s > 5.0 and not _is_loopback_url(gw_url):
+            if urllib.request.getproxies():
+                self._gw_prefer_proxy_until = time.monotonic() + 60.0
+
         if st == 200 and isinstance(data, dict):
-            st_s, sdata = _http_get_json_direct(f"{gw_url}/slots", api_key=api_key, timeout=6.0)
-            if st_s == 200 and isinstance(sdata, list):
-                for item in sdata:
-                    if isinstance(item, dict):
-                        nid = str(item.get("node") or item.get("node_id") or "")
-                        slist = item.get("slots") or []
-                        if nid and isinstance(slist, list):
-                            slots_by_node[nid] = [
-                                {
-                                    "id": s.get("id"),
-                                    "busy": bool(s.get("is_processing")),
-                                    "n_ctx": s.get("n_ctx", 0),
-                                    "id_task": s.get("id_task"),
-                                }
-                                for s in slist
-                                if isinstance(s, dict)
-                            ]
+            self._gw_fail_streak = 0
+            # Throttle /slots detail fetches to once every 15s (primary slot counts already come from /_gateway/status)
+            slots_by_node = copy.deepcopy(self._gw_slots_cache)
+            if (time.monotonic() - self._gw_last_slots_ts) >= 15.0 or not self._gw_slots_cache:
+                st_s, sdata = _http_get_json_direct(
+                    f"{gw_url}/slots",
+                    api_key=api_key,
+                    timeout=8.0,
+                    allow_proxy_fallback=True,
+                    prefer_proxy=(time.monotonic() < self._gw_prefer_proxy_until),
+                )
+                if st_s == 200 and isinstance(sdata, list):
+                    fresh_slots: dict[str, list[dict[str, Any]]] = {}
+                    for item in sdata:
+                        if isinstance(item, dict):
+                            nid = str(item.get("node") or item.get("node_id") or "")
+                            slist = item.get("slots") or []
+                            if nid and isinstance(slist, list):
+                                fresh_slots[nid] = [
+                                    {
+                                        "id": s.get("id"),
+                                        "busy": bool(s.get("is_processing")),
+                                        "n_ctx": s.get("n_ctx", 0),
+                                        "id_task": s.get("id_task"),
+                                    }
+                                    for s in slist
+                                    if isinstance(s, dict)
+                                ]
+                    slots_by_node = fresh_slots
+                    self._gw_slots_cache = fresh_slots
+                    self._gw_last_slots_ts = time.monotonic()
             snap = {
                 "ok": True,
                 "gateway_enabled": True,
@@ -438,9 +511,23 @@ class OpsController:
                 "nodes": data.get("nodes") or [],
                 "slots_by_node": slots_by_node,
                 "error": "",
+                "degraded_warning": "",
                 "updated_at": _now_iso(),
             }
+            with self._lock:
+                self._gateway_cache = snap
         else:
+            self._gw_fail_streak += 1
+            if not _is_loopback_url(gw_url) and urllib.request.getproxies():
+                self._gw_prefer_proxy_until = time.monotonic() + 60.0
+            with self._lock:
+                prev = copy.deepcopy(self._gateway_cache)
+            # Debounce transient network jitter: keep last healthy snapshot for first 2 failures
+            if self._gw_fail_streak < 3 and prev.get("ok") and prev.get("url") == gw_url:
+                prev["degraded_warning"] = f"网络波动重试中 ({self._gw_fail_streak}/2)"
+                with self._lock:
+                    self._gateway_cache = prev
+                return
             snap = {
                 "ok": False,
                 "gateway_enabled": True,
@@ -458,10 +545,11 @@ class OpsController:
                 "nodes": [],
                 "slots_by_node": {},
                 "error": f"HTTP {st}: {str(data)[:160]}",
+                "degraded_warning": "",
                 "updated_at": _now_iso(),
             }
-        with self._lock:
-            self._gateway_cache = snap
+            with self._lock:
+                self._gateway_cache = snap
 
     def _push_local_account_balance(
         self,
@@ -573,7 +661,7 @@ class OpsController:
                 self._poll_gateway_once()
             except Exception:
                 pass
-            self._stop_event.wait(3.0)
+            self._stop_event.wait(4.0)
 
     def _colab_poll_loop(self) -> None:
         while not self._stop_event.is_set():

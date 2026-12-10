@@ -559,6 +559,7 @@
       : `${healthy}/${totalN}`;
 
     const pill = document.getElementById("cluster-pill");
+    pill.title = gw.degraded_warning ? `网关状态提示: ${gw.degraded_warning}` : "";
     if (isStandalone) {
       if (healthy >= 1) {
         pill.className = "cluster-pill pill-ok";
@@ -570,6 +571,7 @@
     } else if (!gw.ok) {
       pill.className = "cluster-pill pill-err";
       pill.textContent = "● 网关连接异常";
+      pill.title = gw.error || "连续 3 次探活失败";
     } else if (healthy >= 2) {
       pill.className = "cluster-pill pill-ok";
       pill.textContent = `● 多节点集群在线 (${healthy} 台 · 空闲 ${gw.free_slots}/${gw.total_slots} 槽)`;
@@ -791,18 +793,18 @@
       btnProvStop.style.display = "none";
       if (fIsDep) {
         btnProvStart.disabled = true;
-        btnProvStart.className = "btn btn-deploying";
-        btnProvStart.textContent = fDpPct != null ? `⏳ 自动部署中 (${fDpPct}%)` : "⏳ 自动部署中...";
+        btnProvStart.className = "btn btn-deploying btn-xs";
+        btnProvStart.textContent = fDpPct != null ? `⏳ 部署中 (${fDpPct}%)` : "⏳ 部署中...";
         btnProvStart.title = focused?.deploy?.progress?.title || "实例已分配，正在部署模型";
       } else if (fHasSess) {
         btnProvStart.disabled = true;
-        btnProvStart.className = "btn btn-online-done";
-        btnProvStart.textContent = "✓ 已有在线实例";
-        btnProvStart.title = "当前账号已持有在线 GPU 实例，无需重复抢占；如需换机请使用「收工停旧抢新」";
+        btnProvStart.className = "btn btn-online-done btn-xs";
+        btnProvStart.textContent = "✓ 已有实例";
+        btnProvStart.title = "当前账号已持有在线 GPU 实例，无需重复抢占；如需换机请使用「停旧抢新」";
       } else {
         btnProvStart.disabled = !focused;
-        btnProvStart.className = "btn btn-primary";
-        btnProvStart.textContent = "▶ 启动全自动抢占";
+        btnProvStart.className = "btn btn-primary btn-xs";
+        btnProvStart.textContent = "▶ 启动抢占";
         btnProvStart.title = "为当前聚焦账号启动抢占 → 自动部署 → 自动保活全流水线";
       }
     }
@@ -811,26 +813,26 @@
     if (btnDeployNow) {
       if (fIsDep) {
         btnDeployNow.disabled = true;
-        btnDeployNow.className = "btn btn-deploying";
-        btnDeployNow.textContent = fDpPct != null ? `⏳ 部署中 (${fDpPct}%)` : "⏳ 正在部署...";
+        btnDeployNow.className = "btn btn-deploying btn-xs";
+        btnDeployNow.textContent = fDpPct != null ? `⏳ 部署中 (${fDpPct}%)` : "⏳ 部署中...";
         btnDeployNow.dataset.confirm = "";
         btnDeployNow.title = focused?.deploy?.progress?.detail || "模型部署进行中";
       } else if (!fHasSess) {
         btnDeployNow.disabled = true;
-        btnDeployNow.className = "btn btn-secondary";
-        btnDeployNow.textContent = isStandalone ? "一键单机部署" : "一键部署并入池";
+        btnDeployNow.className = "btn btn-secondary btn-xs";
+        btnDeployNow.textContent = isStandalone ? "单机部署" : "部署入池";
         btnDeployNow.dataset.confirm = "";
         btnDeployNow.title = "当前账号暂无在线 GPU 实例，请先启动抢占";
       } else if (fNeedsDeploy) {
         btnDeployNow.disabled = false;
-        btnDeployNow.className = "btn btn-primary";
-        btnDeployNow.textContent = isStandalone ? "🚀 一键单机部署" : "🚀 一键部署并入池";
+        btnDeployNow.className = "btn btn-primary btn-xs";
+        btnDeployNow.textContent = isStandalone ? "🚀 单机部署" : "🚀 部署入池";
         btnDeployNow.dataset.confirm = "";
         btnDeployNow.title = "在当前在线实例上部署模型并接入公网入口";
       } else {
         btnDeployNow.disabled = false;
-        btnDeployNow.className = "btn btn-secondary";
-        btnDeployNow.textContent = "↻ 重新部署模型";
+        btnDeployNow.className = "btn btn-secondary btn-xs";
+        btnDeployNow.textContent = "↻ 重部署";
         btnDeployNow.dataset.confirm = "当前聚焦账号的模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）";
         btnDeployNow.title = "重新拉起模型服务与反向隧道（会短暂重启模型）";
       }
@@ -839,12 +841,12 @@
     const btnNightly = document.getElementById("btn-nightly");
     if (btnNightly) {
       btnNightly.disabled = Boolean(!focused || !fHasSess || fIsDep);
-      btnNightly.title = !fHasSess ? "当前无在线旧实例，直接点「启动全自动抢占」即可" : (fIsDep ? "部署进行中，暂不可停旧抢新" : "释放当前旧实例并立即抢占新实例");
+      btnNightly.title = !fHasSess ? "当前无在线旧实例，直接点「启动抢占」即可" : (fIsDep ? "部署进行中，暂不可停旧抢新" : "释放当前旧实例并立即抢占新实例");
     }
     const btnKaStart = document.getElementById("btn-ka-start");
     if (btnKaStart) {
       btnKaStart.disabled = Boolean(!focused || !fHasSess || fIsDep || fKaRun);
-      btnKaStart.textContent = fKaRun ? "✓ 保活运行中" : "启动保活";
+      btnKaStart.textContent = fKaRun ? "✓ 保活中" : "启动保活";
       btnKaStart.title = fKaRun ? "该账号保活守护已在运行中" : (!fHasSess ? "暂无在线实例，部署后会自动启动保活" : (fIsDep ? "部署完成后将自动启动保活" : "启动该账号的持久化保活与守护"));
     }
     const btnKaStop = document.getElementById("btn-ka-stop");
@@ -861,6 +863,12 @@
     if (btnStopInst) {
       btnStopInst.disabled = Boolean(!focused || !fHasSess || fIsDep);
       btnStopInst.title = !fHasSess ? "当前无在线 GPU 实例" : (fIsDep ? "部署进行中，请稍候" : "立即销毁并释放该账号的 Colab GPU 实例");
+    }
+
+    // Overview Nodes (Quick Drawer Tab)
+    const nodesTabCnt = document.getElementById("ov-nodes-tab-cnt");
+    if (nodesTabCnt) {
+      nodesTabCnt.textContent = String((gw.nodes || []).length);
     }
 
     // Overview Nodes
@@ -1122,35 +1130,38 @@
 
         const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
         const isFocused = aid === state.focusedAccountId;
+        const compactMeta = [
+          Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length ? acct.eligible_gpus.slice(0, 3).join("/") : "",
+          a.gpus ? `策略:${a.gpus}` : "",
+          a.proxy ? `代理:${a.proxy}` : "",
+          kaTxt,
+        ].filter(Boolean);
         return `
           <div class="acct-card ${isFocused ? "focused" : ""}" data-select-acct-card="${escHtml(aid)}">
             <div class="acct-card-top">
               <div class="acct-id-wrap">
-                ${isFocused ? `<span class="acct-focus-tag">● 聚焦</span>` : ""}
+                ${isFocused ? `<span class="acct-focus-dot" title="当前聚焦账号"></span>` : ""}
                 <span class="acct-email" title="${revealed ? escHtml(a.email) : "已脱敏显示"}">${escHtml(shownEmail)}</span>
                 ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
-                <button type="button" class="btn btn-ghost btn-xs" data-toggle-node-acct="${escHtml(revKey)}">${revealed ? "隐藏" : "显示"}</button>
+                <button type="button" class="btn btn-ghost btn-xxs" data-toggle-node-acct="${escHtml(revKey)}">${revealed ? "隐" : "显"}</button>
               </div>
               <div class="node-top-pills">
                 ${cuPill}
                 ${statusBadge}
               </div>
             </div>
-            <div class="acct-meta-row">
-              ${gpusElig}
-              <span class="rt-tag">${escHtml(gpuPolicy)}</span>
-              <span class="rt-tag">${escHtml(proxyPolicy)}</span>
-              <span class="rt-tag ${kaInfo.running ? "accent" : ""}">${escHtml(kaTxt)}</span>
-            </div>
             ${detailBlockHtml}
-            <div class="acct-actions">
-              ${btnSlot1}
-              ${btnSlot2}
-              ${btnSlot3}
-              <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">📋 跨设备令牌</button>
-              <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}">⚙ 策略</button>
-              <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}" data-acct-log-src="${escHtml(recLogTab)}">日志</button>
-              <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}">移除</button>
+            <div class="acct-foot-row">
+              <div class="acct-actions">
+                ${btnSlot1}
+                ${btnSlot2}
+                ${btnSlot3}
+                <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">📋 令牌</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}" title="${escHtml(compactMeta.join(" · "))}">⚙ 策略</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}" data-acct-log-src="${escHtml(recLogTab)}">日志</button>
+                <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}">移除</button>
+              </div>
+              <span class="acct-ka-mini ${kaInfo.running ? "on" : ""}" title="${escHtml(compactMeta.join(" · "))}">${escHtml(kaInfo.running ? `保活 PID ${kaInfo.pid}` : (kaInfo.manual_stopped ? "已停保活" : "未保活"))}</span>
             </div>
           </div>
         `;
@@ -1383,6 +1394,34 @@
   });
 
   document.getElementById("btn-refresh").addEventListener("click", () => executeAction("refresh"));
+
+  // Overview right-pane drawer tabs (Live Logs | Quick Online Nodes)
+  document.querySelectorAll("[data-ov-drawer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.ovDrawer;
+      document.querySelectorAll("[data-ov-drawer]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      document.getElementById("ov-drawer-logs-pane")?.classList.toggle("active", target === "logs");
+      document.getElementById("ov-drawer-nodes-pane")?.classList.toggle("active", target === "nodes");
+      const logTools = document.getElementById("ov-drawer-logs-tools");
+      const nodeTools = document.getElementById("ov-drawer-nodes-tools");
+      if (logTools) logTools.style.display = target === "logs" ? "flex" : "none";
+      if (nodeTools) nodeTools.style.display = target === "nodes" ? "flex" : "none";
+    });
+  });
+
+  // Config page sub-tabs (Compute/KV Tuning | Gateway/System)
+  document.querySelectorAll("[data-cfg-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.cfgTab;
+      document.querySelectorAll("[data-cfg-tab]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      document.getElementById("cfg-pane-compute")?.classList.toggle("active", target === "compute");
+      document.getElementById("cfg-pane-network")?.classList.toggle("active", target === "network");
+    });
+  });
 
   // Overview log tabs
   document.querySelectorAll("[data-ov-log]").forEach((btn) => {

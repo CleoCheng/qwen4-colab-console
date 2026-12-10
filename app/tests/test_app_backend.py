@@ -605,3 +605,67 @@ def test_deploy_progress_parsing_and_stage_separation(tmp_path: Path, monkeypatc
     assert res["ok"] is True
     assert res["skipped"] == 1
     assert called == [(m2["id"], "provision_start")]
+
+
+def test_gateway_poll_debounce_and_slots_throttle(tmp_path: Path, monkeypatch):
+    """Transient gateway jitter (1-2 failures) must preserve last healthy snapshot without
+    flashing red or wiping nodes; 3 consecutive failures mark unreachable; /slots is throttled."""
+    from app import backend as b
+
+    ctl = b.OpsController(start_pollers=False, accounts_root=tmp_path / "accts")
+    monkeypatch.setattr(b.ka, "load_config", lambda: {"gateway_enabled": True, "api_key": "sk-test"})
+    monkeypatch.setattr(b.pv, "_sg_fixed_url", lambda _cfg: "https://gateway.example.com/qwen")
+    monkeypatch.setattr(b.urllib.request, "getproxies", lambda: {})
+
+    calls: list[str] = []
+    mode = {"ok": True}
+
+    def fake_get(url, api_key="", timeout=10.0, **_kw):
+        calls.append(url)
+        if url.endswith("/_gateway/status"):
+            if mode["ok"]:
+                return 200, {
+                    "status": "ok",
+                    "uptime_s": 100,
+                    "healthy_nodes": 2,
+                    "total_discovered_nodes": 2,
+                    "nodes": [{"id": "127.0.0.1:18080", "healthy": True, "slots_busy": 0, "slots_total": 3}],
+                }
+            return 0, "TimeoutError: timed out"
+        if url.endswith("/slots"):
+            return 200, [{"node": "127.0.0.1:18080", "slots": [{"id": 0, "is_processing": False, "n_ctx": 262144}]}]
+        return 404, "not found"
+
+    monkeypatch.setattr(b, "_http_get_json_direct", fake_get)
+
+    # 1. Initial healthy poll fetches /status and /slots
+    ctl._poll_gateway_once()
+    assert ctl._gateway_cache["ok"] is True
+    assert ctl._gateway_cache["healthy_nodes"] == 2
+    assert sum(1 for u in calls if u.endswith("/slots")) == 1
+
+    # 2. Second healthy poll immediately after throttles /slots (no redundant call)
+    ctl._poll_gateway_once()
+    assert sum(1 for u in calls if u.endswith("/slots")) == 1
+
+    # 3. Transient failure #1 and #2 keep previous healthy nodes intact!
+    mode["ok"] = False
+    ctl._poll_gateway_once()
+    assert ctl._gateway_cache["ok"] is True
+    assert ctl._gateway_cache["healthy_nodes"] == 2
+    assert "重试中" in ctl._gateway_cache.get("degraded_warning", "")
+
+    ctl._poll_gateway_once()
+    assert ctl._gateway_cache["ok"] is True
+    assert ctl._gateway_cache["healthy_nodes"] == 2
+
+    # 4. Consecutive failure #3 transitions cleanly to unreachable
+    ctl._poll_gateway_once()
+    assert ctl._gateway_cache["ok"] is False
+    assert ctl._gateway_cache["status"] == "unreachable"
+
+    # 5. Recovery resets fail streak
+    mode["ok"] = True
+    ctl._poll_gateway_once()
+    assert ctl._gateway_cache["ok"] is True
+    assert ctl._gw_fail_streak == 0
