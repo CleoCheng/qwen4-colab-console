@@ -376,6 +376,7 @@ _HW_META_KEYS = (
     "gpu_util_pct",
     "cpu_model",
     "cpu_cores",
+    "cpu_util_pct",
     "ram_total_gib",
     "ram_used_gib",
     "disk_total_gib",

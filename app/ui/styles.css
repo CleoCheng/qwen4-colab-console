@@ -923,33 +923,101 @@ html, body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  background: rgba(7, 12, 23, 0.55);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 9px 11px;
 }
 
-.hw-item {
+.hw-meter {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 5px;
   min-width: 0;
+  background: rgba(7, 12, 23, 0.58);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
 }
 
-.hw-label {
-  font-size: 10.5px;
-  color: var(--text-dim);
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
+.hw-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
-.hw-val {
+.hw-meter-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.hw-icon {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+
+.hw-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.hw-meter-pct {
   font-family: var(--font-mono);
-  font-size: 11.8px;
-  color: var(--text-main);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.hw-meter-pct.bar-ok { color: #6ee7b7; }
+.hw-meter-pct.bar-warn { color: #fcd34d; }
+.hw-meter-pct.bar-crit { color: #fca5a5; }
+.hw-meter-pct.bar-dim { color: var(--text-dim); }
+
+.hw-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  overflow: hidden;
+}
+
+.hw-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+.hw-bar-fill.bar-ok { background: linear-gradient(90deg, #10b981, #38bdf8); }
+.hw-bar-fill.bar-warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.hw-bar-fill.bar-crit { background: linear-gradient(90deg, #f97316, #ef4444); }
+.hw-bar-fill.bar-dim { background: rgba(148, 163, 184, 0.25); }
+
+.hw-meter-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 10.8px;
+}
+
+.hw-meter-sub {
+  color: var(--text-dim);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.hw-meter-val {
+  color: var(--text-main);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rt-tags {

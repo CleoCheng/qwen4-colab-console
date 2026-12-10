@@ -298,42 +298,73 @@
       : "";
     const labelTxt = rt.label ? `<span>${escHtml(rt.label)}</span>` : "";
 
-    // Hardware specs formatting
+    // Hardware metrics with crisp SVG icons & color-coded usage progress bars
     const gpuName = hw.gpu_name || "待节点上报 GPU";
-    const vramStr = hw.vram_total_gib
-      ? (hw.vram_used_gib != null ? `${hw.vram_used_gib} / ${hw.vram_total_gib} GiB` : `${hw.vram_total_gib} GiB`)
+    const shortGpu = gpuName.replace(/^NVIDIA\s+/i, "").replace(/\s+Server Edition$/i, "").trim();
+    const vramTot = Number(hw.vram_total_gib || 0);
+    const vramUsed = hw.vram_used_gib != null ? Number(hw.vram_used_gib) : null;
+    const vramPct = vramTot > 0 && vramUsed != null ? Math.min(100, Math.max(0, Math.round((vramUsed / vramTot) * 100))) : null;
+    const vramStr = vramTot > 0
+      ? (vramUsed != null ? `${vramUsed.toFixed(1)} / ${vramTot.toFixed(1)} GiB` : `${vramTot.toFixed(1)} GiB`)
       : "--";
+    const gpuCoreTxt = hw.gpu_util_pct != null ? `GPU ${Math.round(Number(hw.gpu_util_pct))}%` : "";
+
     const cpuModel = shortCpuName(hw.cpu_model);
-    const cpuStr = hw.cpu_cores
-      ? (cpuModel ? `${hw.cpu_cores} 核 · ${cpuModel}` : `${hw.cpu_cores} 核 CPU`)
+    const cpuSpec = hw.cpu_cores
+      ? (cpuModel ? `${hw.cpu_cores}核 · ${cpuModel}` : `${hw.cpu_cores} 核`)
       : (cpuModel || "--");
-    const ramStr = hw.ram_total_gib
-      ? (hw.ram_used_gib != null ? `${hw.ram_used_gib} / ${hw.ram_total_gib} GiB` : `${hw.ram_total_gib} GiB`)
-      : "--";
-    const diskStr = hw.disk_total_gib
-      ? `可用 ${hw.disk_free_gib ?? "--"} / ${hw.disk_total_gib} GiB`
+    const cpuPct = hw.cpu_util_pct != null && Number.isFinite(Number(hw.cpu_util_pct))
+      ? Math.min(100, Math.max(0, Math.round(Number(hw.cpu_util_pct))))
+      : null;
+
+    const ramTot = Number(hw.ram_total_gib || 0);
+    const ramUsed = hw.ram_used_gib != null ? Number(hw.ram_used_gib) : null;
+    const ramPct = ramTot > 0 && ramUsed != null ? Math.min(100, Math.max(0, Math.round((ramUsed / ramTot) * 100))) : null;
+    const ramStr = ramTot > 0
+      ? (ramUsed != null ? `${ramUsed.toFixed(1)} / ${ramTot.toFixed(1)} GiB` : `${ramTot.toFixed(1)} GiB`)
       : "--";
 
-    const hasHw = Boolean(hw.gpu_name || hw.vram_total_gib || hw.cpu_cores || hw.ram_total_gib);
+    const diskTot = Number(hw.disk_total_gib || 0);
+    const diskFree = hw.disk_free_gib != null ? Number(hw.disk_free_gib) : null;
+    const diskUsed = diskTot > 0 && diskFree != null ? Math.max(0, diskTot - diskFree) : null;
+    const diskPct = diskTot > 0 && diskUsed != null ? Math.min(100, Math.max(0, Math.round((diskUsed / diskTot) * 100))) : null;
+    const diskStr = diskTot > 0 && diskUsed != null
+      ? `${diskUsed.toFixed(1)} / ${diskTot.toFixed(1)} GiB`
+      : (diskTot > 0 ? `${diskTot.toFixed(1)} GiB` : "--");
+
+    const barLvl = (p) => (p == null ? "bar-dim" : p >= 88 ? "bar-crit" : p >= 70 ? "bar-warn" : "bar-ok");
+    const renderMeter = (iconSvg, title, subText, valText, pctVal, tooltip = "") => `
+      <div class="hw-meter" title="${escHtml(tooltip || `${title}: ${subText} (${valText})`)}">
+        <div class="hw-meter-head">
+          <span class="hw-meter-title">
+            <span class="hw-icon">${iconSvg}</span>
+            <span>${escHtml(title)}</span>
+          </span>
+          <span class="hw-meter-pct ${barLvl(pctVal)}">${pctVal != null ? `${pctVal}%` : "--"}</span>
+        </div>
+        <div class="hw-bar">
+          <div class="hw-bar-fill ${barLvl(pctVal)}" style="width:${pctVal != null ? pctVal : 0}%"></div>
+        </div>
+        <div class="hw-meter-foot">
+          <span class="hw-meter-sub" title="${escHtml(subText)}">${escHtml(subText)}</span>
+          <span class="hw-meter-val">${escHtml(valText)}</span>
+        </div>
+      </div>
+    `;
+
+    const icoGpu = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2.2"/><path d="M15 9.5h3M15 12h3M15 14.5h2"/></svg>`;
+    const icoCpu = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`;
+    const icoRam = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="7" width="18" height="10" rx="1.5"/><path d="M7 11v2M11 11v2M15 11v2M19 11v2M6 17v3M10 17v3M14 17v3M18 17v3"/></svg>`;
+    const icoDisk = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/><path d="M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>`;
+
+    const hasHw = Boolean(hw.gpu_name || hw.vram_total_gib || hw.cpu_cores || hw.ram_total_gib || hw.disk_total_gib);
     const hwGridHtml = hasHw
       ? `
         <div class="hw-grid">
-          <div class="hw-item">
-            <span class="hw-label">GPU 型号 &amp; 显存</span>
-            <span class="hw-val" title="${escHtml(gpuName)} (${escHtml(vramStr)})">${escHtml(gpuName)} · ${escHtml(vramStr)}</span>
-          </div>
-          <div class="hw-item">
-            <span class="hw-label">CPU 规格</span>
-            <span class="hw-val" title="${escHtml(cpuStr)}">${escHtml(cpuStr)}</span>
-          </div>
-          <div class="hw-item">
-            <span class="hw-label">系统内存 (RAM)</span>
-            <span class="hw-val">${escHtml(ramStr)}</span>
-          </div>
-          <div class="hw-item">
-            <span class="hw-label">磁盘空间 / 实例标识</span>
-            <span class="hw-val" title="${escHtml(hw.endpoint || diskStr)}">${escHtml(diskStr)}${hw.endpoint ? " · " + escHtml(hw.endpoint.slice(0, 18)) : ""}</span>
-          </div>
+          ${renderMeter(icoGpu, "显存 (VRAM)", shortGpu + (gpuCoreTxt ? ` · ${gpuCoreTxt}` : ""), vramStr, vramPct, `${gpuName} | 显存 ${vramStr}${gpuCoreTxt ? ` | 核心负载 ${gpuCoreTxt}` : ""}`)}
+          ${renderMeter(icoCpu, "CPU 占用", cpuSpec, cpuPct != null ? `负载 ${cpuPct}%` : "下次部署上报%", cpuPct, `CPU: ${cpuSpec}${cpuPct != null ? ` | 当前占用 ${cpuPct}%` : " (重部署新隧道后自动采集实时 CPU%)"}`)}
+          ${renderMeter(icoRam, "系统内存", ramTot > 0 ? `总计 ${ramTot.toFixed(0)} GiB` : "--", ramStr, ramPct, `系统内存已用 ${ramStr}`)}
+          ${renderMeter(icoDisk, "磁盘占用", diskFree != null ? `剩余 ${diskFree.toFixed(1)} GiB` : (hw.endpoint || "--"), diskStr, diskPct, `磁盘已用 ${diskStr}${diskFree != null ? ` | 剩余可用 ${diskFree.toFixed(1)} GiB` : ""}`)}
         </div>
       `
       : "";
@@ -374,12 +405,13 @@
     const keyDisplay = keyRevealed ? (rawKey || "未配置") : maskSecret(rawKey);
     const rawAcct = String(rt.account || acc.account || "").trim();
     const acctDisplay = rawAcct ? (acctRevealed ? rawAcct : maskAccount(rawAcct)) : "";
-    const ratePart = rateNum != null && rateNum > 0 ? ` · ${rateNum.toFixed(2)} CU/h` : "";
-    const etaPart = etaHours != null ? ` · 约 ${etaHours >= 48 ? `${(etaHours / 24).toFixed(1)}天` : `${etaHours.toFixed(0)}h`}` : "";
-    const agePart = balAge ? `<span class="cu-age">(${escHtml(balAge)}更新)</span>` : "";
-    const inlineCuHtml = hasBalance
-      ? `<span class="cu-inline ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">剩余 ${formatCu(balNum)} CU${escHtml(ratePart)}${escHtml(etaPart)}</span>${agePart}`
-      : "";
+    const ratePart = rateNum != null && rateNum > 0 ? `${rateNum.toFixed(2)} CU/h` : "";
+    const etaPart = etaHours != null ? `约 ${etaHours >= 48 ? `${(etaHours / 24).toFixed(1)}天` : `${etaHours.toFixed(0)}h`}` : "";
+    const metaParts = [ratePart, etaPart].filter(Boolean).join(" · ");
+    const agePart = balAge ? `<span class="cu-age">(${escHtml(balAge)})</span>` : "";
+    const inlineCuHtml = hasBalance && metaParts
+      ? `<span class="cu-inline ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">${escHtml(metaParts)}</span>${agePart}`
+      : (hasBalance ? agePart : "");
     const showDirect = Boolean(acc.direct_openai_url && acc.direct_openai_url !== acc.openai_base_url);
 
     let credsHtml = "";

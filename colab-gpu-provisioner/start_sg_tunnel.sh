@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SG_HOST="${SG_TUNNEL_HOST:-YOUR_VPS_IP}"
+SG_HOST="${SG_TUNNEL_HOST:-43.134.63.122}"
 SG_PORT="${SG_TUNNEL_PORT:-22}"
 SG_USER="${SG_TUNNEL_USER:-colabtun}"
 LOCAL_PORT="${QWEN4_PORT:-18080}"
@@ -119,6 +119,16 @@ try:
                 hw["cpu_model"] = ln.split(":", 1)[-1].strip()
                 break
     hw["cpu_cores"] = int(os.cpu_count() or hw.get("cpu_cores") or 0)
+    def _cpu_times():
+        parts = [int(x) for x in open("/proc/stat", encoding="utf-8").readline().split()[1:9]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        return sum(parts), idle
+    t1, i1 = _cpu_times()
+    time.sleep(0.25)
+    t2, i2 = _cpu_times()
+    dt_cpu = t2 - t1
+    if dt_cpu > 0:
+        hw["cpu_util_pct"] = round(max(0.0, min(100.0, (1.0 - (i2 - i1) / dt_cpu) * 100.0)), 1)
 except Exception:
     pass
 try:
