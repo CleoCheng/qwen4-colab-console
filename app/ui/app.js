@@ -405,12 +405,16 @@
     const keyDisplay = keyRevealed ? (rawKey || "未配置") : maskSecret(rawKey);
     const rawAcct = String(rt.account || acc.account || "").trim();
     const acctDisplay = rawAcct ? (acctRevealed ? rawAcct : maskAccount(rawAcct)) : "";
-    const ratePart = rateNum != null && rateNum > 0 ? `${rateNum.toFixed(2)} CU/h` : "";
-    const etaPart = etaHours != null ? `约 ${etaHours >= 48 ? `${(etaHours / 24).toFixed(1)}天` : `${etaHours.toFixed(0)}h`}` : "";
-    const metaParts = [ratePart, etaPart].filter(Boolean).join(" · ");
+    const rateHtmlPart = rateNum != null && rateNum > 0
+      ? `<span class="cu-rate-num">${rateNum.toFixed(2)}</span><span class="cu-rate-unit">CU/h</span>`
+      : "";
+    const etaHtmlPart = etaHours != null
+      ? `<span class="cu-eta">约 ${etaHours >= 48 ? `${(etaHours / 24).toFixed(1)}天` : `${etaHours.toFixed(0)}h`}</span>`
+      : "";
+    const metaHtmlParts = [rateHtmlPart, etaHtmlPart].filter(Boolean).join(`<span class="cu-sep">·</span>`);
     const agePart = balAge ? `<span class="cu-age">(${escHtml(balAge)})</span>` : "";
-    const inlineCuHtml = hasBalance && metaParts
-      ? `<span class="cu-inline ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">${escHtml(metaParts)}</span>${agePart}`
+    const inlineCuHtml = hasBalance && metaHtmlParts
+      ? `<span class="cu-inline ${cuLevel}" title="${escHtml(cuTooltipParts.join(" | "))}">${metaHtmlParts}</span>${agePart}`
       : (hasBalance ? agePart : "");
     const showDirect = Boolean(acc.direct_openai_url && acc.direct_openai_url !== acc.openai_base_url);
 
@@ -618,8 +622,10 @@
       const onlineSess = Number(acctSum.active_sessions || 0);
       kpiCb.textContent = `已绑 ${accounts.length} 个账号`;
       kpiCb.className = `kpi-value ${onlineSess > 0 ? "text-emerald" : "text-sky"}`;
-      const cuTxt = acctSum.total_balance_cu != null ? `合计 ${formatCu(acctSum.total_balance_cu)} CU` : "积分查询中";
-      kpiCbSub.textContent = `${onlineSess} 台实例在线 · ${cuTxt}`;
+      const cuHtml = acctSum.total_balance_cu != null
+        ? `合计 <span class="cu-sum-num">${escHtml(formatCu(acctSum.total_balance_cu))}</span><span class="cu-sum-unit">CU</span>`
+        : "积分查询中";
+      kpiCbSub.innerHTML = `${escHtml(`${onlineSess} 台实例在线 · `)}${cuHtml}`;
       if (acctEl) {
         const fullList = accounts.map((a) => {
           const em = state.privacyMode ? maskAccount(a.email) : a.email;
@@ -935,12 +941,14 @@
       if (!accounts.length) {
         sumEl.textContent = "尚未绑定账号";
       } else {
-        const bits = [`${accounts.length} 账号`];
-        if (summary.deploying > 0) bits.push(`${summary.deploying} 部署中`);
-        if (summary.provisioning > 0) bits.push(`${summary.provisioning} 抢占中`);
-        bits.push(`${summary.active_sessions || 0} 在线`);
-        if (summary.total_balance_cu != null) bits.push(`${formatCu(summary.total_balance_cu)} CU`);
-        sumEl.textContent = bits.join(" · ");
+        const bits = [escHtml(`${accounts.length} 账号`)];
+        if (summary.deploying > 0) bits.push(escHtml(`${summary.deploying} 部署中`));
+        if (summary.provisioning > 0) bits.push(escHtml(`${summary.provisioning} 抢占中`));
+        bits.push(escHtml(`${summary.active_sessions || 0} 在线`));
+        if (summary.total_balance_cu != null) {
+          bits.push(`<span class="cu-sum-wrap"><span class="cu-sum-num">${escHtml(formatCu(summary.total_balance_cu))}</span><span class="cu-sum-unit">CU</span></span>`);
+        }
+        sumEl.innerHTML = bits.join(`<span class="cu-sum-sep">·</span>`);
       }
     }
 
@@ -1038,7 +1046,9 @@
         const rateNum = acct.consumption_rate_hourly != null ? Number(acct.consumption_rate_hourly) : null;
         const cuLvl = !hasBal ? "" : balNum <= 0 ? "cu-zero" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "cu-ok";
         const rateTxt = rateNum && rateNum > 0 ? ` · ${rateNum.toFixed(2)} CU/h` : "";
-        const rateHtml = rateNum && rateNum > 0 ? `<span class="cu-rate">· ${rateNum.toFixed(1)}/h</span>` : "";
+        const rateHtml = rateNum && rateNum > 0
+          ? `<span class="cu-rate"><span class="cu-sep">·</span><span class="cu-rate-num">${rateNum.toFixed(1)}</span><span class="cu-rate-unit">/h</span></span>`
+          : "";
         const cuPill = hasBal
           ? `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>`
           : `<span class="rt-tag">积分查询中</span>`;
@@ -2108,7 +2118,11 @@
       .map(({ a, checked }, idx) => {
         const em = state.privacyMode ? maskAccount(a.email) : a.email;
         const bal = a.account?.balance_cu;
-        const balTxt = bal != null ? `${formatCu(bal)} CU` : "--";
+        const balNum = bal != null && Number.isFinite(Number(bal)) ? Number(bal) : null;
+        const balLvl = balNum == null ? "cu-zero" : balNum <= 0 ? "cu-zero" : balNum < 20 ? "cu-low" : balNum < 100 ? "cu-warn" : "";
+        const balHtml = balNum != null
+          ? `<strong class="cu-num">${escHtml(formatCu(balNum))}</strong><span class="cu-unit">CU</span>`
+          : `<span class="cu-unit">--</span>`;
         const orderPos = checked ? rollingModalOrder.indexOf(a.id) : -1;
         return `
           <div class="roll-acct-row ${checked ? "selected" : ""}">
@@ -2119,7 +2133,7 @@
               ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
             </label>
             <div class="roll-acct-right">
-              <span class="cu-inline ${bal != null && Number(bal) <= 0 ? "cu-zero" : ""}">${escHtml(balTxt)}</span>
+              <span class="cu-inline ${balLvl}">${balHtml}</span>
               ${checked ? `
                 <button type="button" class="btn btn-ghost btn-xxs" data-rm-move="${escHtml(a.id)}" data-rm-dir="-1" ${orderPos === 0 ? "disabled" : ""} title="上移顺位">↑</button>
                 <button type="button" class="btn btn-ghost btn-xxs" data-rm-move="${escHtml(a.id)}" data-rm-dir="1" ${orderPos === rollingModalOrder.length - 1 ? "disabled" : ""} title="下移顺位">↓</button>

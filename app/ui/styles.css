@@ -1542,84 +1542,175 @@ html, body {
   padding: 2px 9px;
   border-radius: 999px;
   white-space: nowrap;
-  background: rgba(250, 204, 21, 0.16);
-  border: 1px solid rgba(250, 204, 21, 0.56);
+  background: rgba(250, 204, 21, 0.11);
+  border: 1px solid rgba(250, 204, 21, 0.44);
   color: #fde047;
-  box-shadow: 0 0 10px rgba(250, 204, 21, 0.12);
+  box-shadow: 0 0 10px rgba(250, 204, 21, 0.1);
 }
 .cu-pill .cu-bolt {
   font-size: 11px;
   line-height: 1;
+  color: #f59e0b;
 }
 .cu-pill .cu-num {
-  font-size: 12.2px;
+  font-size: 12.4px;
   font-weight: 800;
   letter-spacing: 0.01em;
+  color: #fde047;
 }
 .cu-pill .cu-unit {
-  font-size: 10.5px;
-  font-weight: 600;
-  opacity: 0.9;
+  font-size: 10.2px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #38bdf8;
+  margin-left: 1px;
 }
 .cu-pill .cu-rate {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: rgba(254, 240, 138, 0.78);
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
   margin-left: 2px;
 }
+.cu-pill .cu-sep,
+.cu-inline .cu-sep {
+  color: rgba(148, 163, 184, 0.55);
+  font-weight: 500;
+  margin: 0 2px;
+}
+.cu-pill .cu-rate-num,
+.cu-inline .cu-rate-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: #fb923c;
+}
+.cu-pill .cu-rate-unit,
+.cu-inline .cu-rate-unit {
+  font-size: 9.8px;
+  font-weight: 600;
+  color: #94a3b8;
+  margin-left: 1px;
+}
+.cu-inline .cu-eta {
+  color: #6ee7b7;
+  font-weight: 600;
+}
 .cu-pill.cu-warn {
-  background: rgba(249, 115, 22, 0.18);
-  border-color: rgba(251, 146, 60, 0.58);
-  color: #fdba74;
+  background: rgba(249, 115, 22, 0.15);
+  border-color: rgba(251, 146, 60, 0.54);
   box-shadow: 0 0 10px rgba(249, 115, 22, 0.12);
 }
-.cu-pill.cu-warn .cu-rate {
-  color: rgba(253, 186, 116, 0.78);
+.cu-pill.cu-warn .cu-bolt {
+  color: #f97316;
+}
+.cu-pill.cu-warn .cu-num {
+  color: #fdba74;
+}
+.cu-pill.cu-warn .cu-unit {
+  color: #38bdf8;
 }
 .cu-pill.cu-low {
-  background: rgba(244, 63, 94, 0.2);
-  border-color: rgba(244, 63, 94, 0.58);
-  color: #fda4af;
+  background: rgba(244, 63, 94, 0.17);
+  border-color: rgba(244, 63, 94, 0.56);
   box-shadow: 0 0 10px rgba(244, 63, 94, 0.14);
 }
-.cu-pill.cu-low .cu-rate {
-  color: rgba(253, 164, 175, 0.78);
+.cu-pill.cu-low .cu-bolt {
+  color: #fb7185;
+}
+.cu-pill.cu-low .cu-num {
+  color: #fda4af;
+}
+.cu-pill.cu-low .cu-unit {
+  color: #7dd3fc;
 }
 .cu-pill.cu-zero {
-  background: rgba(148, 163, 184, 0.1);
+  background: rgba(148, 163, 184, 0.09);
   border-color: rgba(148, 163, 184, 0.28);
-  color: #94a3b8;
   box-shadow: none;
+}
+.cu-pill.cu-zero .cu-bolt {
+  color: #64748b;
 }
 .cu-pill.cu-zero .cu-num {
   font-weight: 600;
+  color: #cbd5e1;
+}
+.cu-pill.cu-zero .cu-unit {
+  color: #64748b;
 }
 
 .cu-inline {
-  display: inline-block;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
   margin-left: 6px;
   padding: 1px 6px;
   border-radius: 5px;
+  font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  background: rgba(250, 204, 21, 0.14);
-  border: 1px solid rgba(250, 204, 21, 0.42);
+  font-variant-numeric: tabular-nums;
+  background: rgba(250, 204, 21, 0.11);
+  border: 1px solid rgba(250, 204, 21, 0.36);
   color: #fde047;
 }
+.cu-inline .cu-num {
+  font-weight: 700;
+  color: #fde047;
+}
+.cu-inline .cu-unit {
+  font-size: 10px;
+  font-weight: 700;
+  color: #38bdf8;
+  margin-left: 2px;
+}
 .cu-inline.cu-warn {
-  background: rgba(249, 115, 22, 0.16);
+  background: rgba(249, 115, 22, 0.14);
   border-color: rgba(251, 146, 60, 0.45);
+}
+.cu-inline.cu-warn .cu-num {
   color: #fdba74;
 }
 .cu-inline.cu-low {
-  background: rgba(244, 63, 94, 0.16);
+  background: rgba(244, 63, 94, 0.15);
   border-color: rgba(244, 63, 94, 0.45);
+}
+.cu-inline.cu-low .cu-num {
   color: #fda4af;
 }
 .cu-inline.cu-zero {
-  background: rgba(148, 163, 184, 0.1);
+  background: rgba(148, 163, 184, 0.09);
   border-color: rgba(148, 163, 184, 0.28);
-  color: #94a3b8;
+}
+.cu-inline.cu-zero .cu-num {
+  color: #cbd5e1;
+  font-weight: 600;
+}
+.cu-inline.cu-zero .cu-unit {
+  color: #64748b;
+}
+
+.cu-sum-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+}
+.cu-sum-wrap .cu-sum-unit {
+  margin-left: 0;
+}
+.cu-sum-sep {
+  margin: 0 4px;
+  opacity: 0.65;
+}
+.cu-sum-num {
+  color: #fde047;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.cu-sum-unit {
+  color: #38bdf8;
+  font-weight: 700;
+  font-size: 0.92em;
+  margin-left: 3px;
 }
 
 .cu-age {
