@@ -254,6 +254,7 @@ def test_updater_semver_checksums_and_release_parsing() -> None:
         },
         repo="CleoCheng/qwen4-colab-console",
         current_version="1.0.0",
+        target_platform="win32",
     )
     assert rel["has_update"] is True
     assert rel["latest_version"] == "1.1.0"
