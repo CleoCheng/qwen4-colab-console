@@ -89,7 +89,7 @@ flowchart LR
 
 ---
 
-### 二、macOS 操作手册（Apple Silicon / Intel）
+### 二、macOS 操作手册（Apple Silicon M1–M4 / Intel）
 
 1. **安装前置依赖**：
    ```bash
@@ -99,50 +99,65 @@ flowchart LR
    # 验证可执行文件路径（控制台会自动探测 ~/.local/bin/colab 与 /opt/homebrew/bin/colab）
    which colab
    ```
-2. **方式 A：下载打包版（免配置 Python 环境）**：
+2. **方式 A：安装镜像 `.dmg`（推荐，支持 Apple Silicon 与 Intel 双架构）**：
+   - 前往 [Releases 最新版本](https://github.com/CleoCheng/qwen4-colab-console/releases/latest) 下载对应芯片的安装镜像：
+     - Apple Silicon (M1/M2/M3/M4)：`Qwen4Console-Setup-vX.Y.Z-macos-arm64.dmg`
+     - Intel Mac：`Qwen4Console-Setup-vX.Y.Z-macos-x86_64.dmg`
+   - 双击挂载 `.dmg`，将 **`Qwen4Console.app`** 拖入 **Applications（应用程序）**。
+   - 首次启动如遇未公证隔离提示，在终端执行一次：
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/Qwen4Console.app
+     ```
+3. **方式 B：便携压缩包（`.tar.gz`）或源码运行**：
    ```bash
-   # 前往 Releases 下载 Qwen4Console-vX.Y.Z-macos-arm64.tar.gz 后解压：
-   tar -xzf Qwen4Console-v*.tar.gz
-   # 解除 macOS 首次下载隔离属性（未公证二进制必需）
-   xattr -dr com.apple.quarantine Qwen4Console
-   # 双击 Qwen4Console/start_console.command，或在终端运行：
-   ./Qwen4Console/start_console.command
+   # 便携包：解压后同样包含 Qwen4Console.app 与 start_console.command
+   tar -xzf Qwen4Console-v*-macos-*.tar.gz
+   xattr -dr com.apple.quarantine Qwen4Console.app
+   open Qwen4Console.app
    ```
-3. **方式 B：从源码运行（Intel Mac 或开发者推荐）**：
-   ```bash
-   git clone https://github.com/CleoCheng/qwen4-colab-console.git
-   cd qwen4-colab-console
-   python3 -m venv .venv && source .venv/bin/activate
-   pip install -r requirements.txt
-   python3 app/desktop_app.py
-   ```
-4. **数据与守护机制**：
-   - 打包版个人数据独立存放在 `~/Library/Application Support/Qwen4Console`（覆盖更新程序目录不会丢失数据）；
-   - 启动保活后自动注册 macOS `LaunchAgent`（`~/Library/LaunchAgents/com.qwen4console.watchdog.plist`），每 2 分钟及登录后自动巡检；如需卸载守护可执行 `python3 keepalive/colab_keepalive.py uninstall-watchdog`。
+4. **应用内一键升级与数据守护**：
+   - 个人数据独立存放在 `~/Library/Application Support/Qwen4Console`（升级绝不丢失数据）；
+   - 点击控制台右上角 **「检查更新 → 立即下载并自动升级」**，自动校验 `SHA256SUMS.txt` 并原子替换 `.app` 重启（如当前目录无写权限则自动下载并挂载 `.dmg`）；
+   - 启动保活后自动注册 macOS `LaunchAgent`（`~/Library/LaunchAgents/com.qwen4console.watchdog.plist`），每 2 分钟及登录后自动巡检。
 
 ---
 
-### 三、Linux 操作手册（Ubuntu / Debian / CentOS / 无桌面服务器）
+### 三、Linux 操作手册（Ubuntu / Debian / CentOS / Rocky / Fedora / 无桌面服务器）
 
-#### 1. 桌面端 Linux（有 GNOME / KDE / X11 / Wayland）
+> 同时提供 **`x86_64 (amd64)`** 与 **`ARM64 (aarch64)`** 双架构安装包（`.deb` / `.rpm` / 免 sudo `.tar.gz`）。
+
+#### 1. 原生系统安装包（推荐桌面端 & 服务器通用）
 
 ```bash
 # 1) 安装前置依赖
 pipx install google-colab-cli   # 或 python3 -m venv ~/.venv-colab && ~/.venv-colab/bin/pip install google-colab-cli
 
-# 2) 下载并解压 Releases 中的 Qwen4Console-vX.Y.Z-linux-x86_64.tar.gz
-tar -xzf Qwen4Console-v*.tar.gz
-cd Qwen4Console
-./start_console.sh
-```
-> 有 Chrome / Chromium / Edge 时会自动以独立 `--app` 桌面窗口打开，否则自动使用系统默认浏览器打开 `http://127.0.0.1:<port>/`。
+# 2a) Ubuntu / Debian (.deb 安装包，自动创建桌面快捷方式与 qwen4-console 命令)
+sudo apt install -y ./Qwen4Console-Setup-vX.Y.Z-linux-amd64.deb      # ARM64 替换为 arm64.deb
+qwen4-console
 
-#### 2. 无桌面 Linux 服务器（Headless VPS，24×7 无人值守）
+# 2b) CentOS / Rocky / Fedora / RHEL (.rpm 安装包)
+sudo dnf install -y ./Qwen4Console-Setup-vX.Y.Z-linux-x86_64.rpm     # ARM64 替换为 aarch64.rpm
+qwen4-console
+```
+
+#### 2. 免 root 用户级安装（支持应用内一键自动升级）
+
+```bash
+tar -xzf Qwen4Console-vX.Y.Z-linux-x86_64.tar.gz   # ARM64 替换为 arm64.tar.gz
+cd Qwen4Console
+./install.sh          # 安装到 ~/.local/opt/Qwen4Console 与 ~/.local/bin/qwen4-console（无需 sudo）
+qwen4-console
+```
+> - 有桌面环境时自动以 Chrome / Chromium / Edge `--app` 窗口打开，无桌面环境自动切换 `--web --no-browser` 模式。
+> - 通过 `install.sh` 安装在用户目录时，支持控制台内点击 **「检查更新 → 立即下载并自动升级」** 自动校验并原子替换重启；通过 `.deb`/`.rpm` 安装在 `/opt/qwen4-console` 时，应用内检查更新会自动下载校验对应 `.deb`/`.rpm` 并给出升级命令。
+
+#### 3. 无桌面 Linux 服务器（Headless VPS，24×7 无人值守）
 
 - **方式 A：Web 控制台 + SSH 端口转发访问**：
   ```bash
   # 在服务器上启动无浏览器 Web 控制台（固定监听本机回环 127.0.0.1:18899）
-  nohup ./Qwen4Console --web --no-browser --port 18899 > console.log 2>&1 &
+  nohup qwen4-console --web --no-browser --port 18899 > console.log 2>&1 &
   # 在本地电脑通过 SSH 隧道安全打开控制台 UI：
   ssh -L 18899:127.0.0.1:18899 user@your-linux-server
   # 随后本地浏览器访问 http://127.0.0.1:18899/ 即可像桌面端一样操作多账号与滚动抢占！
@@ -152,7 +167,7 @@ cd Qwen4Console
   - `linux_ensure_provision.sh`：配合 `*/3 * * * *` cron 自动检测掉线并重抢；
   - `linux_report_balance.py`：配合 `* * * * *` cron 实时向网关上报账号剩余积分。
 - **数据与守护机制**：
-  - 打包版个人数据保存在 `~/.local/share/Qwen4Console`（支持 `XDG_DATA_HOME` 或 `QWEN4_DATA_DIR` 覆盖）；
+  - 个人数据统一保存在 `~/.local/share/Qwen4Console`（支持 `XDG_DATA_HOME` 或 `QWEN4_DATA_DIR` 覆盖，升级绝不覆盖数据）；
   - 启动保活后自动向当前用户 `crontab` 注册每 2 分钟巡检条目（`# Qwen4ColabKeepaliveWatchdog`），可通过 `crontab -l` 查看。
 
 ---

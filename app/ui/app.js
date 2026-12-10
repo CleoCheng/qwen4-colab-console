@@ -1835,29 +1835,33 @@
         relLink.href = res.html_url;
         relLink.style.display = "inline-flex";
       }
+      const platStr = res.platform_label ? ` · ${res.platform_label}` : "";
+      const chosenAsset = res.preferred_asset || res.installer_asset || res.portable_asset;
       if (res.has_update) {
-        titleEl.textContent = `发现新版本 v${res.latest_version}`;
-        sumEl.textContent = `当前版本 v${res.current_version} → 最新版本 v${res.latest_version}（仓库 ${res.repo}）。安装升级将保留你的全部配置、密钥与日志。`;
+        titleEl.textContent = `发现新版本 v${res.latest_version}${platStr}`;
+        const assetTip = chosenAsset ? `匹配安装包：${chosenAsset.name}。` : "";
+        sumEl.textContent = `当前版本 v${res.current_version} → 最新版本 v${res.latest_version}（仓库 ${res.repo}）。${assetTip}升级将保留你的全部账号、配置、密钥与日志。`;
         if (res.release_notes) {
           notesEl.textContent = res.release_notes;
           notesEl.style.display = "block";
         }
-        if (res.installer_asset || res.portable_asset) {
-          const asset = res.installer_asset || res.portable_asset;
-          const mb = asset.size ? ` (${(asset.size / 1048576).toFixed(1)} MB)` : "";
-          instBtn.textContent = res.is_frozen ? `立即下载并静默升级${mb}` : `下载安装包${mb}`;
+        if (chosenAsset) {
+          const mb = chosenAsset.size ? ` (${(chosenAsset.size / 1048576).toFixed(1)} MB)` : "";
+          instBtn.textContent = res.can_auto_upgrade
+            ? `立即下载并自动升级${mb}`
+            : `下载 ${res.platform_label || "本机"} 安装包${mb}`;
           instBtn.disabled = false;
           instBtn.style.display = "inline-flex";
         }
       } else {
-        titleEl.textContent = `当前已是最新版本 (v${res.current_version})`;
+        titleEl.textContent = `当前已是最新版本 (v${res.current_version}${platStr})`;
         sumEl.textContent = `仓库 ${res.repo} 最新发版为 v${res.latest_version}，无需升级。`;
         if (res.release_notes) {
           notesEl.textContent = res.release_notes;
           notesEl.style.display = "block";
         }
-        if (res.installer_asset) {
-          instBtn.textContent = "重新下载当前版安装包";
+        if (chosenAsset) {
+          instBtn.textContent = `重新下载当前版 (${chosenAsset.name})`;
           instBtn.disabled = false;
           instBtn.style.display = "inline-flex";
         }

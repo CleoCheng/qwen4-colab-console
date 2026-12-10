@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.2.0); leave empty to read app/version.py"
+        description: "Release tag (e.g. v1.2.2); leave empty to read app/version.py"
         required: false
         default: ""
 
@@ -87,21 +87,29 @@ jobs:
             choco install innosetup --no-progress -y
           }
 
-      - name: Build Windows Installer & Portable ZIP
+      - name: Build Windows Installer (.exe) & Portable ZIP
         shell: pwsh
         run: .\packaging\build_windows.ps1 -Version "${{ needs.test-and-audit.outputs.version }}"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows
+          name: release-windows-x64
           path: |
             dist/release/*.exe
             dist/release/*.zip
 
   build-macos:
     needs: test-and-audit
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -115,21 +123,31 @@ jobs:
           python3 -m pip install --upgrade pip pytest pyinstaller
           python3 -m pip install "pywebview>=5.0" || echo "pywebview optional on macOS; Chrome/Safari fallback active"
 
-      - name: Verify tests on macOS
+      - name: Verify tests on macOS (${{ matrix.arch }})
         run: pytest -v dreammeet-gateway/tests/test_gateway.py app/tests/test_app_backend.py
 
-      - name: Build macOS release archive
+      - name: Build macOS Installer (.dmg) & Upgrade Archive (.tar.gz)
         run: bash packaging/build_unix.sh "${{ needs.test-and-audit.outputs.version }}"
 
-      - name: Upload macOS artifacts
+      - name: Upload macOS artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: release-macos
-          path: dist/release/*.tar.gz
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            dist/release/*.dmg
+            dist/release/*.tar.gz
 
   build-linux:
     needs: test-and-audit
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -138,20 +156,28 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Linux packaging tools (dpkg-deb / rpmbuild)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+
       - name: Install build dependencies
         run: python3 -m pip install --upgrade pip pytest pyinstaller
 
-      - name: Verify tests on Linux
+      - name: Verify tests on Linux (${{ matrix.arch }})
         run: pytest -v dreammeet-gateway/tests/test_gateway.py app/tests/test_app_backend.py
 
-      - name: Build Linux release archive
+      - name: Build Linux Installers (.deb / .rpm) & Upgrade Archive (.tar.gz)
         run: bash packaging/build_unix.sh "${{ needs.test-and-audit.outputs.version }}"
 
-      - name: Upload Linux artifacts
+      - name: Upload Linux artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux
-          path: dist/release/*.tar.gz
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            dist/release/*.deb
+            dist/release/*.rpm
+            dist/release/*.tar.gz
 
   publish-release:
     needs: [test-and-audit, build-windows, build-macos, build-linux]

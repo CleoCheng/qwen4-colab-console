@@ -803,3 +803,102 @@ def test_rolling_http_api_routes(tmp_path: Path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_updater_multi_os_installers_and_upgrade_script(tmp_path: Path):
+    """Verify multi-OS / multi-arch release asset resolution and POSIX atomic upgrade script."""
+    from app.updater import _build_unix_swap_script, parse_release_payload
+
+    release_data = {
+        "tag_name": "v1.2.2",
+        "name": "Qwen4 GPU 算力控制台 v1.2.2",
+        "body": "Multi-OS installers",
+        "html_url": "https://github.com/CleoCheng/qwen4-colab-console/releases/tag/v1.2.2",
+        "assets": [
+            {"name": "Qwen4Console-Setup-v1.2.2.exe", "browser_download_url": "https://dl/win.exe", "size": 13_000_000},
+            {"name": "Qwen4Console-Portable-v1.2.2-win64.zip", "browser_download_url": "https://dl/win.zip", "size": 14_000_000},
+            {"name": "Qwen4Console-Setup-v1.2.2-macos-arm64.dmg", "browser_download_url": "https://dl/mac-arm.dmg", "size": 15_000_000},
+            {"name": "Qwen4Console-v1.2.2-macos-arm64.tar.gz", "browser_download_url": "https://dl/mac-arm.tar.gz", "size": 13_500_000},
+            {"name": "Qwen4Console-Setup-v1.2.2-macos-x86_64.dmg", "browser_download_url": "https://dl/mac-x64.dmg", "size": 16_000_000},
+            {"name": "Qwen4Console-v1.2.2-macos-x86_64.tar.gz", "browser_download_url": "https://dl/mac-x64.tar.gz", "size": 14_500_000},
+            {"name": "Qwen4Console-Setup-v1.2.2-linux-amd64.deb", "browser_download_url": "https://dl/lin-amd64.deb", "size": 24_000_000},
+            {"name": "Qwen4Console-Setup-v1.2.2-linux-x86_64.rpm", "browser_download_url": "https://dl/lin-x64.rpm", "size": 24_500_000},
+            {"name": "Qwen4Console-v1.2.2-linux-x86_64.tar.gz", "browser_download_url": "https://dl/lin-x64.tar.gz", "size": 25_000_000},
+            {"name": "Qwen4Console-Setup-v1.2.2-linux-arm64.deb", "browser_download_url": "https://dl/lin-arm64.deb", "size": 23_000_000},
+            {"name": "Qwen4Console-Setup-v1.2.2-linux-aarch64.rpm", "browser_download_url": "https://dl/lin-aarch64.rpm", "size": 23_500_000},
+            {"name": "Qwen4Console-v1.2.2-linux-arm64.tar.gz", "browser_download_url": "https://dl/lin-arm64.tar.gz", "size": 24_000_000},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://dl/SHA256SUMS.txt", "size": 900},
+        ],
+    }
+
+    # 1. Windows frozen installer
+    win_exe = tmp_path / "win_inst" / "Qwen4Console.exe"
+    win_exe.parent.mkdir(parents=True)
+    win_exe.write_text("", encoding="utf-8")
+    r_win = parse_release_payload(
+        release_data, "CleoCheng/qwen4-colab-console", current_version="1.2.1",
+        target_platform="win32", target_arch="AMD64", frozen_override=True, exe_path_override=win_exe,
+    )
+    assert r_win["has_update"] is True
+    assert r_win["can_auto_upgrade"] is True
+    assert r_win["preferred_asset"]["name"] == "Qwen4Console-Setup-v1.2.2.exe"
+    assert r_win["portable_asset"]["name"] == "Qwen4Console-Portable-v1.2.2-win64.zip"
+
+    # 2. macOS Apple Silicon: writable .app prefers .tar.gz auto-upgrade, keeps .dmg as installer
+    mac_bin = tmp_path / "Applications" / "Qwen4Console.app" / "Contents" / "MacOS" / "Qwen4Console"
+    mac_bin.parent.mkdir(parents=True)
+    mac_bin.write_text("", encoding="utf-8")
+    r_mac_arm = parse_release_payload(
+        release_data, "CleoCheng/qwen4-colab-console", current_version="1.2.1",
+        target_platform="darwin", target_arch="arm64", frozen_override=True, exe_path_override=mac_bin,
+    )
+    assert r_mac_arm["can_auto_upgrade"] is True
+    assert r_mac_arm["installer_asset"]["name"] == "Qwen4Console-Setup-v1.2.2-macos-arm64.dmg"
+    assert r_mac_arm["preferred_asset"]["name"] == "Qwen4Console-v1.2.2-macos-arm64.tar.gz"
+
+    # 3. macOS Intel (source / non-frozen): strictly picks x86_64 .dmg (never arm64)
+    r_mac_x64 = parse_release_payload(
+        release_data, "CleoCheng/qwen4-colab-console", current_version="1.2.1",
+        target_platform="darwin", target_arch="x86_64", frozen_override=False,
+    )
+    assert r_mac_x64["can_auto_upgrade"] is False
+    assert r_mac_x64["preferred_asset"]["name"] == "Qwen4Console-Setup-v1.2.2-macos-x86_64.dmg"
+    assert r_mac_x64["portable_asset"]["name"] == "Qwen4Console-v1.2.2-macos-x86_64.tar.gz"
+
+    # 4. Linux x86_64 Debian vs RPM vs writable user install
+    r_deb = parse_release_payload(
+        release_data, "CleoCheng/qwen4-colab-console", current_version="1.2.1",
+        target_platform="linux", target_arch="x86_64", linux_pkg_mgr="deb", frozen_override=False,
+    )
+    assert r_deb["preferred_asset"]["name"] == "Qwen4Console-Setup-v1.2.2-linux-amd64.deb"
+
+    r_rpm = parse_release_payload(
+        release_data, "CleoCheng/qwen4-colab-console", current_version="1.2.1",
+        target_platform="linux", target_arch="aarch64", linux_pkg_mgr="rpm", frozen_override=False,
+    )
+    assert r_rpm["preferred_asset"]["name"] == "Qwen4Console-Setup-v1.2.2-linux-aarch64.rpm"
+    assert r_rpm["portable_asset"]["name"] == "Qwen4Console-v1.2.2-linux-arm64.tar.gz"
+
+    lin_bin = tmp_path / "user_opt" / "Qwen4Console" / "Qwen4Console"
+    lin_bin.parent.mkdir(parents=True)
+    lin_bin.write_text("", encoding="utf-8")
+    r_lin_auto = parse_release_payload(
+        release_data, "CleoCheng/qwen4-colab-console", current_version="1.2.1",
+        target_platform="linux", target_arch="x86_64", linux_pkg_mgr="deb",
+        frozen_override=True, exe_path_override=lin_bin,
+    )
+    assert r_lin_auto["can_auto_upgrade"] is True
+    assert r_lin_auto["preferred_asset"]["name"] == "Qwen4Console-v1.2.2-linux-x86_64.tar.gz"
+
+    # 5. Atomic POSIX swap helper script includes rollback & quarantine cleanup
+    script = _build_unix_swap_script(
+        old_pid=4242,
+        new_source=Path("/tmp/Qwen4Console.app"),
+        target_dir=Path("/Applications/Qwen4Console.app"),
+        relaunch_cmd=["open", "-n", "/Applications/Qwen4Console.app"],
+        is_macos_app=True,
+    )
+    assert "OLD_PID=4242" in script
+    assert "xattr -dr com.apple.quarantine" in script
+    assert ".upgrade_bak" in script
+    assert "nohup open -n /Applications/Qwen4Console.app" in script
