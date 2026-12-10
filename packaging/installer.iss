@@ -4,7 +4,7 @@
 ; NEVER overwrite user configs, API keys, SSH keys, or logs.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.6"
+  #define MyAppVersion "1.2.0"
 #endif
 
 #define MyAppName "Qwen4 GPU 算力控制台"

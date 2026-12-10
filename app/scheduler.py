@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Rolling multi-account GPU provisioning, pre-warming, auto-keepalive & drop-recovery scheduler.
+
+Core guarantees:
+1. Rolling pool selection: users choose an ordered subset of bound Google accounts.
+2. Concurrency floor (`target_concurrent`): always maintains at least `target_concurrent`
+   active instances in the rolling pool (subject to `auto_reprovision_on_drop` for drops).
+3. Proactive pre-warming (`preempt_lead_hours`, default 2h before `default_reclaim_hours`
+   default 12h, or before `max_runtime_hours` when set): starts provisioning the next
+   standby account in rotation BEFORE an active instance expires so failover is seamless.
+4. Optional per-account runtime cap (`max_runtime_hours`, 0 = unlimited until Colab reclaim):
+   when reached, gracefully retires the expired instance ONLY once replacement keeps
+   `target_concurrent` online (or immediately re-provisions if pool size <= target).
+5. Independent master toggles for `auto_keepalive_enabled` and `auto_reprovision_on_drop`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from app import paths as app_paths
+
+
+def _now_str(ts: Optional[float] = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _read_json(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "account_ids": [],
+    "target_concurrent": 1,
+    "max_runtime_hours": 0.0,       # 0 = 不限时，直到实例自动回收
+    "default_reclaim_hours": 12.0,  # Colab 默认回收周期上限（小时）
+    "preempt_lead_hours": 2.0,      # 到达回收/时长上限前提前 N 小时开始抢占下一账号
+    "auto_keepalive_enabled": True,
+    "auto_reprovision_on_drop": True,
+}
+
+
+def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    out = dict(DEFAULT_ROLLING_CONFIG)
+    out["enabled"] = bool(src.get("enabled", out["enabled"]))
+
+    raw_ids = src.get("account_ids")
+    clean_ids: list[str] = []
+    if isinstance(raw_ids, list):
+        seen: set[str] = set()
+        for x in raw_ids:
+            s = str(x or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_ids.append(s)
+    out["account_ids"] = clean_ids
+
+    def _clamp_int(key: str, lo: int, hi: int, default: int) -> int:
+        try:
+            val = int(src.get(key, default))
+        except (TypeError, ValueError):
+            val = default
+        return max(lo, min(hi, val))
+
+    def _clamp_float(key: str, lo: float, hi: float, default: float) -> float:
+        try:
+            val = float(src.get(key, default))
+        except (TypeError, ValueError):
+            val = default
+        return round(max(lo, min(hi, val)), 2)
+
+    out["target_concurrent"] = _clamp_int("target_concurrent", 1, 20, 1)
+    out["max_runtime_hours"] = _clamp_float("max_runtime_hours", 0.0, 168.0, 0.0)
+    out["default_reclaim_hours"] = _clamp_float("default_reclaim_hours", 1.0, 72.0, 12.0)
+    out["preempt_lead_hours"] = _clamp_float("preempt_lead_hours", 0.1, 12.0, 2.0)
+    out["auto_keepalive_enabled"] = bool(src.get("auto_keepalive_enabled", True))
+    out["auto_reprovision_on_drop"] = bool(src.get("auto_reprovision_on_drop", True))
+    return out
+
+
+class RollingScheduler:
+    """Thread-safe rolling GPU provisioning & drop-recovery coordinator."""
+
+    def __init__(
+        self,
+        *,
+        data_root: Optional[Path] = None,
+        action_runner: Callable[[str, str], dict[str, Any]],
+    ) -> None:
+        self._root = Path(data_root) if data_root else app_paths.data_root()
+        self._cfg_path = self._root / "rolling_config.json"
+        self._state_path = self._root / "rolling_state.json"
+        self._run_action = action_runner
+        self._lock = threading.RLock()
+
+        self._config: dict[str, Any] = sanitize_rolling_config(_read_json(self._cfg_path))
+        st = _read_json(self._state_path) or {}
+        self._cursor: int = int(st.get("cursor") or 0)
+        self._instance_starts: dict[str, dict[str, Any]] = (
+            dict(st.get("instance_starts")) if isinstance(st.get("instance_starts"), dict) else {}
+        )
+        self._known_online: dict[str, str] = (
+            dict(st.get("known_online")) if isinstance(st.get("known_online"), dict) else {}
+        )
+        self._retired_until: dict[str, float] = (
+            {k: float(v) for k, v in (st.get("retired_until") or {}).items()}
+            if isinstance(st.get("retired_until"), dict)
+            else {}
+        )
+        self._events: list[dict[str, str]] = (
+            list(st.get("events") or [])[-25:] if isinstance(st.get("events"), list) else []
+        )
+        self._intentional_stops: dict[str, float] = {}
+        self._action_cooldowns: dict[tuple[str, str], float] = {}
+        self._last_tick_at: str = ""
+
+    def _save_config(self) -> None:
+        try:
+            _write_json(self._cfg_path, self._config)
+        except OSError:
+            pass
+
+    def _save_state(self) -> None:
+        try:
+            _write_json(
+                self._state_path,
+                {
+                    "cursor": self._cursor,
+                    "instance_starts": self._instance_starts,
+                    "known_online": self._known_online,
+                    "retired_until": self._retired_until,
+                    "events": self._events[-25:],
+                },
+            )
+        except OSError:
+            pass
+
+    def _log_event(self, kind: str, message: str, now: Optional[float] = None) -> None:
+        entry = {"time": _now_str(now), "kind": kind, "message": message}
+        self._events.append(entry)
+        self._events = self._events[-25:]
+
+    def get_config(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._config)
+
+    def update_config(self, updates: dict[str, Any], *, valid_account_ids: Optional[set[str]] = None) -> dict[str, Any]:
+        with self._lock:
+            merged = dict(self._config)
+            merged.update(updates or {})
+            cleaned = sanitize_rolling_config(merged)
+            if valid_account_ids is not None:
+                cleaned["account_ids"] = [aid for aid in cleaned["account_ids"] if aid in valid_account_ids]
+            prev_enabled = self._config.get("enabled")
+            self._config = cleaned
+            if cleaned["enabled"] != prev_enabled:
+                self._log_event(
+                    "toggle",
+                    f"滚动抢占已{'开启' if cleaned['enabled'] else '关闭'}（目标并发 {cleaned['target_concurrent']} 台，队列 {len(cleaned['account_ids'])} 个账号）",
+                )
+            self._save_config()
+            self._save_state()
+            return copy.deepcopy(self._config)
+
+    def set_account_selected(self, account_id: str, selected: bool) -> dict[str, Any]:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return self.get_config()
+        with self._lock:
+            ids = list(self._config.get("account_ids") or [])
+            if selected and aid not in ids:
+                ids.append(aid)
+            elif not selected and aid in ids:
+                ids.remove(aid)
+            self._config["account_ids"] = ids
+            self._save_config()
+            return copy.deepcopy(self._config)
+
+    def remove_account(self, account_id: str) -> None:
+        with self._lock:
+            ids = [x for x in (self._config.get("account_ids") or []) if x != account_id]
+            self._config["account_ids"] = ids
+            self._instance_starts.pop(account_id, None)
+            self._known_online.pop(account_id, None)
+            self._retired_until.pop(account_id, None)
+            self._intentional_stops.pop(account_id, None)
+            self._save_config()
+            self._save_state()
+
+    def mark_intentional_stop(self, account_id: str, now: Optional[float] = None) -> None:
+        ts = now if now is not None else time.time()
+        with self._lock:
+            self._intentional_stops[account_id] = ts + 300.0
+            self._known_online.pop(account_id, None)
+            self._instance_starts.pop(account_id, None)
+            self._save_state()
+
+    def _effective_limits(self, cfg: dict[str, Any]) -> tuple[float, float]:
+        max_h = float(cfg.get("max_runtime_hours") or 0.0)
+        def_h = float(cfg.get("default_reclaim_hours") or 12.0)
+        lead_h = float(cfg.get("preempt_lead_hours") or 2.0)
+        eff_limit = max_h if max_h > 0.0 else def_h
+        eff_lead = min(lead_h, eff_limit * 0.5) if eff_limit > 0.0 else 0.0
+        return eff_limit, eff_lead
+
+    def _can_fire(self, aid: str, action: str, now: float, cooldown_s: float = 90.0) -> bool:
+        key = (aid, action)
+        last = self._action_cooldowns.get(key, 0.0)
+        if (now - last) < cooldown_s:
+            return False
+        self._action_cooldowns[key] = now
+        return True
+
+    def _seed_birth_time(
+        self,
+        acct: dict[str, Any],
+        ep: str,
+        gw_started_by_email: dict[str, float],
+        now: float,
+    ) -> float:
+        aid = acct["id"]
+        rec = self._instance_starts.get(aid)
+        if isinstance(rec, dict) and rec.get("endpoint") == ep and float(rec.get("started_at") or 0.0) > 0:
+            birth = float(rec["started_at"])
+        else:
+            birth = 0.0
+
+        # Prefer accurate gateway started_at when available (especially after app restart or migration)
+        email_low = str(acct.get("email") or "").strip().lower()
+        gw_st = gw_started_by_email.get(email_low, 0.0)
+        if gw_st > 0 and (birth <= 0 or gw_st < birth):
+            # Sanity bound: within last 48h
+            if 0 <= (now - gw_st) <= 48 * 3600:
+                birth = gw_st
+
+        if birth <= 0:
+            birth = now
+
+        self._instance_starts[aid] = {"endpoint": ep, "started_at": round(birth, 1)}
+        return birth
+
+    def get_snapshot(
+        self,
+        accounts_list: list[dict[str, Any]],
+        *,
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        ts = now if now is not None else time.time()
+        with self._lock:
+            cfg = copy.deepcopy(self._config)
+            eff_limit_h, eff_lead_h = self._effective_limits(cfg)
+            valid_ids = {a["id"] for a in accounts_list}
+            pool_ids = [aid for aid in cfg["account_ids"] if aid in valid_ids]
+            pool_pos = {aid: idx + 1 for idx, aid in enumerate(pool_ids)}
+
+            per_account: dict[str, dict[str, Any]] = {}
+            online_in_pool = 0
+            preempt_due_in_pool = 0
+            in_flight_in_pool = 0
+            for a in accounts_list:
+                aid = a["id"]
+                in_pool = aid in pool_pos
+                sess = a.get("sessions") or []
+                is_online = len(sess) > 0
+                is_in_flight = bool((a.get("provision") or {}).get("provisioning") or (a.get("deploy") or {}).get("deploying"))
+                rec = self._instance_starts.get(aid) or {}
+                started_at = float(rec.get("started_at") or 0.0) if is_online else 0.0
+                runtime_s = max(0, int(ts - started_at)) if (is_online and started_at > 0) else 0
+                runtime_h = runtime_s / 3600.0 if runtime_s > 0 else 0.0
+                preempt_at_s = max(0, int((eff_limit_h - eff_lead_h) * 3600))
+                limit_s = int(eff_limit_h * 3600)
+                preempt_due = bool(is_online and started_at > 0 and runtime_s >= preempt_at_s)
+                hard_expired = bool(is_online and started_at > 0 and cfg["max_runtime_hours"] > 0 and runtime_h >= cfg["max_runtime_hours"])
+                if in_pool:
+                    if is_online:
+                        online_in_pool += 1
+                    if preempt_due:
+                        preempt_due_in_pool += 1
+                    if is_in_flight:
+                        in_flight_in_pool += 1
+                per_account[aid] = {
+                    "in_rolling": in_pool,
+                    "order": pool_pos.get(aid, 0),
+                    "started_at": started_at,
+                    "runtime_s": runtime_s,
+                    "effective_limit_h": eff_limit_h,
+                    "preempt_in_s": max(0, preempt_at_s - runtime_s) if (is_online and started_at > 0) else None,
+                    "limit_in_s": max(0, limit_s - runtime_s) if (is_online and started_at > 0) else None,
+                    "preempt_due": preempt_due,
+                    "hard_expired": hard_expired,
+                }
+
+            return {
+                "config": cfg,
+                "pool_count": len(pool_ids),
+                "online_in_pool": online_in_pool,
+                "preempt_due_in_pool": preempt_due_in_pool,
+                "in_flight_in_pool": in_flight_in_pool,
+                "effective_limit_h": eff_limit_h,
+                "effective_lead_h": eff_lead_h,
+                "cursor": self._cursor,
+                "last_tick_at": self._last_tick_at,
+                "events": list(self._events[-15:]),
+                "per_account": per_account,
+            }
+
+    def tick(
+        self,
+        accounts_list: list[dict[str, Any]],
+        gateway_nodes: Optional[list[dict[str, Any]]] = None,
+        *,
+        now: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        """Run one non-blocking scheduling pass. Returns list of executed actions."""
+        ts = now if now is not None else time.time()
+        actions_to_run: list[tuple[str, str, str]] = []  # (account_id, action, reason)
+
+        gw_started_by_email: dict[str, float] = {}
+        for gn in gateway_nodes or []:
+            if not isinstance(gn, dict):
+                continue
+            rt = gn.get("runtime") if isinstance(gn.get("runtime"), dict) else {}
+            em = str(rt.get("account") or "").strip().lower()
+            st_ts = float(gn.get("started_at") or 0.0)
+            if em and st_ts > 0:
+                gw_started_by_email[em] = st_ts
+
+        with self._lock:
+            self._last_tick_at = _now_str(ts)
+            cfg = copy.deepcopy(self._config)
+            acct_map = {a["id"]: a for a in accounts_list}
+            state_dirty = False
+
+            # Purge expired intentional stop markers & retirement cooldowns
+            self._intentional_stops = {k: v for k, v in self._intentional_stops.items() if v > ts}
+            self._retired_until = {k: v for k, v in self._retired_until.items() if v > ts}
+
+            # 1. Sync online tracking & detect unexpected drops
+            dropped_ids: list[str] = []
+            for a in accounts_list:
+                aid = a["id"]
+                sess = a.get("sessions") or []
+                is_in_flight = bool((a.get("provision") or {}).get("provisioning") or (a.get("deploy") or {}).get("deploying"))
+                if sess:
+                    ep = str(sess[0].get("endpoint") or sess[0].get("name") or "active")
+                    self._seed_birth_time(a, ep, gw_started_by_email, ts)
+                    if self._known_online.get(aid) != ep:
+                        self._known_online[aid] = ep
+                        state_dirty = True
+                    self._intentional_stops.pop(aid, None)
+                else:
+                    if aid in self._known_online:
+                        self._known_online.pop(aid, None)
+                        self._instance_starts.pop(aid, None)
+                        state_dirty = True
+                        if aid not in self._intentional_stops and not is_in_flight:
+                            dropped_ids.append(aid)
+
+            # 2. Auto-Keepalive Master Switch
+            if cfg["auto_keepalive_enabled"]:
+                for a in accounts_list:
+                    aid = a["id"]
+                    if not a.get("enabled", True):
+                        continue
+                    sess = a.get("sessions") or []
+                    is_dep = bool((a.get("deploy") or {}).get("deploying"))
+                    ka_info = a.get("keepalive") or {}
+                    if sess and not is_dep and not ka_info.get("running") and not ka_info.get("manual_stopped"):
+                        if self._can_fire(aid, "keepalive_start", ts, cooldown_s=90.0):
+                            actions_to_run.append((aid, "keepalive_start", f"自动保活: 为在线账号 {a.get('email') or aid} 拉起保活守护"))
+
+            # 3. Rolling Provisioning Pool
+            pool_ids = [
+                aid
+                for aid in cfg["account_ids"]
+                if aid in acct_map and acct_map[aid].get("enabled", True)
+            ]
+            pool_set = set(pool_ids)
+
+            if cfg["enabled"] and pool_ids:
+                target = int(cfg["target_concurrent"])
+                max_h = float(cfg["max_runtime_hours"])
+                eff_limit_h, eff_lead_h = self._effective_limits(cfg)
+                preempt_threshold_s = max(0.0, (eff_limit_h - eff_lead_h) * 3600.0)
+
+                online_pool: list[str] = []
+                non_expiring_online: list[str] = []
+                preempt_due_list: list[tuple[float, str]] = []
+                hard_expired_list: list[tuple[float, str]] = []
+                in_flight_pool: list[str] = []
+                idle_pool: list[str] = []
+
+                for aid in pool_ids:
+                    a = acct_map[aid]
+                    sess = a.get("sessions") or []
+                    is_in_flight = bool((a.get("provision") or {}).get("provisioning") or (a.get("deploy") or {}).get("deploying"))
+                    if sess:
+                        online_pool.append(aid)
+                        started = float((self._instance_starts.get(aid) or {}).get("started_at") or ts)
+                        age_s = max(0.0, ts - started)
+                        age_h = age_s / 3600.0
+                        if age_s >= preempt_threshold_s:
+                            preempt_due_list.append((age_s, aid))
+                        else:
+                            non_expiring_online.append(aid)
+                        if max_h > 0.0 and age_h >= max_h:
+                            hard_expired_list.append((age_s, aid))
+                    elif is_in_flight:
+                        in_flight_pool.append(aid)
+                    else:
+                        idle_pool.append(aid)
+
+                # 3a. Retire hard-expired accounts ONLY while maintaining >= target_concurrent online!
+                # (Or rotate immediately if pool_size <= target and no standby accounts exist.)
+                hard_expired_list.sort(reverse=True)  # oldest first
+                remaining_online = len(online_pool)
+                for age_s, aid in hard_expired_list:
+                    can_retire_safely = (remaining_online - 1) >= target
+                    solo_self_rotate = (len(pool_ids) <= target) and (len(idle_pool) == 0) and (len(in_flight_pool) == 0)
+                    if can_retire_safely or solo_self_rotate:
+                        if self._can_fire(aid, "stop_instance", ts, cooldown_s=120.0):
+                            em = acct_map[aid].get("email") or aid
+                            self._retired_until[aid] = ts + 600.0
+                            self._intentional_stops[aid] = ts + 300.0
+                            self._known_online.pop(aid, None)
+                            self._instance_starts.pop(aid, None)
+                            state_dirty = True
+                            remaining_online -= 1
+                            reason = (
+                                f"时长到期回收: {em} 已运行 {age_s / 3600.0:.1f}h (上限 {max_h:.1f}h)，"
+                                + ("替代实例已在线，自动回收释放" if can_retire_safely else "无其他备选账号，自动释放后重抢")
+                            )
+                            actions_to_run.append((aid, "stop_instance", reason))
+                            if solo_self_rotate:
+                                actions_to_run.append((aid, "provision_start", f"时长到期轮换: 重新启动 {em} 抢占"))
+
+                # 3b. Pre-warm before expiry AND maintain target_concurrent online
+                # Respect `auto_reprovision_on_drop`: if disabled, only start for proactive pre-warm,
+                # not to refill accounts that dropped unexpectedly.
+                pool_drops = [d for d in dropped_ids if d in pool_set]
+                allow_fill = cfg["auto_reprovision_on_drop"] or (len(preempt_due_list) > 0) or (len(pool_drops) == 0)
+                if allow_fill:
+                    needed = max(0, target - (len(non_expiring_online) + len(in_flight_pool)))
+                    if needed > 0 and idle_pool:
+                        n_pool = len(pool_ids)
+                        start_idx = self._cursor % n_pool if n_pool else 0
+                        ordered_pool = pool_ids[start_idx:] + pool_ids[:start_idx]
+                        # Prefer standby accounts that weren't just retired
+                        fresh_idle = [x for x in ordered_pool if x in idle_pool and x not in self._retired_until]
+                        cooled_idle = [x for x in ordered_pool if x in idle_pool and x in self._retired_until]
+                        candidates = fresh_idle + cooled_idle
+
+                        picked_cnt = 0
+                        for cand in candidates:
+                            if picked_cnt >= needed:
+                                break
+                            if not self._can_fire(cand, "provision_start", ts, cooldown_s=60.0):
+                                continue
+                            em = acct_map[cand].get("email") or cand
+                            if preempt_due_list:
+                                oldest_age, oldest_id = max(preempt_due_list)
+                                old_em = acct_map[oldest_id].get("email") or oldest_id
+                                msg = (
+                                    f"滚动预热: {old_em} 已运行 {oldest_age / 3600.0:.1f}h "
+                                    f"(距 {eff_limit_h:.0f}h 上限不足 {eff_lead_h:.1f}h)，提前启动下一账号 {em} 抢占"
+                                )
+                            elif pool_drops:
+                                msg = f"滚动断线补位: 当前在线 {len(online_pool)}/{target} 台，自动启动 {em} 接替抢占"
+                            else:
+                                msg = f"滚动补位: 当前在线 {len(non_expiring_online)}/{target} 台，自动启动 {em} 抢占"
+                            actions_to_run.append((cand, "provision_start", msg))
+                            self._cursor = (pool_ids.index(cand) + 1) % n_pool
+                            state_dirty = True
+                            picked_cnt += 1
+
+            # 4. Standalone Drop Auto-Reprovision (for accounts outside active rolling pool, or when rolling is OFF)
+            if cfg["auto_reprovision_on_drop"]:
+                for aid in dropped_ids:
+                    if cfg["enabled"] and aid in pool_set:
+                        continue
+                    a = acct_map.get(aid)
+                    if not a or not a.get("enabled", True):
+                        continue
+                    if self._can_fire(aid, "provision_start", ts, cooldown_s=60.0):
+                        em = a.get("email") or aid
+                        actions_to_run.append((aid, "provision_start", f"断线自动重启: {em} 实例意外掉线，已自动重启抢占"))
+
+            if state_dirty:
+                self._save_state()
+
+        # Execute dispatched actions outside the scheduler lock so I/O never blocks snapshot reads
+        executed: list[dict[str, Any]] = []
+        for aid, act, reason in actions_to_run:
+            ok = False
+            err_msg = ""
+            try:
+                res = self._run_action(aid, act)
+                ok = bool(res.get("ok", True))
+                if not ok:
+                    err_msg = str(res.get("error") or res.get("message") or "")
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                full_msg = reason if ok else f"{reason} [失败: {err_msg[:80]}]"
+                self._log_event(act if ok else "error", full_msg, now=ts)
+                self._save_state()
+            executed.append({"account_id": aid, "action": act, "ok": ok, "reason": reason, "error": err_msg})
+        return executed

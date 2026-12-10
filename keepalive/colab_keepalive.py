@@ -103,7 +103,13 @@ def _resolve_work_dirs():
             ensure_user_data_seeded()
             return keepalive_dir(), provisioner_dir()
         except Exception:
-            base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Qwen4Console"
+            if sys.platform == "darwin":
+                base = Path.home() / "Library" / "Application Support" / "Qwen4Console"
+            elif os.name == "nt":
+                base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Qwen4Console"
+            else:
+                xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+                base = (Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")) / "Qwen4Console"
             return base / "keepalive", base / "provisioner"
     here = Path(__file__).resolve().parent
     return here, here.parent / "colab-gpu-provisioner"
@@ -300,9 +306,18 @@ def load_config():
     colab_cfg = str(cfg.get("colab_exe") or "").strip()
     if colab_cfg and not Path(colab_cfg).exists():
         colab_cfg = ""
-    colab_exe = (colab_cfg
-                 or (str(DEFAULT_COLAB_EXE) if DEFAULT_COLAB_EXE.exists()
-                     else (shutil.which("colab") or "colab")))
+    if not colab_cfg:
+        cand_list = [DEFAULT_COLAB_EXE]
+        if os.name != "nt":
+            cand_list.extend([
+                Path("/opt/homebrew/bin/colab"),
+                Path("/usr/local/bin/colab"),
+                Path.home() / ".pyenv" / "shims" / "colab",
+            ])
+        found_colab = next((str(p) for p in cand_list if p.exists()), "")
+        colab_exe = found_colab or shutil.which("colab") or "colab"
+    else:
+        colab_exe = colab_cfg
     try:
         mn = int(cfg.get("min_interval", DEF_MIN_INTERVAL))
         mx = int(cfg.get("max_interval", DEF_MAX_INTERVAL))
@@ -1649,33 +1664,100 @@ def _spawn_loop_process():
     return p.pid
 
 
+MACOS_LAUNCHD_LABEL = "com.qwen4console.watchdog"
+MACOS_LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LAUNCHD_LABEL}.plist"
+LINUX_CRON_MARKER = "# Qwen4ColabKeepaliveWatchdog"
+
+
 def _watchdog_status():
-    """查询 Windows 自动拉起守护任务状态，返回 (installed, summary)。"""
-    if os.name != "nt":
-        return False, "非 Windows 平台（请使用 systemd/cron 调 `python3 colab_keepalive.py ensure`）"
-    p = subprocess.run(
-        ["schtasks", "/Query", "/TN", WATCHDOG_TASK, "/FO", "LIST"],
-        capture_output=True, text=True, encoding="gbk", errors="ignore",
-        **_no_window_kwargs(),
-    )
-    if p.returncode != 0:
-        return False, "未注册"
-    nxt = ""
-    for line in (p.stdout or "").splitlines():
-        if "Next Run Time" in line or "下次运行时间" in line:
-            nxt = line.split(":", 1)[-1].strip()
-            break
-    suffix = ("，下次巡检 %s" % nxt) if nxt else ""
-    return True, "已启用 (计划任务 %s，每 %d 分钟+登录自动拉起%s)" % (WATCHDOG_TASK, WATCHDOG_INTERVAL_MIN, suffix)
+    """查询跨平台自动拉起守护任务状态（Windows 计划任务 / macOS launchd / Linux cron），返回 (installed, summary)。"""
+    if os.name == "nt":
+        p = subprocess.run(
+            ["schtasks", "/Query", "/TN", WATCHDOG_TASK, "/FO", "LIST"],
+            capture_output=True, text=True, encoding="gbk", errors="ignore",
+            **_no_window_kwargs(),
+        )
+        if p.returncode != 0:
+            return False, "未注册"
+        nxt = ""
+        for line in (p.stdout or "").splitlines():
+            if "Next Run Time" in line or "下次运行时间" in line:
+                nxt = line.split(":", 1)[-1].strip()
+                break
+        suffix = ("，下次巡检 %s" % nxt) if nxt else ""
+        return True, "已启用 (计划任务 %s，每 %d 分钟+登录自动拉起%s)" % (WATCHDOG_TASK, WATCHDOG_INTERVAL_MIN, suffix)
+
+    if sys.platform == "darwin":
+        if MACOS_LAUNCHD_PLIST.exists():
+            return True, "已启用 (macOS LaunchAgent %s，每 %d 分钟+登录自动拉起)" % (MACOS_LAUNCHD_LABEL, WATCHDOG_INTERVAL_MIN)
+        return False, "未注册 (macOS LaunchAgent)"
+
+    # Linux / POSIX user crontab
+    if shutil.which("crontab"):
+        p = subprocess.run(["crontab", "-l"], capture_output=True, text=True, errors="ignore")
+        if p.returncode == 0 and LINUX_CRON_MARKER in (p.stdout or ""):
+            return True, "已启用 (Linux user crontab，每 %d 分钟自动巡检拉起)" % WATCHDOG_INTERVAL_MIN
+        return False, "未注册 (Linux user crontab)"
+    return False, "未检测到 crontab（可配置 systemd --user timer 调用 ensure）"
 
 
 def ensure_watchdog_task(quiet=False):
-    """在 Windows 下注册/刷新用户级计划任务（无需管理员权限），每 2 分钟 + 登录时执行 `ensure`。
-    支持电池模式下照常执行；检测到 colab_keepalive.STOP 时不会重启。"""
+    """跨平台注册/刷新用户级守护任务（无需 root/管理员权限），每 2 分钟执行 `ensure`：
+    - Windows: Task Scheduler XML
+    - macOS: ~/Library/LaunchAgents/com.qwen4console.watchdog.plist
+    - Linux: user crontab (*/2 * * * *)
+    """
     if (os.environ.get("QWEN4_WORK_DIR") or "").strip():
         return True, "由全局多账号守护托管"
+
+    if sys.platform == "darwin":
+        try:
+            import plistlib
+            MACOS_LAUNCHD_PLIST.parent.mkdir(parents=True, exist_ok=True)
+            prog_args = (
+                [str(sys.executable), "--worker", "keepalive", "ensure"]
+                if getattr(sys, "frozen", False)
+                else [str(sys.executable), str(SELF), "ensure"]
+            )
+            plist_data = {
+                "Label": MACOS_LAUNCHD_LABEL,
+                "ProgramArguments": prog_args,
+                "WorkingDirectory": str(HERE),
+                "StartInterval": WATCHDOG_INTERVAL_MIN * 60,
+                "RunAtLoad": True,
+                "StandardOutPath": str(HERE / "watchdog.out.log"),
+                "StandardErrorPath": str(HERE / "watchdog.err.log"),
+            }
+            with open(MACOS_LAUNCHD_PLIST, "wb") as fp:
+                plistlib.dump(plist_data, fp)
+            subprocess.run(["launchctl", "unload", str(MACOS_LAUNCHD_PLIST)], capture_output=True)
+            r = subprocess.run(["launchctl", "load", "-w", str(MACOS_LAUNCHD_PLIST)], capture_output=True, text=True)
+            if r.returncode == 0:
+                return True, "已注册 macOS LaunchAgent %s (每 %d 分钟自动守护)" % (MACOS_LAUNCHD_LABEL, WATCHDOG_INTERVAL_MIN)
+            return False, (r.stderr or r.stdout or "launchctl load failed").strip()[:160]
+        except Exception as exc:
+            return False, f"macOS LaunchAgent 注册失败: {exc}"
+
     if os.name != "nt":
-        return False, "non-windows"
+        if not shutil.which("crontab"):
+            return False, "系统未安装 crontab"
+        try:
+            import shlex
+            if getattr(sys, "frozen", False):
+                cmd_str = f"{shlex.quote(str(sys.executable))} --worker keepalive ensure"
+            else:
+                cmd_str = f"{shlex.quote(str(sys.executable))} {shlex.quote(str(SELF))} ensure"
+            cron_line = f"*/{WATCHDOG_INTERVAL_MIN} * * * * {cmd_str} >/dev/null 2>&1 {LINUX_CRON_MARKER}"
+            cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True, errors="ignore")
+            lines = [ln for ln in (cur.stdout or "").splitlines() if LINUX_CRON_MARKER not in ln]
+            lines.append(cron_line)
+            new_tab = "\n".join(lines).rstrip() + "\n"
+            r = subprocess.run(["crontab", "-"], input=new_tab, capture_output=True, text=True)
+            if r.returncode == 0:
+                return True, "已注册 Linux crontab 自动守护 (每 %d 分钟巡检)" % WATCHDOG_INTERVAL_MIN
+            return False, (r.stderr or "crontab update failed").strip()[:160]
+        except Exception as exc:
+            return False, f"Linux crontab 注册失败: {exc}"
     if getattr(sys, "frozen", False):
         launcher = sys.executable
         args_str = "--worker keepalive ensure"
@@ -1911,8 +1993,24 @@ def cmd_stop():
 
 
 def cmd_uninstall_watchdog():
+    if sys.platform == "darwin":
+        if MACOS_LAUNCHD_PLIST.exists():
+            subprocess.run(["launchctl", "unload", "-w", str(MACOS_LAUNCHD_PLIST)], capture_output=True)
+            MACOS_LAUNCHD_PLIST.unlink(missing_ok=True)
+            print("已卸载 macOS LaunchAgent 守护任务 %s。" % MACOS_LAUNCHD_LABEL)
+        else:
+            print("未找到 macOS LaunchAgent 守护任务。")
+        return
     if os.name != "nt":
-        print("非 Windows 平台无 Windows 计划任务。")
+        if shutil.which("crontab"):
+            cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True, errors="ignore")
+            if cur.returncode == 0 and LINUX_CRON_MARKER in (cur.stdout or ""):
+                lines = [ln for ln in (cur.stdout or "").splitlines() if LINUX_CRON_MARKER not in ln]
+                new_tab = ("\n".join(lines).rstrip() + "\n") if lines else ""
+                subprocess.run(["crontab", "-"], input=new_tab, capture_output=True, text=True)
+                print("已卸载 Linux crontab 自动守护任务。")
+                return
+        print("未找到自动守护任务。")
         return
     p = subprocess.run(
         ["schtasks", "/Delete", "/F", "/TN", WATCHDOG_TASK],

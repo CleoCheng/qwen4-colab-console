@@ -1128,8 +1128,26 @@
           btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" disabled title="${isDeploying ? "部署完成后将自动启动保活" : "暂无在线实例，部署完成后会自动启动保活"}">保活</button>`;
         }
 
-        const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
+    const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
         const isFocused = aid === state.focusedAccountId;
+        const rollInfo = a.rolling || {};
+        const inRoll = Boolean(rollInfo.in_rolling);
+        const rollOrder = Number(rollInfo.order || 0);
+        const rtSec = Number(rollInfo.runtime_s || 0);
+        const rollTag = inRoll
+          ? `<span class="roll-order-tag" title="已加入滚动抢占队列（顺位 #${rollOrder}）">#${rollOrder}</span>`
+          : "";
+        let ageChip = "";
+        if (hasSess && rtSec > 0) {
+          if (rollInfo.hard_expired) {
+            ageChip = `<span class="roll-age-chip warn" title="已达单账号时长上限，等待替代节点上线后回收">⏱ ${formatDuration(rtSec)} · 待轮换</span>`;
+          } else if (rollInfo.preempt_due) {
+            ageChip = `<span class="roll-age-chip sky" title="已进入提前预热窗口，正在提前抢占下一账号">⏱ ${formatDuration(rtSec)} · 预热窗</span>`;
+          } else {
+            const remTxt = rollInfo.limit_in_s != null ? ` (距上限 ${formatDuration(rollInfo.limit_in_s)})` : "";
+            ageChip = `<span class="roll-age-chip" title="本次实例已运行 ${formatDuration(rtSec)}${remTxt}">⏱ ${formatDuration(rtSec)}</span>`;
+          }
+        }
         const compactMeta = [
           Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length ? acct.eligible_gpus.slice(0, 3).join("/") : "",
           a.gpus ? `策略:${a.gpus}` : "",
@@ -1140,7 +1158,9 @@
           <div class="acct-card ${isFocused ? "focused" : ""}" data-select-acct-card="${escHtml(aid)}">
             <div class="acct-card-top">
               <div class="acct-id-wrap">
+                <input type="checkbox" class="acct-roll-chk" data-roll-chk="${escHtml(aid)}" ${inRoll ? "checked" : ""} title="勾选加入滚动抢占队列" />
                 ${isFocused ? `<span class="acct-focus-dot" title="当前聚焦账号"></span>` : ""}
+                ${rollTag}
                 <span class="acct-email" title="${revealed ? escHtml(a.email) : "已脱敏显示"}">${escHtml(shownEmail)}</span>
                 ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
                 <button type="button" class="btn btn-ghost btn-xxs" data-toggle-node-acct="${escHtml(revKey)}">${revealed ? "隐" : "显"}</button>
@@ -1161,12 +1181,49 @@
                 <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}" data-acct-log-src="${escHtml(recLogTab)}">日志</button>
                 <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}">移除</button>
               </div>
-              <span class="acct-ka-mini ${kaInfo.running ? "on" : ""}" title="${escHtml(compactMeta.join(" · "))}">${escHtml(kaInfo.running ? `保活 PID ${kaInfo.pid}` : (kaInfo.manual_stopped ? "已停保活" : "未保活"))}</span>
+              <div class="acct-foot-meta">
+                ${ageChip}
+                <span class="acct-ka-mini ${kaInfo.running ? "on" : ""}" title="${escHtml(compactMeta.join(" · "))}">${escHtml(kaInfo.running ? `保活 PID ${kaInfo.pid}` : (kaInfo.manual_stopped ? "已停保活" : "未保活"))}</span>
+              </div>
             </div>
           </div>
         `;
       })
       .join("");
+    renderRollingStrip(snap);
+  }
+
+  function renderRollingStrip(snap) {
+    const r = snap?.rolling || {};
+    const rc = r.config || {};
+    const swRoll = document.getElementById("sw-rolling-enabled");
+    const swKa = document.getElementById("sw-auto-keepalive");
+    const swRe = document.getElementById("sw-auto-reprovision");
+    if (swRoll) {
+      swRoll.checked = Boolean(rc.enabled);
+      document.getElementById("lbl-sw-rolling")?.classList.toggle("on", Boolean(rc.enabled));
+    }
+    if (swKa) {
+      swKa.checked = rc.auto_keepalive_enabled !== false;
+      document.getElementById("lbl-sw-autoka")?.classList.toggle("on", rc.auto_keepalive_enabled !== false);
+    }
+    if (swRe) {
+      swRe.checked = rc.auto_reprovision_on_drop !== false;
+      document.getElementById("lbl-sw-autoreprov")?.classList.toggle("on", rc.auto_reprovision_on_drop !== false);
+    }
+    const mini = document.getElementById("rolling-status-mini");
+    if (mini) {
+      const cnt = Number(r.pool_count || 0);
+      const tgt = Number(rc.target_concurrent || 1);
+      const maxH = Number(rc.max_runtime_hours || 0);
+      const effH = Number(r.effective_limit_h || rc.default_reclaim_hours || 12);
+      const leadH = Number(r.effective_lead_h || rc.preempt_lead_hours || 2);
+      const capTxt = maxH > 0 ? `限${maxH}h` : `默认${effH}h`;
+      mini.textContent = cnt > 0
+        ? `已选${cnt} · 并发${tgt}台 · ${capTxt}/提前${leadH}h`
+        : `勾选账号后可开启滚动`;
+      mini.title = r.events?.length ? `最近调度: ${r.events[r.events.length - 1].message}` : mini.textContent;
+    }
   }
 
   // ---------- Polling Loops ----------
@@ -1300,8 +1357,27 @@
       return;
     }
     const cardEl = e.target.closest("[data-select-acct-card]");
-    if (cardEl && !e.target.closest("button, a, input, select")) {
+    if (cardEl && !e.target.closest("button, a, input, select, label")) {
       setFocusedAccount(cardEl.dataset.selectAcctCard);
+    }
+  });
+
+  document.addEventListener("change", async (e) => {
+    const chk = e.target.closest("[data-roll-chk]");
+    if (chk) {
+      const aid = chk.dataset.rollChk;
+      const selected = Boolean(chk.checked);
+      try {
+        const res = await apiFetch("/api/rolling/account", {
+          method: "POST",
+          body: { account_id: aid, selected },
+        });
+        showToast(res.message || "滚动队列已更新", "ok");
+        await pollSnapshot();
+      } catch (err) {
+        chk.checked = !selected;
+        showToast(`更新滚动队列失败: ${err.message}`, "err");
+      }
     }
   });
 
@@ -1955,6 +2031,197 @@
     } catch (err) {
       showToast(`保存失败: ${err.message}`, "err");
     }
+  });
+
+  // ---------- Rolling Provisioning Quick Switches & Modal ----------
+
+  let rollingModalOrder = [];
+
+  async function saveRollingPartial(partial) {
+    try {
+      const res = await apiFetch("/api/rolling/config", { method: "POST", body: partial });
+      showToast(res.message || "滚动策略已更新", "ok");
+      await pollSnapshot();
+    } catch (err) {
+      showToast(`保存失败: ${err.message}`, "err");
+      if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+    }
+  }
+
+  document.getElementById("sw-rolling-enabled")?.addEventListener("change", async (e) => {
+    const wantOn = Boolean(e.target.checked);
+    const snap = state.lastSnapshot || {};
+    const curIds = snap.rolling?.config?.account_ids || [];
+    const accounts = snap.accounts || [];
+    if (wantOn && curIds.length === 0) {
+      if (!accounts.length) {
+        e.target.checked = false;
+        showToast("请先绑定至少一个 Google 账号", "err");
+        return;
+      }
+      // Auto-select all accounts when user flips rolling ON with empty selection
+      await saveRollingPartial({ enabled: true, account_ids: accounts.map((a) => a.id) });
+      return;
+    }
+    await saveRollingPartial({ enabled: wantOn });
+  });
+
+  document.getElementById("sw-auto-keepalive")?.addEventListener("change", async (e) => {
+    await saveRollingPartial({ auto_keepalive_enabled: Boolean(e.target.checked) });
+  });
+
+  document.getElementById("sw-auto-reprovision")?.addEventListener("change", async (e) => {
+    await saveRollingPartial({ auto_reprovision_on_drop: Boolean(e.target.checked) });
+  });
+
+  function updateRollingFormulaHint() {
+    const maxH = Number(document.getElementById("rm-max-hours")?.value || 0);
+    const recH = Number(document.getElementById("rm-reclaim-hours")?.value || 12);
+    const leadH = Number(document.getElementById("rm-lead-hours")?.value || 2);
+    const tgt = Number(document.getElementById("rm-target")?.value || 1);
+    const eff = maxH > 0 ? maxH : recH;
+    const effLead = Math.min(leadH, eff * 0.5);
+    const preAt = Math.max(0, eff - effLead).toFixed(1).replace(/\.0$/, "");
+    const el = document.getElementById("rm-formula-hint");
+    if (el) {
+      el.textContent = maxH > 0
+        ? `当前规则：至少保持 ${tgt} 台在线；单账号满 ${preAt}h 开始预热下一账号，满 ${maxH}h 且替代实例就绪后自动回收轮换。`
+        : `当前规则：至少保持 ${tgt} 台在线；不限单账号时长（运行至默认 ${recH}h 回收），运行满 ${preAt}h 自动提前启动下一账号抢占。`;
+    }
+  }
+
+  function renderRollingModalList() {
+    const listEl = document.getElementById("rm-acct-list");
+    if (!listEl) return;
+    const accounts = state.lastSnapshot?.accounts || [];
+    const byId = new Map(accounts.map((a) => [a.id, a]));
+    // Keep checked accounts in explicit rotation order, followed by unchecked accounts
+    const ordered = [
+      ...rollingModalOrder.filter((id) => byId.has(id)).map((id) => ({ a: byId.get(id), checked: true })),
+      ...accounts.filter((a) => !rollingModalOrder.includes(a.id)).map((a) => ({ a, checked: false })),
+    ];
+    if (!ordered.length) {
+      listEl.innerHTML = `<div class="empty-hint" style="padding:10px;">暂无已绑定账号，请先在主界面点击「+ 绑定账号」。</div>`;
+      return;
+    }
+    listEl.innerHTML = ordered
+      .map(({ a, checked }, idx) => {
+        const em = state.privacyMode ? maskAccount(a.email) : a.email;
+        const bal = a.account?.balance_cu;
+        const balTxt = bal != null ? `${formatCu(bal)} CU` : "--";
+        const orderPos = checked ? rollingModalOrder.indexOf(a.id) : -1;
+        return `
+          <div class="roll-acct-row ${checked ? "selected" : ""}">
+            <label class="roll-acct-left">
+              <input type="checkbox" data-rm-chk="${escHtml(a.id)}" ${checked ? "checked" : ""} />
+              ${checked ? `<span class="roll-order-tag">#${orderPos + 1}</span>` : ""}
+              <span class="roll-acct-email">${escHtml(em)}</span>
+              ${a.label ? `<span class="inst-badge">${escHtml(a.label)}</span>` : ""}
+            </label>
+            <div class="roll-acct-right">
+              <span class="cu-inline ${bal != null && Number(bal) <= 0 ? "cu-zero" : ""}">${escHtml(balTxt)}</span>
+              ${checked ? `
+                <button type="button" class="btn btn-ghost btn-xxs" data-rm-move="${escHtml(a.id)}" data-rm-dir="-1" ${orderPos === 0 ? "disabled" : ""} title="上移顺位">↑</button>
+                <button type="button" class="btn btn-ghost btn-xxs" data-rm-move="${escHtml(a.id)}" data-rm-dir="1" ${orderPos === rollingModalOrder.length - 1 ? "disabled" : ""} title="下移顺位">↓</button>
+              ` : ""}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function openRollingModal() {
+    const r = state.lastSnapshot?.rolling || {};
+    const rc = r.config || {};
+    rollingModalOrder = Array.isArray(rc.account_ids) ? [...rc.account_ids] : [];
+    document.getElementById("rm-enabled").checked = Boolean(rc.enabled);
+    document.getElementById("rm-auto-ka").checked = rc.auto_keepalive_enabled !== false;
+    document.getElementById("rm-auto-reprov").checked = rc.auto_reprovision_on_drop !== false;
+    document.getElementById("rm-target").value = String(rc.target_concurrent || 1);
+    document.getElementById("rm-max-hours").value = String(rc.max_runtime_hours ?? 0);
+    document.getElementById("rm-reclaim-hours").value = String(rc.default_reclaim_hours ?? 12);
+    document.getElementById("rm-lead-hours").value = String(rc.preempt_lead_hours ?? 2);
+    updateRollingFormulaHint();
+    renderRollingModalList();
+    const evEl = document.getElementById("rm-events-box");
+    const evs = Array.isArray(r.events) ? r.events : [];
+    if (evEl) {
+      evEl.textContent = evs.length
+        ? evs.slice(-8).map((ev) => `[${ev.time}] ${ev.message}`).join("\n")
+        : "(暂无滚动调度记录)";
+    }
+    document.getElementById("rolling-modal").style.display = "flex";
+  }
+
+  function closeRollingModal() {
+    document.getElementById("rolling-modal").style.display = "none";
+  }
+
+  document.getElementById("btn-open-rolling-modal")?.addEventListener("click", openRollingModal);
+  document.getElementById("btn-rm-cancel")?.addEventListener("click", closeRollingModal);
+  document.getElementById("rolling-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "rolling-modal") closeRollingModal();
+  });
+  ["rm-target", "rm-max-hours", "rm-reclaim-hours", "rm-lead-hours"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", updateRollingFormulaHint);
+  });
+  document.getElementById("rm-acct-list")?.addEventListener("change", (e) => {
+    const chk = e.target.closest("[data-rm-chk]");
+    if (!chk) return;
+    const aid = chk.dataset.rmChk;
+    if (chk.checked) {
+      if (!rollingModalOrder.includes(aid)) rollingModalOrder.push(aid);
+    } else {
+      rollingModalOrder = rollingModalOrder.filter((x) => x !== aid);
+    }
+    renderRollingModalList();
+  });
+  document.getElementById("rm-acct-list")?.addEventListener("click", (e) => {
+    const mv = e.target.closest("[data-rm-move]");
+    if (!mv || mv.disabled) return;
+    const aid = mv.dataset.rmMove;
+    const dir = Number(mv.dataset.rmDir || 0);
+    const idx = rollingModalOrder.indexOf(aid);
+    const nxt = idx + dir;
+    if (idx >= 0 && nxt >= 0 && nxt < rollingModalOrder.length) {
+      const tmp = rollingModalOrder[idx];
+      rollingModalOrder[idx] = rollingModalOrder[nxt];
+      rollingModalOrder[nxt] = tmp;
+      renderRollingModalList();
+    }
+  });
+  document.getElementById("rm-sel-all")?.addEventListener("click", () => {
+    rollingModalOrder = (state.lastSnapshot?.accounts || []).map((a) => a.id);
+    renderRollingModalList();
+  });
+  document.getElementById("rm-sel-cu")?.addEventListener("click", () => {
+    rollingModalOrder = (state.lastSnapshot?.accounts || [])
+      .filter((a) => Number(a.account?.balance_cu || 0) > 0)
+      .map((a) => a.id);
+    renderRollingModalList();
+  });
+  document.getElementById("rm-sel-none")?.addEventListener("click", () => {
+    rollingModalOrder = [];
+    renderRollingModalList();
+  });
+  document.getElementById("btn-rm-save")?.addEventListener("click", async () => {
+    const payload = {
+      enabled: Boolean(document.getElementById("rm-enabled").checked),
+      auto_keepalive_enabled: Boolean(document.getElementById("rm-auto-ka").checked),
+      auto_reprovision_on_drop: Boolean(document.getElementById("rm-auto-reprov").checked),
+      target_concurrent: Number(document.getElementById("rm-target").value || 1),
+      max_runtime_hours: Number(document.getElementById("rm-max-hours").value || 0),
+      default_reclaim_hours: Number(document.getElementById("rm-reclaim-hours").value || 12),
+      preempt_lead_hours: Number(document.getElementById("rm-lead-hours").value || 2),
+      account_ids: rollingModalOrder,
+    };
+    if (payload.enabled && payload.account_ids.length === 0) {
+      showToast("启用滚动抢占前，请至少勾选 1 个账号", "err");
+      return;
+    }
+    await saveRollingPartial(payload);
+    closeRollingModal();
   });
 
   // ---------- Boot ----------

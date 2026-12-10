@@ -6,6 +6,7 @@ the desktop console window AND background `--worker` invocations (keepalive loop
 Task Scheduler `ensure` watchdog, provision pipeline) with zero temp extraction.
 """
 
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
@@ -32,6 +33,7 @@ hiddenimports = [
     "app.accounts",
     "app.backend",
     "app.paths",
+    "app.scheduler",
     "app.server",
     "app.updater",
     "app.version",
@@ -73,7 +75,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
-    icon=str(ICON_PATH) if ICON_PATH.exists() else None,
+    icon=str(ICON_PATH) if (sys.platform == "win32" and ICON_PATH.exists()) else None,
 )
 
 coll = COLLECT(

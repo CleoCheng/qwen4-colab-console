@@ -233,6 +233,27 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
 
+        if path == "/api/rolling/config":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.rolling_update_config(body)
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/rolling/account":
+            try:
+                body = self._read_json_body()
+                res = self.server.controller.rolling_toggle_account(
+                    str(body.get("account_id") or ""),
+                    bool(body.get("selected")),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if path == "/api/accounts/action":
             try:
                 body = self._read_json_body()

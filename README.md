@@ -4,7 +4,7 @@
   <a href="https://github.com/CleoCheng/qwen4-colab-console/releases/latest">
     <img src="https://img.shields.io/github/v/release/CleoCheng/qwen4-colab-console?style=flat-square&color=38bdf8" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux-6366f1?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square" alt="Python" />
   <a href="./LICENSE">
     <img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-f59e0b?style=flat-square" alt="Noncommercial License" />
@@ -13,7 +13,7 @@
 
 > ⚠️ **授权与合规声明**：本项目采用 **PolyForm Noncommercial License 1.0.0 + 附加合规条款** 发布，**仅限个人学习、技术研究与非商业用途；严禁任何形式的商业使用、转售收费，严禁用于任何违法违规、恶意滥用或违反第三方平台服务条款的场景**。详见底部 [许可协议与免责声明](#许可协议与免责声明)。
 
-一站式 **Google Colab 多账号 GPU 并行抢占 + Qwen4-35B-A3B 无头优化部署 + 持久防回收保活 + 可选多节点负载均衡网关** 桌面运维控制台。
+跨平台（**Windows / macOS / Linux**）一站式 **Google Colab 多账号并行 & 滚动抢占 + Qwen4-35B-A3B 无头优化部署 + 持久防回收保活 + 可选多节点负载均衡网关** 运维控制台。
 
 ---
 
@@ -24,7 +24,7 @@
 | **所需资源** | 仅需 Google Colab 账号，**零服务器成本** | Google Colab 账号 + 1 台 Debian/Ubuntu VPS |
 | **公网访问** | 部署后自动拉起 Cloudflare Quick Tunnel | 所有节点经 SSH 反向隧道端口池汇入统一 HTTPS 域名 |
 | **多机扩容** | 每账号独立直连地址 | 任意多台 Colab / Linux GPU 自动聚合、按 KV 槽位负载均衡与故障切换 |
-| **适用场景** | 个人开箱即用、快速体验 | 长期高频使用 Codex / Claude Code、多节点高可用与固定入口 |
+| **适用场景** | 个人开箱即用、快速体验 | 多账号滚动高可用、固定入口接入 Codex / Claude Code |
 
 ---
 
@@ -32,107 +32,163 @@
 
 ```mermaid
 flowchart LR
-  UI["Qwen4 桌面控制台<br/>(多账号池 / 进度监控 / 自动升级)"]
-  A1["Google 账号 #1<br/>(隔离凭证 & 会话)"]
-  A2["Google 账号 #N<br/>(并行抢占 & 独立保活)"]
-  VM1["Colab GPU 实例 #1<br/>(llama-server Q8_0 + 768K KV)"]
-  VMN["Colab GPU 实例 #N<br/>(llama-server Q8_0 + 768K KV)"]
+  UI["Qwen4 算力控制台<br/>(Windows / macOS / Linux)"]
+  SCHED["滚动抢占调度器<br/>(提前预热 / 并发兜底 / 断线重抢)"]
+  A1["Google 账号 #1..#N<br/>(隔离凭证 & 独立保活)"]
+  VM["Colab GPU 实例集群<br/>(llama-server Q8_0 + 768K KV)"]
   CF["Cloudflare Quick Tunnel<br/>(单机直连，免 VPS)"]
   GW["可选 VPS 负载均衡网关<br/>(固定域名 / KV 亲和 / 故障切换)"]
   CLI["客户端接入<br/>(Codex / Claude Code / Cursor)"]
 
-  UI --> A1 & A2
-  A1 --> VM1
-  A2 --> VMN
-  VM1 -. 单机模式 .-> CF --> CLI
-  VM1 & VMN -- "多节点模式 (SSH 反向隧道)" --> GW --> CLI
+  UI --> SCHED --> A1 --> VM
+  VM -. 单机模式 .-> CF --> CLI
+  VM -- "多节点模式 (SSH 反向隧道)" --> GW --> CLI
 ```
 
 ---
 
 ## 核心特性
 
-- **多账号授权池 & 跨设备复用令牌**
-  - 单机支持绑定任意多个 Google Colab 账号，每个账号拥有完全隔离的 ADC 凭证、会话目录、日志与保活进程，互不干扰。
-  - 控制台内置 **一键生成 OAuth2 授权链接 → 粘贴授权码直接绑定**，并支持导出 **跨设备复用令牌 (`qwen4-auth-v1:...`)**，粘贴到其他电脑免登录导入。
-  - 支持单账号独立或全池智能批量操作（`抢占空闲` / `停抢` / `保活在线`），自动跳过已在线或部署中的账号。
-- **全流程可视化与实时部署进度**
-  - 4 阶段状态机：**抢占 GPU → 无头编译与部署 → 接入公网/网关 → 持久保活与守护**，所有按钮严格随状态自动切换与防误触。
-  - 部署期间实时解析远端 `deploy.log`，以动态进度条展示编译 `llama.cpp`、Hugging Face 权重下载百分比、显存加载与接口自检进度。
-  - **关闭窗口不中断后台**：所有抢占、部署、保活与心跳流均独立后台运行。
-- **硬件仪表盘、实时积分与隐私脱敏**
-  - 节点卡片以 **图标 + 分级进度条** 直观展示 **显存 (VRAM)、CPU 占用、系统内存 (RAM)、磁盘占用、KV 槽位、实际运行时长**。
-  - 实时查询并高亮展示每个账号的 **剩余积分 (CU)**、消耗速率 (`CU/h`) 与预计可用时长。
-  - 顶部一键 **🔒 脱敏开关**（默认开启），自动隐藏邮箱与 API Key，并支持单项显隐与一键复制。
-- **防 KV 池溢出调优 & v2.10 持久保活守护**
-  - 96GB G4 默认开启 `Q8_0` + `q8_0` KV 量化 + `768K` 统一上下文池 + `safe_kv_pool` (`3 × 256K`) + `64GB` 内存前缀缓存 + `MTP` 加速 + `Vision` 视觉。
-  - v2.10 保活机制：30s 原生 Python 心跳流防断连 + 远端 Jupyter 内核真实 `conns` 核验 + 幽灵 `conns=1` 自愈 + Windows 计划任务每 2 分钟无黑窗自动守护（仅手动停保活时暂停）。
-- **无痛升级（不覆盖个人数据）**
-  - 提供 Windows 安装版（免管理员权限）与绿色便携版，应用右上角点 **「检查更新」** 即可自动校验 `SHA256SUMS.txt` 并静默升级。
-  - 程序与数据严格分离：配置、凭证、密钥与日志全部存在 `%LOCALAPPDATA%\Qwen4Console`，升级绝不丢失配置。
+- **🔄 滚动抢占 & 自动守护引擎（`v1.2.0+`）**
+  - 在账号列表中直接**勾选多个账号加入滚动队列**，支持自由调整轮换顺位；
+  - 支持设置 **同时在线账号个数**（抢占与轮换期间至少保持目标台数在线）、**单账号运行时长上限**（默认 `0` = 不限时，运行至自动回收；设为如 `6h` 则到期且替代实例就绪后自动回收轮换）；
+  - 支持 **提前预热窗口**（默认在 12h 回收周期上限前 **提前 2 小时** 自动启动下一账号抢占，实现无缝热切换）；
+  - 顶部内置 **「滚动抢占」「自动保活」「断线重抢」** 三个独立快捷开关，随时一键启停。
+- **跨平台全套守护（Windows / macOS / Linux）**
+  - **Windows**：用户级计划任务（免管理员权限，无黑窗每 2 分钟巡检）+ 原生安装版应用内静默升级；
+  - **macOS**：`~/Library/LaunchAgents/com.qwen4console.watchdog.plist`（`launchd` 每 2 分钟自动守护）；
+  - **Linux**：用户级 `crontab` 自动守护，支持桌面 GUI 模式与无桌面服务器 `--web --no-browser` 模式。
+- **零滚动条双栏桌面工作台**
+  - 严格锁定视口高度，左栏多账号池 + 右栏聚焦流水线与「实时日志 / 在线节点」双标签面板，收缩窗口不乱行。
+  - 部署期间实时解析远端日志展示编译、权重下载百分比与耗时进度条；节点硬件以 **图标 + 彩色进度条** 展示显存/CPU/内存/磁盘；账号与节点积分 (CU) 采用独立金黄色高亮显示。
+- **多账号隔离 & 跨设备复用令牌**
+  - 内置一键生成 Google OAuth2 授权链接 → 粘贴授权码直接绑定；支持导出 **跨设备复用令牌 (`qwen4-auth-v1:...`)**，粘贴到其他电脑免登录导入。
+  - 全局 **🔒 脱敏开关**（默认开启），自动遮蔽邮箱与 API Key；网关探活内置直连失败自动回退系统代理 + 连续 3 次失败防抖。
 
 ---
 
-## 5 分钟快速上手（Windows 安装版）
+## 分系统安装与操作手册
 
-### 第 1 步：安装前置依赖 `google-colab-cli`
+> 无论使用哪种系统，前置均需安装官方 [`google-colab-cli`](https://pypi.org/project/google-colab-cli/)（国内环境请开启系统代理后再绑定账号与抢占）。
 
-```powershell
-pip install google-colab-cli
+### 一、Windows 10 / 11 操作手册（推荐安装版）
+
+1. **安装前置依赖**：
+   ```powershell
+   pip install google-colab-cli
+   ```
+   > 若使用 `uv` / `pipx` / 独立 venv 安装，启动控制台后在 **「参数与调优配置」→「网关、保活与系统设置」→「Colab CLI 路径」** 填入 `colab.exe` 完整路径即可。
+2. **下载并安装**：
+   - 前往 [Releases 最新版本](https://github.com/CleoCheng/qwen4-colab-console/releases/latest) 下载：
+     - **安装版（推荐）**：`Qwen4Console-Setup-vX.Y.Z.exe`（免管理员权限，默认装于 `%LOCALAPPDATA%\Programs\Qwen4Console`，支持应用内自动升级）
+     - **绿色便携版**：`Qwen4Console-Portable-vX.Y.Z-win64.zip`（解压后数据保存在同目录 `data/` 下）
+3. **数据与守护机制**：
+   - 个人配置、多账号凭证、SSH 密钥与日志统一保存在 `%LOCALAPPDATA%\Qwen4Console`，**升级绝不覆盖数据**；
+   - 启动保活后自动注册 Windows 计划任务 `Qwen4ColabKeepaliveWatchdog`（每 2 分钟无黑窗巡检，关闭控制台窗口不影响后台任务）。
+4. **应用内一键升级**：点击右上角 **「检查更新」→「立即下载并升级」**，自动校验 `SHA256SUMS.txt` 并静默升级重启。
+
+---
+
+### 二、macOS 操作手册（Apple Silicon / Intel）
+
+1. **安装前置依赖**：
+   ```bash
+   # 建议使用 pipx / uv 或独立 venv 安装（避免污染系统 Python）
+   brew install pipx    # 如尚未安装 pipx
+   pipx install google-colab-cli
+   # 验证可执行文件路径（控制台会自动探测 ~/.local/bin/colab 与 /opt/homebrew/bin/colab）
+   which colab
+   ```
+2. **方式 A：下载打包版（免配置 Python 环境）**：
+   ```bash
+   # 前往 Releases 下载 Qwen4Console-vX.Y.Z-macos-arm64.tar.gz 后解压：
+   tar -xzf Qwen4Console-v*.tar.gz
+   # 解除 macOS 首次下载隔离属性（未公证二进制必需）
+   xattr -dr com.apple.quarantine Qwen4Console
+   # 双击 Qwen4Console/start_console.command，或在终端运行：
+   ./Qwen4Console/start_console.command
+   ```
+3. **方式 B：从源码运行（Intel Mac 或开发者推荐）**：
+   ```bash
+   git clone https://github.com/CleoCheng/qwen4-colab-console.git
+   cd qwen4-colab-console
+   python3 -m venv .venv && source .venv/bin/activate
+   pip install -r requirements.txt
+   python3 app/desktop_app.py
+   ```
+4. **数据与守护机制**：
+   - 打包版个人数据独立存放在 `~/Library/Application Support/Qwen4Console`（覆盖更新程序目录不会丢失数据）；
+   - 启动保活后自动注册 macOS `LaunchAgent`（`~/Library/LaunchAgents/com.qwen4console.watchdog.plist`），每 2 分钟及登录后自动巡检；如需卸载守护可执行 `python3 keepalive/colab_keepalive.py uninstall-watchdog`。
+
+---
+
+### 三、Linux 操作手册（Ubuntu / Debian / CentOS / 无桌面服务器）
+
+#### 1. 桌面端 Linux（有 GNOME / KDE / X11 / Wayland）
+
+```bash
+# 1) 安装前置依赖
+pipx install google-colab-cli   # 或 python3 -m venv ~/.venv-colab && ~/.venv-colab/bin/pip install google-colab-cli
+
+# 2) 下载并解压 Releases 中的 Qwen4Console-vX.Y.Z-linux-x86_64.tar.gz
+tar -xzf Qwen4Console-v*.tar.gz
+cd Qwen4Console
+./start_console.sh
 ```
+> 有 Chrome / Chromium / Edge 时会自动以独立 `--app` 桌面窗口打开，否则自动使用系统默认浏览器打开 `http://127.0.0.1:<port>/`。
 
-> 控制台会自动探测 `PATH` 与 `~/.local/bin/colab.exe`；若安装在独立虚拟环境中，启动后在 **「参数与调优配置」→「Colab CLI 路径」** 填入 `colab.exe` 完整路径即可。
+#### 2. 无桌面 Linux 服务器（Headless VPS，24×7 无人值守）
 
-### 第 2 步：下载并安装控制台
-
-1. 前往 [Releases 页面](https://github.com/CleoCheng/qwen4-colab-console/releases/latest) 下载：
-   - **安装版（推荐）**：`Qwen4Console-Setup-vX.Y.Z.exe`（支持应用内一键自动升级）
-   - **便携版**：`Qwen4Console-Portable-vX.Y.Z-win64.zip`（数据存放在解压目录 `data/` 下）
-2. 安装并启动 **Qwen4 GPU 算力控制台**。
-
-### 第 3 步：绑定 Google 账号并开始抢占
-
-1. 点击右上角 **「+ 绑定账号 / 导入令牌」**：
-   - **首次绑定**：点击「在默认浏览器打开」完成 Google 授权，将页面给出的 `4/0A...` 授权码粘贴进绑定框即可；
-   - **多设备复用**：在已绑定设备上点 **「📋 跨设备令牌」** 复制，直接粘贴到另一台电脑的同一个绑定框即可免登录导入。
-2. 点击账号卡片上的 **「▶ 抢占」**（或多账号顶部 **「▶ 抢占空闲」**）：
-   - 抢占成功后会自动触发无头编译、权重下载、启动模型与持久保活，卡片会实时展示每步进度与耗时。
-3. 部署完成后，在 **「在线节点硬件与 API 接入」** 一键复制 **OpenAI API / Anthropic API / API Key / 模型名** 填入客户端即可使用。
-
-> **需要多节点固定入口？** 按 [docs/VPS_GATEWAY.md](docs/VPS_GATEWAY.md) 部署网关后，在控制台 **「参数与调优配置」** 开启 **「启用多节点 VPS 负载均衡网关」** 并填入网关域名、VPS IP 与 SSH 隧道私钥即可自动聚合多台实例。
+- **方式 A：Web 控制台 + SSH 端口转发访问**：
+  ```bash
+  # 在服务器上启动无浏览器 Web 控制台（固定监听本机回环 127.0.0.1:18899）
+  nohup ./Qwen4Console --web --no-browser --port 18899 > console.log 2>&1 &
+  # 在本地电脑通过 SSH 隧道安全打开控制台 UI：
+  ssh -L 18899:127.0.0.1:18899 user@your-linux-server
+  # 随后本地浏览器访问 http://127.0.0.1:18899/ 即可像桌面端一样操作多账号与滚动抢占！
+  ```
+- **方式 B：纯命令行无人值守脚本**（仓库 `colab-gpu-provisioner/` 已内置）：
+  - `linux_auto_deploy.sh`：自动停保活 → 无头部署模型 → 回连网关 → 恢复保活；
+  - `linux_ensure_provision.sh`：配合 `*/3 * * * *` cron 自动检测掉线并重抢；
+  - `linux_report_balance.py`：配合 `* * * * *` cron 实时向网关上报账号剩余积分。
+- **数据与守护机制**：
+  - 打包版个人数据保存在 `~/.local/share/Qwen4Console`（支持 `XDG_DATA_HOME` 或 `QWEN4_DATA_DIR` 覆盖）；
+  - 启动保活后自动向当前用户 `crontab` 注册每 2 分钟巡检条目（`# Qwen4ColabKeepaliveWatchdog`），可通过 `crontab -l` 查看。
 
 ---
 
-## 客户端接入对照
+## 快速使用指南（全平台通用）
+
+1. **绑定 1 个或多个 Google 账号**：
+   - 点击左栏 **「+ 绑定账号」**：首次绑定点「在默认浏览器打开」完成 Google 授权并粘贴 `4/0A...` 授权码；
+   - 多台设备同步同一账号：在已绑定设备点 **「📋 令牌」** 复制 `qwen4-auth-v1:...` 长效复用令牌，直接粘贴到另一台设备的绑定框即可免登录绑定。
+2. **开启滚动抢占（推荐多账号场景）**：
+   - 在左栏勾选参与滚动轮换的账号（或在 **「⚙ 滚动规则」** 中批量选择并调整顺位）；
+   - 设置 **同时在线账号个数**（如 `2`）、**单账号运行时长限制**（默认 `0` 不限时，或设如 `6` 小时）、**默认回收周期**（默认 `12` 小时）与 **提前预热窗口**（默认 `2` 小时）；
+   - 打开 **「滚动抢占」「自动保活」「断线重抢」** 开关，控制台即自动维持目标在线台数并在回收前 2 小时提前抢占下一账号无缝接管。
+3. **接入客户端**：
+   - 在右栏切换 **「⬢ 在线节点」** 或左侧 **「节点与 API 接入」**，一键复制 **OpenAI API**（Codex / Cursor / CherryStudio）、**Anthropic API**（Claude Code）与 **API Key**。
 
 | 客户端 | 协议类型 | Base URL | Model |
 |---|---|---|---|
-| **Codex / Cursor / CherryStudio / OpenAI SDK** | OpenAI 兼容 | 节点卡片复制 `OpenAI API`（以 `/v1` 结尾） | `Qwen4-35B-A3B-Uncensored` |
-| **Claude Code / Anthropic SDK** | Anthropic 兼容 | 节点卡片复制 `Anthropic API`（不带 `/v1`） | `Qwen4-35B-A3B-Uncensored` |
-
-> 若本机安装了 [CC Switch](https://github.com/farion1231/cc-switch)，开启配置中的 `sync_ccswitch` 后会在部署完成时自动备份并同步 Claude Code 与 Codex 配置。
+| **Codex / Cursor / CherryStudio / OpenAI SDK** | OpenAI 兼容 | 复制 `OpenAI API`（以 `/v1` 结尾） | `Qwen4-35B-A3B-Uncensored` |
+| **Claude Code / Anthropic SDK** | Anthropic 兼容 | 复制 `Anthropic API`（不带 `/v1`） | `Qwen4-35B-A3B-Uncensored` |
 
 ---
 
-## 从源码运行与测试
+## 从源码运行与开发测试
 
-```powershell
+```bash
 git clone https://github.com/CleoCheng/qwen4-colab-console.git
 cd qwen4-colab-console
-python -m pip install -r requirements.txt
+python3 -m pip install -r requirements-dev.txt
+
+# 零泄漏安全检查 + 全量单元测试
+python3 scripts/leak_check.py
+pytest -v
 
 # 启动桌面控制台
-python app\desktop_app.py
-# 或浏览器模式启动
-python app\desktop_app.py --web
-```
-
-运行自动化测试与零泄漏安全检查：
-
-```powershell
-python -m pip install -r requirements-dev.txt
-python scripts\leak_check.py
-pytest -v
+python3 app/desktop_app.py
 ```
 
 ---
@@ -141,33 +197,26 @@ pytest -v
 
 ```text
 qwen4-colab-console/
-├── app/                     # 桌面控制台（纯标准库 HTTP API + 多账号池 + 自动更新 + WebView2 前端）
+├── app/                     # 跨平台控制台核心（零依赖本地 HTTP API + 多账号池 + 滚动调度 + 前端）
 │   ├── accounts.py          # 多账号隔离凭证管理、并行抢占/部署进度解析与智能批量调度
-│   ├── backend.py           # 状态聚合器（单机/网关双模式 + 积分回填 + 硬件遥测）
-│   ├── desktop_app.py       # 桌面窗口与无弹窗 --worker 后台子进程统一入口
-│   ├── paths.py             # 源码模式 / 安装版数据目录隔离与脚本 LF 规范化
+│   ├── scheduler.py         # 滚动抢占引擎（预热窗口 / 并发兜底 / 时长轮换 / 自动保活 / 断线重抢）
+│   ├── backend.py           # 状态聚合器（双模式 + 抗抖动代理回退 + 积分回填 + 硬件遥测）
+│   ├── desktop_app.py       # Windows / macOS / Linux 桌面窗口与无弹窗 --worker 入口
+│   ├── paths.py             # 跨平台数据目录解析与脚本 LF 规范化
 │   ├── server.py            # 127.0.0.1 本地 API 服务（X-App-Token CSRF 防护）
-│   ├── updater.py           # GitHub Releases 版本检测、SHA-256 校验与静默升级
-│   └── ui/                  # 深色主题前端界面（index.html / app.js / styles.css）
-├── keepalive/               # Colab 流水线调度与 v2.10 持久保活守护
+│   ├── updater.py           # 多平台 GitHub Releases 检测、SHA-256 校验与升级
+│   └── ui/                  # 零滚动条深色双栏工作台前端（index.html / app.js / styles.css）
+├── keepalive/               # 跨平台流水线调度与 v2.10 持久保活守护（Task Scheduler / launchd / cron）
 ├── colab-gpu-provisioner/   # GPU 抢占器、无头部署、反向隧道脚本、CC Switch 同步及 Linux 无人值守脚本
-├── dreammeet-gateway/       # 可选 VPS 多节点负载均衡网关（零依赖 Python 3 + BBR + 硬件/积分遥测）
-├── packaging/               # PyInstaller .spec、Inno Setup .iss、Windows 打包与发版说明脚本
+├── dreammeet-gateway/       # 可选 VPS 多节点负载均衡网关（纯 Python 3 标准库 + BBR + 遥测）
+├── packaging/               # Windows / macOS / Linux 打包脚本与 Inno Setup / PyInstaller 配置
 ├── scripts/leak_check.py    # 自动化防泄漏安检（CI 强制拦截密钥/IP/邮箱/个人配置）
 ├── docs/
 │   ├── CONFIGURATION.md     # 全部可配置项完整手册
 │   └── VPS_GATEWAY.md       # 可选 VPS 多节点负载均衡网关部署指南
-├── LICENSE                  # PolyForm Noncommercial License 1.0.0（禁止商用）
-└── NOTICE                   # 版权与非商业用途声明
+├── LICENSE                  # PolyForm Noncommercial License 1.0.0 + 附加合规条款
+└── NOTICE                   # 版权、非商用与禁止违法违规使用声明
 ```
-
----
-
-## 详细文档
-
-- 全部可配置项说明：[docs/CONFIGURATION.md](docs/CONFIGURATION.md)
-- 可选 VPS 多节点负载均衡网关部署：[docs/VPS_GATEWAY.md](docs/VPS_GATEWAY.md)
-- 版本发布历史：[GitHub Releases](https://github.com/CleoCheng/qwen4-colab-console/releases)
 
 ---
 

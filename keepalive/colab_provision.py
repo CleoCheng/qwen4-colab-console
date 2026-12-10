@@ -513,13 +513,13 @@ def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True,
                     except Exception:
                         pass
                 if time.monotonic() - t0 > timeout:
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, **ka._no_window_kwargs())
+                    ka.kill_pid(proc.pid, tree=True)
                     lf.write("\n[TIMEOUT] deploy_qwen4.py exceeded %ds\n" % timeout)
                     return -1
             proc.wait(timeout=30)
             return proc.returncode
         except Exception as e:
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, **ka._no_window_kwargs())
+            ka.kill_pid(proc.pid, tree=True)
             lf.write("\n[ERROR] %s: %s\n" % (type(e).__name__, e))
             return -2
 
@@ -889,9 +889,11 @@ def _run_pipeline(cfg, extra_args=None):
     else:
         py_exe = sys.executable
         if cfg.get("colab_exe"):
-            cand_py = Path(cfg["colab_exe"]).with_name("python.exe")
-            if cand_py.exists():
-                py_exe = str(cand_py)
+            for py_name in ("python.exe", "python3", "python"):
+                cand_py = Path(cfg["colab_exe"]).with_name(py_name)
+                if cand_py.exists():
+                    py_exe = str(cand_py)
+                    break
         prov_cmd = [py_exe] + args
 
     try:
@@ -1049,8 +1051,7 @@ def cmd_stop(cfg):
         else:
             for target_pid in (pid, wpid):
                 if target_pid and ka.pid_running(target_pid):
-                    subprocess.run(["taskkill", "/PID", str(target_pid), "/T", "/F"],
-                                   capture_output=True, **ka._no_window_kwargs())
+                    ka.kill_pid(target_pid, tree=True)
                     wlog("优雅停止超时，已树杀 PID %d" % target_pid)
     WRAPPER_PID.unlink(missing_ok=True)
     if stop_f.exists():

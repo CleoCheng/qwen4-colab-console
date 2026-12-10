@@ -19,7 +19,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -93,22 +95,42 @@ def parse_release_payload(data: dict[str, Any], repo: str, current_version: str 
     installer_asset: Optional[dict[str, Any]] = None
     portable_asset: Optional[dict[str, Any]] = None
     checksums_asset: Optional[dict[str, Any]] = None
+    platform_asset: Optional[dict[str, Any]] = None
+
+    import platform as _plat
+    cur_sys = sys.platform
+    cur_arch = (_plat.machine() or "").lower()
 
     for a in assets:
         if not isinstance(a, dict):
             continue
         name = str(a.get("name") or "")
+        low = name.lower()
         info = {
             "name": name,
             "url": str(a.get("browser_download_url") or ""),
             "size": int(a.get("size") or 0),
         }
-        if name.startswith(INSTALLER_ASSET_PREFIX) and name.lower().endswith(".exe"):
+        if name.startswith(INSTALLER_ASSET_PREFIX) and low.endswith(".exe"):
             installer_asset = info
-        elif name.startswith(PORTABLE_ASSET_PREFIX) and name.lower().endswith(".zip"):
+        elif name.startswith(PORTABLE_ASSET_PREFIX) and low.endswith(".zip"):
             portable_asset = info
         elif name == CHECKSUMS_ASSET_NAME:
             checksums_asset = info
+        elif cur_sys == "darwin" and "macos" in low and (low.endswith(".tar.gz") or low.endswith(".zip") or low.endswith(".dmg")):
+            if ("arm64" in cur_arch or "aarch64" in cur_arch) and "arm64" in low:
+                platform_asset = info
+            elif platform_asset is None:
+                platform_asset = info
+        elif cur_sys.startswith("linux") and "linux" in low and (low.endswith(".tar.gz") or low.endswith(".zip")):
+            if ("aarch64" in cur_arch or "arm64" in cur_arch) and "arm64" in low:
+                platform_asset = info
+            elif platform_asset is None:
+                platform_asset = info
+
+    if cur_sys != "win32" and platform_asset is not None:
+        portable_asset = platform_asset
+        installer_asset = None
 
     return {
         "ok": True,
@@ -122,6 +144,7 @@ def parse_release_payload(data: dict[str, Any], repo: str, current_version: str 
         "html_url": str(data.get("html_url") or f"https://github.com/{repo}/releases"),
         "has_update": is_newer_version(latest_ver, current_version) if latest_ver else False,
         "is_frozen": is_frozen(),
+        "platform": cur_sys,
         "installer_asset": installer_asset,
         "portable_asset": portable_asset,
         "checksums_asset": checksums_asset,
@@ -350,10 +373,17 @@ class UpdateManager:
                         self._state["phase"] = "ready"
                         self._state["message"] = f"已启动安装程序：{target_path.name}（源码模式不自动退出当前窗口）"
             else:
+                try:
+                    if sys.platform == "darwin":
+                        subprocess.Popen(["open", str(target_path.parent)])
+                    elif sys.platform.startswith("linux") and shutil.which("xdg-open"):
+                        subprocess.Popen(["xdg-open", str(target_path.parent)])
+                except Exception:
+                    pass
                 with self._lock:
                     self._state["phase"] = "ready"
                     self._state["percent"] = 100
-                    self._state["message"] = f"更新包已下载至: {target_path}"
+                    self._state["message"] = f"更新包已下载并校验通过：{target_path}（解压覆盖程序目录后重启即可，数据目录不受影响）"
         except Exception as exc:
             with self._lock:
                 self._state["phase"] = "error"

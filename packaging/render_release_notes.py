@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Generate Markdown release notes for GitHub Releases."""
+"""Generate Markdown release notes for GitHub Releases (Windows / macOS / Linux)."""
 
 from __future__ import annotations
 
@@ -11,19 +11,23 @@ from pathlib import Path
 def render(version: str) -> str:
     return f"""## Qwen4 GPU 算力控制台 v{version}
 
-### 安装与升级方式
-- **Windows 安装版（推荐）**：下载 `Qwen4Console-Setup-v{version}.exe` 双击安装（无需管理员权限，默认安装至 `%LOCALAPPDATA%\\Programs\\Qwen4Console`）。
-  - 后续发版后，只需在应用右上角点击 **「检查更新」→「立即下载并静默升级」** 即可自动校验 `SHA256SUMS.txt` 并无损升级。
-  - 所有个人配置、API Key、SSH 隧道密钥与日志独立保存在 `%LOCALAPPDATA%\\Qwen4Console`，升级与重装不会覆盖你的数据。
-- **绿色便携版**：下载 `Qwen4Console-Portable-v{version}-win64.zip` 解压即可运行（数据保存在同目录 `data/` 下）。
-- **校验文件**：`SHA256SUMS.txt` 提供各安装包 SHA-256 哈希校验值。
+> ⚠️ **授权声明**：本项目依据 **PolyForm Noncommercial License 1.0.0 + 附加合规条款** 发布，**仅限个人学习与技术研究，严禁商用与任何违法违规用途**。
 
-### 核心能力
-- **双模式可选**：支持 **单机直连模式（免 VPS，自动出 Cloudflare 公网 API）** 与 **多节点 VPS 负载均衡模式** 一键切换。
-- **节点实时硬件监控**：实时展示各节点 GPU 型号与显存占用、CPU 型号与核数、系统内存、磁盘空间、量化 / KV / 上下文参数以及实际运行时长。
-- **节点凭证与脱敏保护**：每个节点卡片展示**所属账号（默认脱敏显示，可一键显隐/复制）**、OpenAI / Anthropic / 直连隧道 URL、模型名与可显隐 API Key；右上角提供全局 **「🔒 脱敏: 开/关」** 一键开关，截图/录屏零泄漏。
-- **应用内 Google Colab 账号授权与切换**：内置图形化 OAuth2 授权窗口，一键生成/复制授权链接或调起默认浏览器，粘贴授权码（`4/0A...`）即刻完成授权并自动识别账号余额与可用 GPU，无需命令行操作。
-- **全自动算力流水线**：Colab GPU 自动抢占 → 无头编译与防 KV 溢出部署（768K `q8_0` KV + `safe_kv_pool`）→ 持久保活（30s 心跳流 + 孤儿流自愈 + 无黑窗自动守护）。
+### 多平台下载与升级方式
+- **Windows 10/11**：
+  - 安装版（推荐）：`Qwen4Console-Setup-v{version}.exe`（免管理员权限，应用右上角点 **「检查更新 → 立即升级」** 可自动校验 `SHA256SUMS.txt` 无损静默升级；用户数据保存在 `%LOCALAPPDATA%\\Qwen4Console`）。
+  - 绿色便携版：`Qwen4Console-Portable-v{version}-win64.zip`（解压即用，数据存在同目录 `data/`）。
+- **macOS (Apple Silicon / Intel)**：
+  - 下载 `Qwen4Console-v{version}-macos-arm64.tar.gz` 解压，首次执行 `xattr -dr com.apple.quarantine Qwen4Console` 后双击 `start_console.command` 启动（用户数据独立保存在 `~/Library/Application Support/Qwen4Console`，后台自动注册 `LaunchAgent` 守护）。
+- **Linux (Ubuntu / Debian / CentOS / 无桌面服务器)**：
+  - 下载 `Qwen4Console-v{version}-linux-x86_64.tar.gz` 解压，运行 `./start_console.sh`（有桌面自动弹出应用窗口，无桌面服务器自动启动 `--web --no-browser` 本地 Web 控制台；用户数据保存在 `~/.local/share/Qwen4Console`，后台自动注册 `crontab` 守护）。
+- **校验文件**：`SHA256SUMS.txt` 提供全部平台安装包的 SHA-256 哈希值。
+
+### 核心能力一览
+- **🔄 滚动抢占 & 自动守护引擎**：支持多账号勾选加入滚动队列、设定**同时在线台数**、**单账号时长上限（默认不限时）**与**默认 12h 回收前 2h 自动预热抢占**；内置 **滚动抢占 / 自动保活 / 断线自动重抢** 三项独立快捷开关。
+- **零外层滚动条双栏桌面工作台**：左栏多账号池 + 右栏聚焦流水线与「实时日志 / 在线节点」双标签面板，`1340×860` 至 `1020×680` 缩放不乱行、零外层滚动条。
+- **跨平台全套守护**：Windows 计划任务 / macOS `launchd` LaunchAgent / Linux `crontab` 每 2 分钟自动巡检；直连失败自动回退系统代理 + 网关 3 次失败防抖。
+- **多账号隔离 & 跨设备复用令牌**：控制台内一键 OAuth2 授权或粘贴 `qwen4-auth-v1:...` 跨设备令牌，实时金黄色积分余额 (CU) + 节点显存/CPU/内存/磁盘图标进度条 + 实时部署进度条 + 全局脱敏保护。
 """
 
 

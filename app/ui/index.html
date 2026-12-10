@@ -124,6 +124,29 @@
                   <button type="button" class="btn btn-secondary btn-xs" id="btn-batch-ka-start" data-acct-batch="keepalive_start_all">全部保活</button>
                   <button type="button" class="btn btn-ghost btn-xs" id="btn-batch-refresh" data-acct-batch="refresh_all" title="刷新全部账号与余额">↻ 刷新</button>
                 </div>
+                <div class="rolling-strip">
+                  <div class="rolling-switches">
+                    <label class="switch-pill sw-sky" id="lbl-sw-rolling" title="开启后按勾选账号顺序滚动抢占、提前预热并维持目标在线台数">
+                      <input type="checkbox" id="sw-rolling-enabled" />
+                      <span class="sw-dot"></span>
+                      <span>滚动抢占</span>
+                    </label>
+                    <label class="switch-pill sw-emerald" id="lbl-sw-autoka" title="检测到在线实例未开保活时自动拉起保活守护">
+                      <input type="checkbox" id="sw-auto-keepalive" checked />
+                      <span class="sw-dot"></span>
+                      <span>自动保活</span>
+                    </label>
+                    <label class="switch-pill sw-amber" id="lbl-sw-autoreprov" title="在线实例意外掉线或被回收时自动重启抢占补位">
+                      <input type="checkbox" id="sw-auto-reprovision" checked />
+                      <span class="sw-dot"></span>
+                      <span>断线重抢</span>
+                    </label>
+                  </div>
+                  <div class="rolling-strip-right">
+                    <span class="rolling-mini-info" id="rolling-status-mini">未选账号 · 并发 1 台</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-open-rolling-modal" title="设置滚动抢占账号顺序、在线台数、单账号时长与提前抢占时间">⚙ 滚动规则</button>
+                  </div>
+                </div>
               </div>
               <div class="accounts-list" id="ov-accounts-list">
                 <div class="empty-hint">正在检测已绑定的多账号配置...</div>
@@ -639,6 +662,82 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="btn-acct-edit-cancel">取消</button>
         <button type="button" class="btn btn-primary" id="btn-acct-edit-save">保存策略</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rolling Provisioning & Auto-Recovery Modal -->
+  <div class="modal-backdrop" id="rolling-modal" style="display:none;">
+    <div class="modal-box modal-box-lg">
+      <div class="modal-title">🔄 滚动抢占与自动守护策略</div>
+
+      <div class="roll-toggles-grid">
+        <label class="roll-toggle-card">
+          <input type="checkbox" id="rm-enabled" />
+          <div>
+            <div class="roll-toggle-title">启用滚动抢占</div>
+            <div class="roll-toggle-desc">按队列轮换并维持目标在线台数</div>
+          </div>
+        </label>
+        <label class="roll-toggle-card">
+          <input type="checkbox" id="rm-auto-ka" />
+          <div>
+            <div class="roll-toggle-title">自动保活</div>
+            <div class="roll-toggle-desc">实例在线自动拉起持久保活守护</div>
+          </div>
+        </label>
+        <label class="roll-toggle-card">
+          <input type="checkbox" id="rm-auto-reprov" />
+          <div>
+            <div class="roll-toggle-title">断线自动重抢</div>
+            <div class="roll-toggle-desc">实例意外掉线/被回收后自动补位</div>
+          </div>
+        </label>
+      </div>
+
+      <div class="field-row" style="margin-top:10px;">
+        <div class="field">
+          <label>同时在线账号个数（保证至少 N 台在线）</label>
+          <input type="number" id="rm-target" class="input input-sm" min="1" max="20" step="1" />
+        </div>
+        <div class="field">
+          <label>单账号运行时长限制（小时，0 = 不限时）</label>
+          <input type="number" id="rm-max-hours" class="input input-sm" min="0" max="168" step="0.5" />
+        </div>
+      </div>
+
+      <div class="field-row" style="margin-top:8px;">
+        <div class="field">
+          <label>默认实例回收周期（小时，默认 12h）</label>
+          <input type="number" id="rm-reclaim-hours" class="input input-sm" min="1" max="72" step="0.5" />
+        </div>
+        <div class="field">
+          <label>提前抢占预热窗口（小时，默认提前 2h）</label>
+          <input type="number" id="rm-lead-hours" class="input input-sm" min="0.1" max="12" step="0.5" />
+        </div>
+      </div>
+      <div class="roll-formula-hint" id="rm-formula-hint">当前规则：默认 12h 回收周期，运行满 10h 时自动提前启动下一账号抢占以保证无断档。</div>
+
+      <div class="roll-pool-box">
+        <div class="roll-pool-head">
+          <span style="font-size:12px;font-weight:600;color:#e2e8f0;">参与滚动抢占的账号队列（按先后顺序轮换）</span>
+          <div style="display:flex;gap:5px;">
+            <button type="button" class="btn btn-ghost btn-xxs" id="rm-sel-all">全选</button>
+            <button type="button" class="btn btn-ghost btn-xxs" id="rm-sel-cu">仅选有积分</button>
+            <button type="button" class="btn btn-ghost btn-xxs" id="rm-sel-none">清空</button>
+          </div>
+        </div>
+        <div class="roll-acct-list" id="rm-acct-list"></div>
+      </div>
+
+      <div class="roll-events-wrap">
+        <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;">最近滚动调度记录</div>
+        <pre class="log-box roll-events-box" id="rm-events-box">(暂无调度记录)</pre>
+      </div>
+
+      <div class="modal-actions" style="margin-top:12px;">
+        <button type="button" class="btn btn-ghost" id="btn-rm-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-rm-save">✓ 保存滚动策略</button>
       </div>
     </div>
   </div>

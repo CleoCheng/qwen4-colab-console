@@ -55,10 +55,17 @@ def data_root() -> Path:
         exe_dir = executable_dir()
         if (exe_dir / "portable.flag").exists():
             return exe_dir / "data"
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            return Path(local_app) / APP_SLUG
-        return Path.home() / f".{APP_SLUG.lower()}"
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / APP_SLUG
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA")
+            if local_app:
+                return Path(local_app) / APP_SLUG
+            return Path.home() / f".{APP_SLUG.lower()}"
+        xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+        if xdg:
+            return Path(xdg).expanduser() / APP_SLUG
+        return Path.home() / ".local" / "share" / APP_SLUG
     return bundle_root()
 
 

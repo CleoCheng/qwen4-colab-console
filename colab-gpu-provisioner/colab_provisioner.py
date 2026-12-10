@@ -30,7 +30,7 @@ from typing import Any, Optional
 
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
-DEFAULT_COLAB_EXE = Path.home() / ".local" / "bin" / "colab.exe"
+DEFAULT_COLAB_EXE = Path.home() / ".local" / "bin" / ("colab.exe" if os.name == "nt" else "colab")
 
 SESSION_LINE_RE = re.compile(
     r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s+\|\s+"

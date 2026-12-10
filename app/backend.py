@@ -33,6 +33,7 @@ from typing import Any, Callable, Optional
 
 from app import paths as app_paths
 from app.accounts import AccountPoolManager
+from app.scheduler import RollingScheduler
 from app.updater import UpdateManager
 from app.version import APP_VERSION, DEFAULT_UPDATE_REPO
 
@@ -63,6 +64,18 @@ def _decode_subprocess_output(raw: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+def _open_path_in_os(path: Path) -> None:
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 def _now_iso() -> str:
@@ -314,6 +327,11 @@ class OpsController:
             accounts_root=accounts_root,
             build_worker_cmd=lambda w, s, a, d: self._build_worker_cmd(w, s, a, detached=d),
             decode_output=_decode_subprocess_output,
+        )
+        sched_root = Path(accounts_root).parent if accounts_root else app_paths.data_root()
+        self.scheduler = RollingScheduler(
+            data_root=sched_root,
+            action_runner=lambda aid, act: self.accounts.run_account_action(aid, act),
         )
 
         self._gateway_cache: dict[str, Any] = {
@@ -639,6 +657,12 @@ class OpsController:
                 ma = msnap.get("account") if isinstance(msnap, dict) else None
                 if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
                     self._push_local_account_balance(cfg, ma, force=force_acct)
+            # Run rolling provisioning / pre-warm / auto-keepalive / drop-recovery scheduler tick
+            with self._lock:
+                gw_nodes_copy = copy.deepcopy(self._gateway_cache.get("nodes") or [])
+            gw_en = bool(cfg.get("gateway_enabled", True))
+            accts_snap = self.accounts.get_accounts_snapshot(gateway_enabled=gw_en, gateway_nodes=gw_nodes_copy)
+            self.scheduler.tick(accts_snap, gw_nodes_copy)
         except Exception:
             pass
 
@@ -949,6 +973,11 @@ class OpsController:
             "default_focus_id": default_focus_id,
         }
 
+        rolling_snap = self.scheduler.get_snapshot(accounts_list)
+        per_acct_roll = rolling_snap.get("per_account") or {}
+        for pa in accounts_list:
+            pa["rolling"] = per_acct_roll.get(pa["id"]) or {}
+
         return {
             "timestamp": _now_iso(),
             "app_version": APP_VERSION,
@@ -960,6 +989,7 @@ class OpsController:
             "gateway_enabled": gw_enabled,
             "accounts": accounts_list,
             "accounts_summary": accounts_summary,
+            "rolling": rolling_snap,
             "workflow": {
                 "stages": stages,
                 "phase": pipeline_phase or ("running" if has_active_session else "idle"),
@@ -1410,13 +1440,17 @@ class OpsController:
         return res
 
     def accounts_delete(self, account_id: str) -> dict[str, Any]:
+        self.scheduler.mark_intentional_stop(account_id)
         res = self.accounts.delete_profile(account_id)
         if res.get("ok"):
+            self.scheduler.remove_account(account_id)
             self._record_event("accounts_delete", True, f"已移除账号 ({account_id})")
         return res
 
     def accounts_action(self, account_id: str, action: str) -> dict[str, Any]:
         with self._action_lock:
+            if account_id != "all" and action in ("stop_instance", "nightly"):
+                self.scheduler.mark_intentional_stop(account_id)
             if account_id == "all":
                 res = self.accounts.run_batch_action(action)
             else:
@@ -1432,6 +1466,30 @@ class OpsController:
             else:
                 self.trigger_remote_refresh()
             return res
+
+    # ---------- Rolling Provisioning & Recovery Scheduler Controls ----------
+
+    def rolling_update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        valid_ids = {p["id"] for p in self.accounts.list_profiles()}
+        cfg = self.scheduler.update_config(payload, valid_account_ids=valid_ids)
+        msg = (
+            f"滚动抢占配置已更新：{'已开启' if cfg['enabled'] else '已关闭'} · "
+            f"队列 {len(cfg['account_ids'])} 账号 · 目标 {cfg['target_concurrent']} 台在线"
+        )
+        self._record_event("rolling_config", True, msg)
+        if cfg["enabled"] or cfg["auto_keepalive_enabled"] or cfg["auto_reprovision_on_drop"]:
+            self.trigger_remote_refresh()
+        return {"ok": True, "config": cfg, "message": msg}
+
+    def rolling_toggle_account(self, account_id: str, selected: bool) -> dict[str, Any]:
+        if not self.accounts.get_profile(account_id):
+            return {"ok": False, "error": f"账号不存在: {account_id}"}
+        cfg = self.scheduler.set_account_selected(account_id, selected)
+        msg = f"已{'加入' if selected else '移出'}滚动抢占队列（当前共 {len(cfg['account_ids'])} 个账号）"
+        self._record_event("rolling_account", True, msg)
+        if cfg.get("enabled"):
+            self.trigger_remote_refresh()
+        return {"ok": True, "config": cfg, "message": msg}
 
     def colab_auth_logout(self) -> dict[str, Any]:
         cfg = ka.load_config()
@@ -1587,15 +1645,13 @@ class OpsController:
                 return {"ok": ok, "message": msg, "detail": out}
 
             if action == "open_logs_dir":
-                if os.name == "nt":
-                    os.startfile(str(KA_DIR))  # type: ignore[attr-defined]
+                _open_path_in_os(KA_DIR)
                 return {"ok": True, "message": f"已打开目录: {KA_DIR}"}
 
             if action == "open_keys_dir":
                 kdir = Path(ka.load_config()["provisioner_dir"]) / "keys"
                 kdir.mkdir(parents=True, exist_ok=True)
-                if os.name == "nt":
-                    os.startfile(str(kdir))  # type: ignore[attr-defined]
+                _open_path_in_os(kdir)
                 return {"ok": True, "message": f"已打开密钥目录: {kdir}"}
 
             raise ValueError(f"未知操作: {action}")

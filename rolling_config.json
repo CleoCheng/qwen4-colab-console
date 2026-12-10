@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "account_ids": [],
+  "target_concurrent": 1,
+  "max_runtime_hours": 0.0,
+  "default_reclaim_hours": 12.0,
+  "preempt_lead_hours": 2.0,
+  "auto_keepalive_enabled": true,
+  "auto_reprovision_on_drop": true
+}

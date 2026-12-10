@@ -669,3 +669,137 @@ def test_gateway_poll_debounce_and_slots_throttle(tmp_path: Path, monkeypatch):
     ctl._poll_gateway_once()
     assert ctl._gateway_cache["ok"] is True
     assert ctl._gw_fail_streak == 0
+
+
+def test_rolling_scheduler_prewarm_handover_keepalive_and_drops(tmp_path: Path):
+    """Verify rolling pre-warm (2h before 12h reclaim), max-runtime graceful handover
+    preserving target_concurrent, auto-keepalive toggle, and drop auto-reprovision."""
+    from app.scheduler import RollingScheduler
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path,
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+
+    def _acct(aid, *, online=False, ep="gpu-1", prov=False, dep=False, ka=True, ka_stop=False):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": ([{"name": "auto-g4", "hardware": "G4", "endpoint": ep}] if online else []),
+            "provision": {"provisioning": prov, "running": prov or dep},
+            "deploy": {"deploying": dep},
+            "keepalive": {"running": ka, "manual_stopped": ka_stop},
+        }
+
+    # 1. Unlimited runtime (0h), default 12h reclaim, 2h lead -> pre-warm at 10h
+    sched.update_config({
+        "enabled": True,
+        "account_ids": ["a1", "a2", "a3"],
+        "target_concurrent": 1,
+        "max_runtime_hours": 0.0,
+        "default_reclaim_hours": 12.0,
+        "preempt_lead_hours": 2.0,
+        "auto_keepalive_enabled": True,
+        "auto_reprovision_on_drop": True,
+    })
+
+    t0 = 1_700_000_000.0
+    # At t0 all idle -> starts a1
+    sched.tick([_acct("a1"), _acct("a2"), _acct("a3")], now=t0)
+    assert dispatched == [("a1", "provision_start")]
+    dispatched.clear()
+
+    # a1 comes online at t0 + 300s (without keepalive yet) -> auto_keepalive kicks in, no a2 start
+    sched.tick([_acct("a1", online=True, ep="ep-a1", ka=False), _acct("a2"), _acct("a3")], now=t0 + 300)
+    assert dispatched == [("a1", "keepalive_start")]
+    dispatched.clear()
+
+    # At +9.5h: a1 healthy & not yet in 2h pre-warm window -> nothing dispatched
+    sched.tick([_acct("a1", online=True, ep="ep-a1"), _acct("a2"), _acct("a3")], now=t0 + 300 + 9.5 * 3600)
+    assert dispatched == []
+
+    # At +10.1h (<=2h before 12h reclaim): pre-warm starts a2 while a1 keeps serving!
+    sched.tick([_acct("a1", online=True, ep="ep-a1"), _acct("a2"), _acct("a3")], now=t0 + 300 + 10.1 * 3600)
+    assert dispatched == [("a2", "provision_start")]
+    dispatched.clear()
+
+    # 2. Fixed max_runtime_hours=6h: must NOT retire a1 until replacement a2 is online!
+    sched.update_config({"max_runtime_hours": 6.0, "preempt_lead_hours": 2.0})
+    # a1 is 10.2h (>6h), a2 still provisioning -> keep a1 alive to guarantee target_concurrent=1
+    sched.tick([_acct("a1", online=True, ep="ep-a1"), _acct("a2", prov=True), _acct("a3")], now=t0 + 300 + 10.2 * 3600)
+    assert dispatched == []
+
+    # Now a2 comes online -> a1 is gracefully stopped while a2 serves seamlessly!
+    sched.tick([_acct("a1", online=True, ep="ep-a1"), _acct("a2", online=True, ep="ep-a2"), _acct("a3")], now=t0 + 300 + 10.3 * 3600)
+    assert dispatched == [("a1", "stop_instance")]
+    dispatched.clear()
+
+    # 3. Standalone drop recovery (rolling OFF, auto_reprovision_on_drop ON)
+    sched.update_config({"enabled": False, "auto_reprovision_on_drop": True, "auto_keepalive_enabled": False})
+    # Observe a2 online, then a2 drops unexpectedly -> auto re-provisions a2
+    sched.tick([_acct("a1"), _acct("a2", online=True, ep="ep-a2", ka=False)], now=t0 + 40000)
+    assert dispatched == []  # auto_keepalive_enabled=False -> does NOT auto-start keepalive
+    sched.tick([_acct("a1"), _acct("a2", online=False)], now=t0 + 40100)
+    assert dispatched == [("a2", "provision_start")]
+    dispatched.clear()
+
+    # Intentional stop must NOT trigger drop recovery
+    sched.tick([_acct("a3", online=True, ep="ep-a3")], now=t0 + 40200)
+    sched.mark_intentional_stop("a3", now=t0 + 40250)
+    sched.tick([_acct("a3", online=False)], now=t0 + 40260)
+    assert dispatched == []
+
+
+def test_rolling_http_api_routes(tmp_path: Path, monkeypatch):
+    """POST /api/rolling/account & /api/rolling/config persist and reflect in /api/snapshot."""
+    from app import backend as b
+    from app.server import start_embedded_server
+
+    ctl = b.OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    fake_creds = {
+        "type": "authorized_user",
+        "client_id": "cid.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-test",
+        "refresh_token": "1//test-refresh-token",
+    }
+    m1 = ctl.accounts.save_profile_credentials(fake_creds, {"email": "r1@example.com", "balance_cu": 500.0})
+    m2 = ctl.accounts.save_profile_credentials(fake_creds, {"email": "r2@example.com", "balance_cu": 800.0})
+
+    srv, _th, token, port = start_embedded_server(ctl, host="127.0.0.1", port=0)
+    hdr = {"X-App-Token": token, "Content-Type": "application/json"}
+    try:
+        st, _, raw = _req(port, "POST", "/api/rolling/account", body={"account_id": m1["id"], "selected": True}, headers=hdr)
+        assert st == 200 and json.loads(raw)["config"]["account_ids"] == [m1["id"]]
+
+        st2, _, raw2 = _req(
+            port,
+            "POST",
+            "/api/rolling/config",
+            body={
+                "enabled": True,
+                "account_ids": [m1["id"], m2["id"]],
+                "target_concurrent": 2,
+                "max_runtime_hours": 8,
+                "default_reclaim_hours": 12,
+                "preempt_lead_hours": 2,
+                "auto_keepalive_enabled": True,
+                "auto_reprovision_on_drop": True,
+            },
+            headers=hdr,
+        )
+        assert st2 == 200
+        d2 = json.loads(raw2)
+        assert d2["config"]["target_concurrent"] == 2
+        assert d2["config"]["max_runtime_hours"] == 8.0
+
+        st3, _, raw3 = _req(port, "GET", "/api/snapshot", headers={"X-App-Token": token})
+        assert st3 == 200
+        snap = json.loads(raw3)
+        assert snap["rolling"]["pool_count"] == 2
+        assert snap["rolling"]["config"]["enabled"] is True
+        assert any(a["rolling"]["in_rolling"] and a["rolling"]["order"] == 1 for a in snap["accounts"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
