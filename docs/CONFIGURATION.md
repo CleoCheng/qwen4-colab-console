@@ -21,7 +21,7 @@
 | `gateway_enabled` | `bool` | `false`（安装版初始） | 否 | **是否启用多节点 VPS 负载均衡网关**。`false` = 单机直连模式（免 VPS，部署后通过 Cloudflare Quick Tunnel 暴露公网 API，节点卡片直接展示可复制）；`true` = 多节点负载均衡模式（需要填写下方 `sg_*` 项并放入 SSH 隧道私钥）。 |
 | `session` | `string` | `""` | 否 | 目标 Colab 会话名。**推荐留空**，留空时自动跟随抢占器生成的 `state/success.json`（重建实例后自动跟进新会话）。 |
 | `colab_exe` | `string` | `""` | 否 | `colab.exe` / `colab` 可执行文件完整路径。留空时自动按 `~/.local/bin/colab(.exe)` → 系统 `PATH` 查找。 |
-| `colab_account` | `string` | `""` | 否 | 节点所属 Google 账号显示覆写。**推荐留空**（自动读取当前 `colab` 登录账号邮箱，并在界面默认脱敏显示，支持一键显隐）。 |
+| `colab_account` | `string` | `""` | 否 | 兼容旧单机模式时的所属账号显示覆写。多账号池模式下由各账号独立 `profile.json` 自动管理，**推荐留空**。 |
 | `node_label` | `string` | `""` | 否 | 本机节点自定义备注名（如 `win-g4` / `seoul-g4`），便于多机部署时快速区分。 |
 | `colab_auth` | `string` | `"oauth2"` | 否 | 传给 `colab --auth` 的认证方式（`oauth2` / `api`）。 |
 | `provisioner_dir` | `string` | 自动定位 | 否 | 抢占与部署脚本及 `state/`、`keys/` 所在目录。安装版自动初始化为 `%LOCALAPPDATA%\Qwen4Console\provisioner`。 |
@@ -32,7 +32,7 @@
 | `min_interval` | `int` | `300` | 否 | 保活巡检随机间隔下限（秒），允许范围 `60 ~ 3600`。 |
 | `max_interval` | `int` | `480` | 否 | 保活巡检随机间隔上限（秒），允许范围 `60 ~ 3600`。 |
 | `idle_restart_rounds` | `int` | `3` | 否 | 挂接保活流后，若远端 Jupyter 内核连续 N 轮仍为 `IDLE`（说明内核通道卡死），自动执行 `colab restart-kernel` 自愈并重挂。设为 `0` 关闭自愈。 |
-| `keepalive_stream_cmd` | `string` | 内置 30s 心跳 + `tail -F` | 否 | 保活流执行的远端 Jupyter cell 命令。默认每 30 秒输出一条轻量时间戳心跳并跟踪 `/content/llama-server.log`，防止代理空闲断开和 Colab 25 分钟空闲回收。 |
+| `keepalive_stream_cmd` | `string` | 内置 30s Python 心跳流 | 否 | v2.10 保活流执行的远端 Jupyter cell 命令。默认每 30 秒输出原生时间戳心跳（实时刷新 Jupyter `last_activity`），防止代理空闲断开与 Colab 空闲回收。 |
 | `update_repo` | `string` | `"CleoCheng/qwen4-colab-console"` | 否 | 应用内「检查更新」查询的 GitHub 仓库（格式 `owner/repo`）。如果你 Fork 了本项目自行发版，改为你自己的仓库名即可。 |
 | `github_token` | `string` | `""` | 否 | 可选 GitHub Personal Access Token。**公开仓库无需填写**；若你将 `update_repo` 改为私有仓库，可填入具备 `Contents: Read-only` 权限的 Token 以启用自动更新。 |
 
