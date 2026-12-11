@@ -847,7 +847,7 @@
     const btnNightly = document.getElementById("btn-nightly");
     if (btnNightly) {
       btnNightly.disabled = Boolean(!focused || !fHasSess || fIsDep);
-      btnNightly.title = !fHasSess ? "当前无在线旧实例，直接点「启动抢占」即可" : (fIsDep ? "部署进行中，暂不可停旧抢新" : "释放当前旧实例并立即抢占新实例");
+      btnNightly.title = !fHasSess ? "当前无在线实例，直接点「启动抢占」即可" : (fIsDep ? "部署进行中，暂不可释放重抢" : "立即释放当前 GPU 实例并马上重启抢占");
     }
     const btnKaStart = document.getElementById("btn-ka-start");
     if (btnKaStart) {
@@ -1108,11 +1108,15 @@
         }
 
         // Strict state-machine buttons for this account card
+        const s0Name = hasSess ? (sess[0].name || "auto-g4") : "";
+        const s0Hw = hasSess ? (sess[0].hardware || "GPU") : "";
         let btnSlot1 = "";
         if (isProvisioning) {
           btnSlot1 = `<button type="button" class="btn btn-warn btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_stop">■ 停抢</button>`;
-        } else if (isDeploying || hasSess) {
-          btnSlot1 = `<button type="button" class="btn btn-online-done btn-xs" disabled title="该账号已持有在线 GPU 实例，无需重复抢占；如需换机请聚焦后点「收工停旧抢新」">✓ 已抢到</button>`;
+        } else if (isDeploying) {
+          btnSlot1 = `<button type="button" class="btn btn-online-done btn-xs" disabled title="实例已分配，模型正在自动部署中">✓ 已抢到</button>`;
+        } else if (hasSess) {
+          btnSlot1 = `<button type="button" class="btn btn-warn-outline btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="release_reprovision" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 当前的 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)}) 并立刻重新抢占？（会先停保活、释放旧实例并马上启动新一轮抢占与部署）" title="快到期时一键释放当前实例并立即重启抢占">↻ 释放重抢</button>`;
         } else {
           btnSlot1 = `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_start">▶ 抢占</button>`;
         }
@@ -1126,7 +1130,7 @@
         } else if (!isDeployed || (!isStandalone && !a.gateway_healthy)) {
           btnSlot2 = `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" title="立即在当前实例上部署模型并接入网关">🚀 ${isStandalone ? "部署" : "部署入池"}</button>`;
         } else {
-          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" data-acct-confirm="该账号模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）" title="重新部署模型与隧道">↻ 重部署</button>`;
+          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" data-acct-confirm="该账号模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）" title="重新部署模型与隧道">重部署</button>`;
         }
 
         let btnSlot3 = "";
@@ -1137,6 +1141,10 @@
         } else {
           btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" disabled title="${isDeploying ? "部署完成后将自动启动保活" : "暂无在线实例，部署完成后会自动启动保活"}">保活</button>`;
         }
+
+        const btnRelease = (hasSess && !isDeploying)
+          ? `<button type="button" class="btn btn-danger-outline btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="stop_instance" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 的在线 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)})？（将停止保活并销毁远端实例，不会自动重抢；如需立刻重抢请点「释放重抢」）" title="立即释放当前 Colab GPU 实例">⏏ 释放</button>`
+          : "";
 
     const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
         const isFocused = aid === state.focusedAccountId;
@@ -1186,8 +1194,9 @@
                 ${btnSlot1}
                 ${btnSlot2}
                 ${btnSlot3}
-                <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">📋 令牌</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}" title="${escHtml(compactMeta.join(" · "))}">⚙ 策略</button>
+                ${btnRelease}
+                <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">${hasSess ? "令牌" : "📋 令牌"}</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}" title="${escHtml(compactMeta.join(" · "))}">${hasSess ? "策略" : "⚙ 策略"}</button>
                 <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}" data-acct-log-src="${escHtml(recLogTab)}">日志</button>
                 <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}">移除</button>
               </div>

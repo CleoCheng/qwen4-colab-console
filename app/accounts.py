@@ -524,14 +524,23 @@ class AccountPoolManager:
             pid = self._spawn_profile_detached(account_id, "provision", self._pv.SELF_SCRIPT, ["deploy"])
             return {"ok": True, "message": f"[{email}] 已在后台启动一键部署 (PID {pid})"}
 
-        if action == "nightly":
+        if action in ("nightly", "release_reprovision"):
             pid = self._spawn_profile_detached(account_id, "provision", self._pv.SELF_SCRIPT, ["nightly"])
-            return {"ok": True, "message": f"[{email}] 已启动收工停旧抢新 (PID {pid})"}
+            return {"ok": True, "message": f"[{email}] 已启动释放当前实例并立即重新抢占 (PID {pid})"}
 
         if action == "stop_instance":
             rc, out = self._run_profile_cli_capture(account_id, "provision", self._pv.SELF_SCRIPT, ["stop-instance"], timeout=100)
             ok = rc == 0
-            last = out.splitlines()[-1] if out else ("已停止实例" if ok else f"停止失败 (rc={rc})")
+            if ok:
+                try:
+                    self.poll_account_once(account_id, force_account_refresh=False)
+                except Exception:
+                    with self._lock:
+                        cached = self._runtime_cache.get(account_id)
+                        if isinstance(cached, dict):
+                            cached["sessions"] = []
+                            cached["kernel_state"] = "NONE"
+            last = out.splitlines()[-1] if out else ("已立即释放实例" if ok else f"释放失败 (rc={rc})")
             return {"ok": ok, "message": f"[{email}] {last}", "detail": out}
 
         if action == "keepalive_start":

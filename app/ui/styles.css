@@ -580,6 +580,13 @@ html, body {
 }
 .btn-warn:hover:not(:disabled) { background: rgba(245, 158, 11, 0.3); }
 
+.btn-warn-outline {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.44);
+  color: #fcd34d;
+}
+.btn-warn-outline:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); }
+
 .btn-secondary {
   background: rgba(148, 163, 184, 0.12);
   border-color: var(--border-strong);

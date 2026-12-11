@@ -169,13 +169,13 @@
                     <button class="btn btn-primary btn-xs" data-focused-act="provision_start" id="btn-prov-start">▶ 启动抢占</button>
                     <button class="btn btn-warn btn-xs" data-focused-act="provision_stop" id="btn-prov-stop" style="display:none;">■ 停止抢占</button>
                     <button class="btn btn-secondary btn-xs" data-focused-act="deploy_now" id="btn-deploy-now">部署入池</button>
-                    <button class="btn btn-secondary btn-xs" data-focused-act="nightly" id="btn-nightly" data-confirm="确认对当前聚焦账号执行「收工停旧抢新」？这会先停止该账号当前实例，然后立即重新抢占。">停旧抢新</button>
+                    <button class="btn btn-secondary btn-xs" data-focused-act="release_reprovision" id="btn-nightly" data-confirm="确认立即释放当前聚焦账号的 GPU 实例并立刻重新抢占？将先停止保活、归档旧记录、释放远端实例，随后自动重启抢占部署流水线。">↻ 释放重抢</button>
                   </div>
                   <div class="action-group">
                     <button class="btn btn-emerald btn-xs" data-focused-act="keepalive_start" id="btn-ka-start">启动保活</button>
                     <button class="btn btn-ghost btn-xs" data-focused-act="keepalive_stop" id="btn-ka-stop" data-confirm="确认手动停止当前聚焦账号的保活？停止后全局守护不会再自动拉起该账号保活，直到再次手动启动。">停保活</button>
                     <button class="btn btn-ghost btn-xs" data-focused-act="keepalive_now" id="btn-ka-now">Hello 探测</button>
-                    <button class="btn btn-danger-outline btn-xs" data-focused-act="stop_instance" id="btn-stop-instance" data-confirm="危险操作：确认立即释放并停止当前聚焦账号的 Colab GPU 实例？">停实例</button>
+                    <button class="btn btn-danger-outline btn-xs" data-focused-act="stop_instance" id="btn-stop-instance" data-confirm="确认立即释放并销毁当前聚焦账号的 Colab GPU 实例？（将停止保活并释放远端实例，不会自动重抢；如需释放后立刻重抢请点「释放重抢」）">⏏ 释放实例</button>
                   </div>
                 </div>
               </div>
@@ -708,7 +708,7 @@
 
       <div class="field-row" style="margin-top:8px;">
         <div class="field">
-          <label>默认实例回收周期（小时，默认 12h）</label>
+          <label>默认实例回收周期（小时，Free 12h / Pro+ 最长 24h）</label>
           <input type="number" id="rm-reclaim-hours" class="input input-sm" min="1" max="72" step="0.5" />
         </div>
         <div class="field">

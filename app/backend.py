@@ -1449,7 +1449,7 @@ class OpsController:
 
     def accounts_action(self, account_id: str, action: str) -> dict[str, Any]:
         with self._action_lock:
-            if account_id != "all" and action in ("stop_instance", "nightly"):
+            if account_id != "all" and action in ("stop_instance", "nightly", "release_reprovision"):
                 self.scheduler.mark_intentional_stop(account_id)
             if account_id == "all":
                 res = self.accounts.run_batch_action(action)

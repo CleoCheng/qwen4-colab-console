@@ -1240,15 +1240,43 @@ def cmd_sync(cfg=None):
     sync_provisioner_config()
 
 
+def _cleanup_keepalive_before_release():
+    """释放实例前先干净停止本账号保活循环与 attach 流（不写永久 STOP 锁，以免后续抢占无法自动保活）。"""
+    kpid = ka.loop_pid()
+    if kpid:
+        ka.kill_pid(kpid, tree=True)
+        wlog("release: 已停止保活循环 PID %d" % kpid)
+    ka.PID_FILE.unlink(missing_ok=True)
+    spid = ka.kill_stream()
+    if spid:
+        wlog("release: 已停止保活流 PID %d" % spid)
+    ka.STOP_FILE.unlink(missing_ok=True)
+
+
+def _clear_stale_deploy_state(cfg):
+    """归档后清理旧部署记录，让控制台立即切换为空闲/重新抢占状态。"""
+    sd = state_dir(cfg)
+    for name in ("success.json", "deploy_result.json"):
+        f = sd / name
+        if f.exists():
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    _write_pipeline_status(cfg, "idle")
+
+
 def cmd_stop_instance(cfg):
-    """停当前实例。防御：先查活跃会话——没有则跳过；配置会话不在列表
-    而只有一个活跃会话时，接续停它（实例换过、success.json 未更新时）。"""
+    """立即释放当前实例：先停本账号保活流 -> 终止远端 Colab 实例 -> 归档并清理旧部署状态。"""
+    _cleanup_keepalive_before_release()
     sess = cfg["session"]
     active = ka.list_sessions(cfg)
     if active is not None:
         if not active:
             print("当前无活跃会话，无需停止。")
             wlog("stop-instance: 无活跃会话，跳过")
+            archive_state(cfg)
+            _clear_stale_deploy_state(cfg)
             return 0
         names = [a[0] for a in active]
         if sess not in names:
@@ -1259,13 +1287,18 @@ def cmd_stop_instance(cfg):
                      % (sess, names[0]))
                 sess = names[0]
             else:
-                print("配置的会话 %s 不在活跃列表；当前活跃: %s"
-                      % (sess, ", ".join(names)))
-    print("停止实例: %s ..." % sess)
+                print("配置的会话 %s 不在活跃列表；改停首个活跃会话 %s（全部: %s）。"
+                      % (sess, names[0], ", ".join(names)))
+                wlog("stop-instance: 改停首个活跃会话 %s" % names[0])
+                sess = names[0]
+    archive_state(cfg)
+    print("释放实例: %s ..." % sess)
     rc, out = ka.run_colab(["stop", "-s", sess], cfg, timeout=90)
     print(out or "(无输出)")
     wlog("stop-instance %s rc=%s %s"
          % (sess, rc, out[:160].replace("\n", " | ")))
+    if rc == 0:
+        _clear_stale_deploy_state(cfg)
     return rc
 
 
@@ -1273,7 +1306,7 @@ def archive_state(cfg):
     """把 success/deploy_result/status 复制到 state/archive/<时间戳>/。
     对应 README「第 1 步：归档上次成功记录」，保留被停实例的历史。"""
     sd = state_dir(cfg)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     copied = []
     for name in ("success.json", "deploy_result.json", "status.json"):
         f = sd / name
@@ -1290,10 +1323,17 @@ def archive_state(cfg):
 
 
 def cmd_nightly(cfg):
-    wlog("=== 收工流程: 归档 + 停当前实例 + 启动抢占 ===")
-    archive_state(cfg)
+    wlog("=== 释放并重抢流程: 停保活 + 归档 + 释放当前实例 + 启动新抢占 ===")
     cmd_stop_instance(cfg)
-    time.sleep(3)
+    time.sleep(2)
+    # 复核远端会话是否彻底释放；若 Colab 释放延迟则补停一次
+    left = ka.list_sessions(cfg)
+    if left:
+        for s_name, _hw, _ep in left:
+            wlog("nightly: 检测到残留会话 %s，补执行 stop" % s_name)
+            ka.run_colab(["stop", "-s", s_name], cfg, timeout=60)
+        time.sleep(2)
+    _clear_stale_deploy_state(cfg)
     cmd_start(cfg)
 
 

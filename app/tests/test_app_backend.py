@@ -903,3 +903,60 @@ def test_updater_multi_os_installers_and_upgrade_script(tmp_path: Path):
     assert "xattr -dr com.apple.quarantine" in script
     assert ".upgrade_bak" in script
     assert "nohup open -n /Applications/Qwen4Console.app" in script
+
+
+def test_account_release_and_release_reprovision_actions(tmp_path: Path, monkeypatch):
+    """Verify stop_instance (immediate release) and release_reprovision (release + re-provision)
+    cleanly coordinate with AccountPoolManager and RollingScheduler."""
+    from app import backend as b
+
+    ctl = b.OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    fake_creds = {
+        "type": "authorized_user",
+        "client_id": "cid.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-test",
+        "refresh_token": "1//test-refresh-token",
+    }
+    meta = ctl.accounts.save_profile_credentials(fake_creds, {"email": "rel@example.com", "balance_cu": 900.0})
+    aid = meta["id"]
+
+    # Seed cached active session
+    ctl.accounts._runtime_cache[aid] = {
+        "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": "gpu-g4-test"}],
+        "kernel_state": "BUSY",
+        "account": {"email": "rel@example.com", "balance_cu": 900.0},
+    }
+
+    captured_cli: list[tuple[str, str, list[str]]] = []
+    spawned_cli: list[tuple[str, str, list[str]]] = []
+
+    monkeypatch.setattr(
+        ctl.accounts,
+        "_run_profile_cli_capture",
+        lambda a_id, worker, _script, args, timeout=45: captured_cli.append((a_id, worker, list(args))) or (0, "[colab] Session terminated."),
+    )
+    monkeypatch.setattr(
+        ctl.accounts,
+        "_spawn_profile_detached",
+        lambda a_id, worker, _script, args: spawned_cli.append((a_id, worker, list(args))) or 9876,
+    )
+    monkeypatch.setattr(
+        ctl.accounts,
+        "poll_account_once",
+        lambda a_id, force_account_refresh=False: (
+            ctl.accounts._runtime_cache.__setitem__(a_id, {"sessions": [], "kernel_state": "NONE", "account": {"email": "rel@example.com"}})
+            or ctl.accounts._runtime_cache[a_id]
+        ),
+    )
+
+    # 1. Immediate release (`stop_instance`) clears session & marks intentional stop
+    res_rel = ctl.accounts_action(aid, "stop_instance")
+    assert res_rel["ok"] is True
+    assert captured_cli == [(aid, "provision", ["stop-instance"])]
+    assert ctl.accounts._runtime_cache[aid]["sessions"] == []
+
+    # 2. Release & immediate re-provision (`release_reprovision`) spawns detached `nightly`
+    res_rec = ctl.accounts_action(aid, "release_reprovision")
+    assert res_rec["ok"] is True
+    assert "9876" in res_rec["message"]
+    assert spawned_cli == [(aid, "provision", ["nightly"])]
