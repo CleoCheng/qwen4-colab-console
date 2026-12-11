@@ -577,9 +577,9 @@ def start_sg_reverse_tunnel(api_key: str = "") -> str | None:
             shell=True,
             check=True,
         )
-        raw_sh = pathlib.Path(script_file).read_bytes()
+        raw_sh = Path(script_file).read_bytes()
         if b"\r\n" in raw_sh:
-            pathlib.Path(script_file).write_bytes(raw_sh.replace(b"\r\n", b"\n"))
+            Path(script_file).write_bytes(raw_sh.replace(b"\r\n", b"\n"))
         os.chmod(script_file, 0o700)
         env = os.environ.copy()
         if _CFG.get("sg_tunnel_host"):

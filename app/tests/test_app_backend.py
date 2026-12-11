@@ -960,3 +960,18 @@ def test_account_release_and_release_reprovision_actions(tmp_path: Path, monkeyp
     assert res_rec["ok"] is True
     assert "9876" in res_rec["message"]
     assert spawned_cli == [(aid, "provision", ["nightly"])]
+
+
+def test_deploy_qwen4_no_pathlib_name_error():
+    """Ensure deploy_qwen4.py compiles cleanly and never references unimported `pathlib.`."""
+    import ast
+
+    p = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "deploy_qwen4.py"
+    src = p.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(p))
+    imported_pathlib = any(
+        isinstance(n, ast.Import) and any(a.name == "pathlib" for a in n.names)
+        for n in ast.walk(tree)
+    )
+    if not imported_pathlib:
+        assert "pathlib.Path(" not in src, "deploy_qwen4.py uses pathlib.Path without importing pathlib"
