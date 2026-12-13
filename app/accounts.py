@@ -558,6 +558,11 @@ class AccountPoolManager:
             pid = self._spawn_profile_detached(account_id, "keepalive", self._ka.SELF, ["now"])
             return {"ok": True, "message": f"[{email}] 已触发立即保活探测 (PID {pid})"}
 
+        if action == "keepalive_cleanup":
+            rc, out = self._run_profile_cli_capture(account_id, "provision", self._pv.SELF_SCRIPT, ["cleanup-keepalive"], timeout=30)
+            ok = rc == 0
+            return {"ok": ok, "message": f"[{email}] 已自动清理空转保活" if ok else f"[{email}] 清理保活失败 (rc={rc})", "detail": out}
+
         raise ValueError(f"未知账号操作: {action}")
 
     def run_batch_action(self, action: str) -> dict[str, Any]:
@@ -1111,6 +1116,8 @@ class AccountPoolManager:
                     "deploy": {
                         "deploying": is_deploying,
                         "deployed": bool(dep_res),
+                        "phase": phase,
+                        "error": str(pipe_st.get("error") or ""),
                         "progress": deploy_progress,
                         "quant": dep_res.get("quant", ""),
                         "ctx_size": dep_res.get("ctx_size", 0),

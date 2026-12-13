@@ -58,7 +58,14 @@ DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
     "preempt_lead_hours": 2.0,      # 到达回收/时长上限前提前 N 小时开始抢占下一账号
     "auto_keepalive_enabled": True,
     "auto_reprovision_on_drop": True,
+    "auto_heal_anomalies": True,    # 异常巡检与自愈：在线未入池/部署失败空机自动重部署，多次失败止损停保活
 }
+
+UNPOOLED_DEBOUNCE_S = 120.0
+OFFLINE_KA_DEBOUNCE_S = 120.0
+HEAL_DEPLOY_FAILED_COOLDOWN_S = 180.0
+HEAL_UNPOOLED_COOLDOWN_S = 300.0
+MAX_HEAL_ATTEMPTS = 3
 
 
 def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -97,6 +104,7 @@ def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     out["preempt_lead_hours"] = _clamp_float("preempt_lead_hours", 0.1, 12.0, 2.0)
     out["auto_keepalive_enabled"] = bool(src.get("auto_keepalive_enabled", True))
     out["auto_reprovision_on_drop"] = bool(src.get("auto_reprovision_on_drop", True))
+    out["auto_heal_anomalies"] = bool(src.get("auto_heal_anomalies", True))
     return out
 
 
@@ -134,6 +142,9 @@ class RollingScheduler:
         )
         self._intentional_stops: dict[str, float] = {}
         self._action_cooldowns: dict[tuple[str, str], float] = {}
+        self._unpooled_since: dict[str, dict[str, Any]] = {}
+        self._offline_ka_since: dict[str, float] = {}
+        self._heal_attempts: dict[str, dict[str, Any]] = {}
         self._last_tick_at: str = ""
 
     def _save_config(self) -> None:
@@ -206,6 +217,9 @@ class RollingScheduler:
             self._known_online.pop(account_id, None)
             self._retired_until.pop(account_id, None)
             self._intentional_stops.pop(account_id, None)
+            self._unpooled_since.pop(account_id, None)
+            self._offline_ka_since.pop(account_id, None)
+            self._heal_attempts.pop(account_id, None)
             self._save_config()
             self._save_state()
 
@@ -215,6 +229,9 @@ class RollingScheduler:
             self._intentional_stops[account_id] = ts + 300.0
             self._known_online.pop(account_id, None)
             self._instance_starts.pop(account_id, None)
+            self._unpooled_since.pop(account_id, None)
+            self._offline_ka_since.pop(account_id, None)
+            self._heal_attempts.pop(account_id, None)
             self._save_state()
 
     def _effective_limits(self, cfg: dict[str, Any]) -> tuple[float, float]:
@@ -261,11 +278,134 @@ class RollingScheduler:
         self._instance_starts[aid] = {"endpoint": ep, "started_at": round(birth, 1)}
         return birth
 
+    @staticmethod
+    def _extract_deploy_phase(acct: dict[str, Any]) -> str:
+        dep = acct.get("deploy") if isinstance(acct.get("deploy"), dict) else {}
+        prov = acct.get("provision") if isinstance(acct.get("provision"), dict) else {}
+        return str(dep.get("phase") or prov.get("phase") or "").strip().lower()
+
+    def _get_heal_count(self, aid: str, ep: str) -> int:
+        rec = self._heal_attempts.get(aid)
+        if isinstance(rec, dict) and rec.get("endpoint") == ep:
+            return int(rec.get("count") or 0)
+        return 0
+
+    def _bump_heal_count(self, aid: str, ep: str, ts: float) -> int:
+        cnt = self._get_heal_count(aid, ep) + 1
+        self._heal_attempts[aid] = {"endpoint": ep, "count": cnt, "last_at": ts}
+        return cnt
+
+    def _evaluate_account_anomaly(
+        self,
+        acct: dict[str, Any],
+        *,
+        ts: float,
+        gateway_enabled: Optional[bool],
+        gateway_reachable: bool,
+    ) -> Optional[dict[str, Any]]:
+        """Read-only anomaly classification for a single account (shared by get_snapshot & tick)."""
+        aid = acct["id"]
+        email = str(acct.get("email") or aid)
+        sess = acct.get("sessions") or []
+        has_sess = len(sess) > 0
+        ep = str(sess[0].get("endpoint") or sess[0].get("name") or "active") if has_sess else ""
+        pv_info = acct.get("provision") or {}
+        dep_info = acct.get("deploy") or {}
+        ka_info = acct.get("keepalive") or {}
+        is_prov = bool(pv_info.get("provisioning"))
+        is_dep = bool(dep_info.get("deploying") or self._extract_deploy_phase(acct) == "deploying")
+        dep_phase = self._extract_deploy_phase(acct)
+        dep_err = str(dep_info.get("error") or "").strip()
+
+        # 1. Online GPU stuck in deploy_failed -> burning CU with no model serving
+        if has_sess and not is_dep and not is_prov and dep_phase == "deploy_failed":
+            attempts = self._get_heal_count(aid, ep)
+            exhausted = attempts >= MAX_HEAL_ATTEMPTS
+            err_hint = f"（{dep_err[:90]}）" if dep_err else ""
+            if exhausted:
+                msg = f"连续 {MAX_HEAL_ATTEMPTS} 次自动重部署仍失败{err_hint}，实例正在空烧积分，建议查看日志或点击「释放」止损"
+            else:
+                retry_txt = f"已自愈重试 {attempts}/{MAX_HEAL_ATTEMPTS} 次" if attempts else "将自动重试部署入池"
+                msg = f"GPU 实例在线但部署失败{err_hint} · {retry_txt}"
+            return {
+                "account_id": aid,
+                "email": email,
+                "code": "deploy_failed_online",
+                "severity": "critical" if exhausted else "error",
+                "title": "多次重部署失败 · 建议释放" if exhausted else "部署失败 · 空机烧分",
+                "message": msg,
+                "since_s": 0,
+                "attempts": attempts,
+                "max_attempts": MAX_HEAL_ATTEMPTS,
+                "exhausted": exhausted,
+                "burning_cu": True,
+                "endpoint": ep,
+            }
+
+        # 2. Online GPU not registered / unhealthy in gateway (only when gateway probe itself is healthy)
+        if (
+            gateway_enabled is True
+            and gateway_reachable
+            and has_sess
+            and not is_dep
+            and not is_prov
+            and not bool(acct.get("gateway_healthy"))
+        ):
+            rec = self._unpooled_since.get(aid)
+            unpooled_s = max(0, int(ts - float(rec["since"]))) if (isinstance(rec, dict) and rec.get("endpoint") == ep) else 0
+            attempts = self._get_heal_count(aid, ep)
+            if unpooled_s >= UNPOOLED_DEBOUNCE_S or attempts > 0:
+                exhausted = attempts >= MAX_HEAL_ATTEMPTS
+                mins = max(1, unpooled_s // 60)
+                if exhausted:
+                    msg = f"在线实例持续未入池且连续 {MAX_HEAL_ATTEMPTS} 次自动重部署失败，已停止空机保活，建议检查日志或释放实例"
+                else:
+                    retry_txt = f"已重试 {attempts}/{MAX_HEAL_ATTEMPTS} 次" if attempts else "将自动重部署并重连隧道"
+                    msg = f"实例在线已持续 {mins} 分钟未接入网关（可能部署中断或隧道掉线）· {retry_txt}"
+                return {
+                    "account_id": aid,
+                    "email": email,
+                    "code": "online_not_in_pool",
+                    "severity": "critical" if exhausted else "error",
+                    "title": "多次入池失败 · 建议释放" if exhausted else f"在线未入池 ({mins}m)",
+                    "message": msg,
+                    "since_s": unpooled_s,
+                    "attempts": attempts,
+                    "max_attempts": MAX_HEAL_ATTEMPTS,
+                    "exhausted": exhausted,
+                    "burning_cu": True,
+                    "endpoint": ep,
+                }
+
+        # 3. No active session yet keepalive loop is still running idle
+        if not has_sess and not is_dep and bool(ka_info.get("running")):
+            off_since = self._offline_ka_since.get(aid)
+            off_s = max(0, int(ts - off_since)) if off_since else 0
+            if is_prov or off_s >= OFFLINE_KA_DEBOUNCE_S:
+                return {
+                    "account_id": aid,
+                    "email": email,
+                    "code": "idle_keepalive_offline",
+                    "severity": "warn",
+                    "title": "无实例空转保活",
+                    "message": "当前无在线 GPU 实例但保活进程仍在空转，将自动清理",
+                    "since_s": off_s,
+                    "attempts": 0,
+                    "max_attempts": 1,
+                    "exhausted": False,
+                    "burning_cu": False,
+                    "endpoint": "",
+                }
+
+        return None
+
     def get_snapshot(
         self,
         accounts_list: list[dict[str, Any]],
         *,
         now: Optional[float] = None,
+        gateway_enabled: Optional[bool] = None,
+        gateway_reachable: bool = True,
     ) -> dict[str, Any]:
         ts = now if now is not None else time.time()
         with self._lock:
@@ -276,14 +416,18 @@ class RollingScheduler:
             pool_pos = {aid: idx + 1 for idx, aid in enumerate(pool_ids)}
 
             per_account: dict[str, dict[str, Any]] = {}
+            anomalies: list[dict[str, Any]] = []
             online_in_pool = 0
             preempt_due_in_pool = 0
             in_flight_in_pool = 0
+            any_online = False
             for a in accounts_list:
                 aid = a["id"]
                 in_pool = aid in pool_pos
                 sess = a.get("sessions") or []
                 is_online = len(sess) > 0
+                if is_online:
+                    any_online = True
                 is_in_flight = bool((a.get("provision") or {}).get("provisioning") or (a.get("deploy") or {}).get("deploying"))
                 rec = self._instance_starts.get(aid) or {}
                 started_at = float(rec.get("started_at") or 0.0) if is_online else 0.0
@@ -300,6 +444,14 @@ class RollingScheduler:
                         preempt_due_in_pool += 1
                     if is_in_flight:
                         in_flight_in_pool += 1
+                anom = self._evaluate_account_anomaly(
+                    a,
+                    ts=ts,
+                    gateway_enabled=gateway_enabled,
+                    gateway_reachable=gateway_reachable,
+                )
+                if anom:
+                    anomalies.append(anom)
                 per_account[aid] = {
                     "in_rolling": in_pool,
                     "order": pool_pos.get(aid, 0),
@@ -310,7 +462,26 @@ class RollingScheduler:
                     "limit_in_s": max(0, limit_s - runtime_s) if (is_online and started_at > 0) else None,
                     "preempt_due": preempt_due,
                     "hard_expired": hard_expired,
+                    "anomaly": anom,
                 }
+
+            if gateway_enabled is True and not gateway_reachable and any_online:
+                anomalies.append(
+                    {
+                        "account_id": "",
+                        "email": "",
+                        "code": "gateway_unreachable",
+                        "severity": "warn",
+                        "title": "网关探活离线",
+                        "message": "当前无法访问网关状态接口，已暂停「在线未入池」自动重部署以防误判",
+                        "since_s": 0,
+                        "attempts": 0,
+                        "max_attempts": 0,
+                        "exhausted": False,
+                        "burning_cu": False,
+                        "endpoint": "",
+                    }
+                )
 
             return {
                 "config": cfg,
@@ -323,6 +494,8 @@ class RollingScheduler:
                 "cursor": self._cursor,
                 "last_tick_at": self._last_tick_at,
                 "events": list(self._events[-15:]),
+                "anomalies": anomalies,
+                "anomaly_count": len(anomalies),
                 "per_account": per_account,
             }
 
@@ -332,6 +505,8 @@ class RollingScheduler:
         gateway_nodes: Optional[list[dict[str, Any]]] = None,
         *,
         now: Optional[float] = None,
+        gateway_enabled: Optional[bool] = None,
+        gateway_reachable: bool = True,
     ) -> list[dict[str, Any]]:
         """Run one non-blocking scheduling pass. Returns list of executed actions."""
         ts = now if now is not None else time.time()
@@ -378,18 +553,62 @@ class RollingScheduler:
                         if aid not in self._intentional_stops and not is_in_flight:
                             dropped_ids.append(aid)
 
-            # 2. Auto-Keepalive Master Switch
+            # 1.5 Track per-account anomaly timers & clear heal counters upon recovery
+            for a in accounts_list:
+                aid = a["id"]
+                sess = a.get("sessions") or []
+                has_sess = len(sess) > 0
+                ep = str(sess[0].get("endpoint") or sess[0].get("name") or "active") if has_sess else ""
+                dep_info = a.get("deploy") or {}
+                pv_info = a.get("provision") or {}
+                ka_info = a.get("keepalive") or {}
+                dep_phase = self._extract_deploy_phase(a)
+                is_dep = bool(dep_info.get("deploying") or dep_phase == "deploying")
+                is_prov = bool(pv_info.get("provisioning"))
+
+                if has_sess and not is_dep and not is_prov:
+                    self._offline_ka_since.pop(aid, None)
+                    if gateway_enabled is True and gateway_reachable:
+                        if bool(a.get("gateway_healthy")):
+                            self._unpooled_since.pop(aid, None)
+                            self._heal_attempts.pop(aid, None)
+                        else:
+                            rec = self._unpooled_since.get(aid)
+                            if not isinstance(rec, dict) or rec.get("endpoint") != ep:
+                                self._unpooled_since[aid] = {"endpoint": ep, "since": ts}
+                    else:
+                        if dep_phase == "done":
+                            self._heal_attempts.pop(aid, None)
+                else:
+                    self._unpooled_since.pop(aid, None)
+                    if not has_sess:
+                        self._heal_attempts.pop(aid, None)
+                        if ka_info.get("running") and not is_dep:
+                            self._offline_ka_since.setdefault(aid, ts)
+                        else:
+                            self._offline_ka_since.pop(aid, None)
+                    else:
+                        self._offline_ka_since.pop(aid, None)
+
+            # 2. Auto-Keepalive Master Switch (never keep a deploy_failed or undeployed empty VM burning CU!)
             if cfg["auto_keepalive_enabled"]:
                 for a in accounts_list:
                     aid = a["id"]
                     if not a.get("enabled", True):
                         continue
                     sess = a.get("sessions") or []
-                    is_dep = bool((a.get("deploy") or {}).get("deploying"))
+                    dep_info = a.get("deploy") or {}
+                    dep_phase = self._extract_deploy_phase(a)
+                    is_dep = bool(dep_info.get("deploying") or dep_phase == "deploying")
                     ka_info = a.get("keepalive") or {}
-                    if sess and not is_dep and not ka_info.get("running") and not ka_info.get("manual_stopped"):
-                        if self._can_fire(aid, "keepalive_start", ts, cooldown_s=90.0):
-                            actions_to_run.append((aid, "keepalive_start", f"自动保活: 为在线账号 {a.get('email') or aid} 拉起保活守护"))
+                    if not sess or is_dep or ka_info.get("running") or ka_info.get("manual_stopped"):
+                        continue
+                    if dep_phase == "deploy_failed":
+                        continue
+                    if gateway_enabled is True and gateway_reachable and not bool(a.get("gateway_healthy")) and not bool(dep_info.get("deployed")):
+                        continue
+                    if self._can_fire(aid, "keepalive_start", ts, cooldown_s=90.0):
+                        actions_to_run.append((aid, "keepalive_start", f"自动保活: 为在线账号 {a.get('email') or aid} 拉起保活守护"))
 
             # 3. Rolling Provisioning Pool
             pool_ids = [
@@ -506,6 +725,77 @@ class RollingScheduler:
                     if self._can_fire(aid, "provision_start", ts, cooldown_s=60.0):
                         em = a.get("email") or aid
                         actions_to_run.append((aid, "provision_start", f"断线自动重启: {em} 实例意外掉线，已自动重启抢占"))
+
+            # 5. Continuous Anomaly Detection & Auto-Healing
+            if cfg.get("auto_heal_anomalies", True):
+                queued_aids = {aid for aid, _act, _msg in actions_to_run}
+                for a in accounts_list:
+                    aid = a["id"]
+                    if not a.get("enabled", True) or aid in queued_aids:
+                        continue
+                    anom = self._evaluate_account_anomaly(
+                        a,
+                        ts=ts,
+                        gateway_enabled=gateway_enabled,
+                        gateway_reachable=gateway_reachable,
+                    )
+                    if not anom:
+                        continue
+                    code = anom["code"]
+                    em = anom["email"]
+                    ep = anom.get("endpoint") or ""
+                    ka_running = bool((a.get("keepalive") or {}).get("running"))
+
+                    if code == "deploy_failed_online":
+                        if not anom["exhausted"]:
+                            if self._can_fire(aid, "heal_deploy", ts, cooldown_s=HEAL_DEPLOY_FAILED_COOLDOWN_S):
+                                cnt = self._bump_heal_count(aid, ep, ts)
+                                actions_to_run.append(
+                                    (
+                                        aid,
+                                        "deploy_now",
+                                        f"异常自愈: {em} 实例在线但部署失败，自动重试部署入池 (第 {cnt}/{MAX_HEAL_ATTEMPTS} 次)",
+                                    )
+                                )
+                        elif ka_running and self._can_fire(aid, "keepalive_cleanup", ts, cooldown_s=300.0):
+                            actions_to_run.append(
+                                (
+                                    aid,
+                                    "keepalive_cleanup",
+                                    f"异常止损: {em} 连续 {MAX_HEAL_ATTEMPTS} 次部署失败，已停止空机保活防止继续空烧积分",
+                                )
+                            )
+                    elif code == "online_not_in_pool":
+                        if not anom["exhausted"]:
+                            if self._can_fire(aid, "heal_deploy", ts, cooldown_s=HEAL_UNPOOLED_COOLDOWN_S):
+                                cnt = self._bump_heal_count(aid, ep, ts)
+                                mins = max(1, int(anom.get("since_s") or 0) // 60)
+                                actions_to_run.append(
+                                    (
+                                        aid,
+                                        "deploy_now",
+                                        f"异常自愈: {em} 实例在线持续 {mins} 分钟未入池，自动触发重部署与隧道重连 (第 {cnt}/{MAX_HEAL_ATTEMPTS} 次)",
+                                    )
+                                )
+                        elif ka_running and self._can_fire(aid, "keepalive_cleanup", ts, cooldown_s=300.0):
+                            actions_to_run.append(
+                                (
+                                    aid,
+                                    "keepalive_cleanup",
+                                    f"异常止损: {em} 连续 {MAX_HEAL_ATTEMPTS} 次入池失败，已停止空机保活防止继续空烧积分",
+                                )
+                            )
+                    elif code == "idle_keepalive_offline":
+                        # Only auto-clean keepalive when actively provisioning (100% confirmed no active GPU);
+                        # non-provisioning offline keepalive is surfaced as a UI warning without risking false kills on proxy glitches.
+                        if bool((a.get("provision") or {}).get("provisioning")) and self._can_fire(aid, "keepalive_cleanup", ts, cooldown_s=90.0):
+                            actions_to_run.append(
+                                (
+                                    aid,
+                                    "keepalive_cleanup",
+                                    f"异常清理: {em} 正在抢占且无在线实例，已自动停止空转保活进程",
+                                )
+                            )
 
             if state_dirty:
                 self._save_state()

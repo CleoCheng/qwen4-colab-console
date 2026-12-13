@@ -991,6 +991,17 @@ html, body {
   box-shadow: 0 0 7px rgba(245, 158, 11, 0.85);
 }
 
+.switch-pill.sw-rose.on {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #fecdd3;
+  font-weight: 600;
+}
+.switch-pill.sw-rose.on .sw-dot {
+  background: #f43f5e;
+  box-shadow: 0 0 7px rgba(244, 63, 94, 0.85);
+}
+
 .rolling-strip-right {
   display: flex;
   align-items: center;
@@ -1062,7 +1073,7 @@ html, body {
 
 .roll-toggles-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -2257,6 +2268,37 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.acct-anomaly-line {
+  margin-top: 4px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+}
+.acct-anomaly-line.sev-error,
+.acct-anomaly-line.sev-critical {
+  border-color: rgba(244, 63, 94, 0.42);
+  background: rgba(244, 63, 94, 0.14);
+  color: #fecdd3;
+}
+.anom-sum-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(244, 63, 94, 0.18);
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  color: #fecdd3;
 }
 
 .pill-deploying {

@@ -948,6 +948,11 @@
         if (summary.total_balance_cu != null) {
           bits.push(`<span class="cu-sum-wrap"><span class="cu-sum-num">${escHtml(formatCu(summary.total_balance_cu))}</span><span class="cu-sum-unit">CU</span></span>`);
         }
+        const anomalies = Array.isArray(snap.anomalies) ? snap.anomalies : (Array.isArray(snap.rolling?.anomalies) ? snap.rolling.anomalies : []);
+        if (anomalies.length > 0) {
+          const anomTip = anomalies.map((x) => `${x.email ? `[${x.email}] ` : ""}${x.title}: ${x.message}`).join("\n");
+          bits.push(`<span class="anom-sum-badge" title="${escHtml(anomTip)}">⚠ ${anomalies.length} 异常</span>`);
+        }
         sumEl.innerHTML = bits.join(`<span class="cu-sum-sep">·</span>`);
       }
     }
@@ -1057,6 +1062,7 @@
           ? `<span class="rt-tag">${escHtml(acct.eligible_gpus.join("/"))}</span>`
           : "";
 
+        const anom = a.rolling?.anomaly || null;
         let statusBadge = `<span class="cluster-pill pill-idle">待命</span>`;
         if (isDeploying) {
           const pctTxt = dp?.percent != null ? ` ${dp.percent}%` : "";
@@ -1064,8 +1070,11 @@
         } else if (hasSess) {
           const s0 = sess[0];
           const hwTxt = s0.hardware || "GPU";
-          if (!isStandalone && !a.gateway_healthy) {
-            statusBadge = `<span class="cluster-pill pill-warn">在线 · ${escHtml(hwTxt)} (未入池)</span>`;
+          if (anom && anom.code === "deploy_failed_online") {
+            statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(anom.message)}">⚠ 部署失败 (空机)</span>`;
+          } else if (!isStandalone && !a.gateway_healthy) {
+            const cls = anom && anom.exhausted ? "pill-err" : "pill-warn";
+            statusBadge = `<span class="cluster-pill ${cls}" title="${escHtml(anom?.message || "实例在线但尚未接入网关")}">在线 · ${escHtml(hwTxt)} (未入池)</span>`;
           } else {
             statusBadge = `<span class="cluster-pill pill-ok">在线 · ${escHtml(hwTxt)} (${escHtml(a.kernel_state || "OK")})</span>`;
           }
@@ -1105,6 +1114,11 @@
             ? `实例: ${sess[0].name} (${sess[0].endpoint})${gwTag}`
             : (isProvisioning && pvInfo.last_event ? pvInfo.last_event : (a.error || `${gpuPolicy} · ${proxyPolicy}`));
           detailBlockHtml = `<div class="acct-detail-line" title="${escHtml(detailLine)}">${escHtml(detailLine)}</div>`;
+          if (anom) {
+            const sev = anom.severity === "critical" ? "critical" : (anom.severity === "error" ? "error" : "warn");
+            const anomLine = `${anom.exhausted ? "🚨" : "⚠"} ${anom.title} · ${anom.message}`;
+            detailBlockHtml += `<div class="acct-anomaly-line sev-${sev}" title="${escHtml(anomLine)}">${escHtml(anomLine)}</div>`;
+          }
         }
 
         // Strict state-machine buttons for this account card
@@ -1218,6 +1232,7 @@
     const swRoll = document.getElementById("sw-rolling-enabled");
     const swKa = document.getElementById("sw-auto-keepalive");
     const swRe = document.getElementById("sw-auto-reprovision");
+    const swHeal = document.getElementById("sw-auto-heal");
     if (swRoll) {
       swRoll.checked = Boolean(rc.enabled);
       document.getElementById("lbl-sw-rolling")?.classList.toggle("on", Boolean(rc.enabled));
@@ -1229,6 +1244,10 @@
     if (swRe) {
       swRe.checked = rc.auto_reprovision_on_drop !== false;
       document.getElementById("lbl-sw-autoreprov")?.classList.toggle("on", rc.auto_reprovision_on_drop !== false);
+    }
+    if (swHeal) {
+      swHeal.checked = rc.auto_heal_anomalies !== false;
+      document.getElementById("lbl-sw-autoheal")?.classList.toggle("on", rc.auto_heal_anomalies !== false);
     }
     const mini = document.getElementById("rolling-status-mini");
     if (mini) {
@@ -2097,6 +2116,10 @@
     await saveRollingPartial({ auto_reprovision_on_drop: Boolean(e.target.checked) });
   });
 
+  document.getElementById("sw-auto-heal")?.addEventListener("change", async (e) => {
+    await saveRollingPartial({ auto_heal_anomalies: Boolean(e.target.checked) });
+  });
+
   function updateRollingFormulaHint() {
     const maxH = Number(document.getElementById("rm-max-hours")?.value || 0);
     const recH = Number(document.getElementById("rm-reclaim-hours")?.value || 12);
@@ -2165,6 +2188,8 @@
     document.getElementById("rm-enabled").checked = Boolean(rc.enabled);
     document.getElementById("rm-auto-ka").checked = rc.auto_keepalive_enabled !== false;
     document.getElementById("rm-auto-reprov").checked = rc.auto_reprovision_on_drop !== false;
+    const rmHeal = document.getElementById("rm-auto-heal");
+    if (rmHeal) rmHeal.checked = rc.auto_heal_anomalies !== false;
     document.getElementById("rm-target").value = String(rc.target_concurrent || 1);
     document.getElementById("rm-max-hours").value = String(rc.max_runtime_hours ?? 0);
     document.getElementById("rm-reclaim-hours").value = String(rc.default_reclaim_hours ?? 12);
@@ -2237,6 +2262,7 @@
       enabled: Boolean(document.getElementById("rm-enabled").checked),
       auto_keepalive_enabled: Boolean(document.getElementById("rm-auto-ka").checked),
       auto_reprovision_on_drop: Boolean(document.getElementById("rm-auto-reprov").checked),
+      auto_heal_anomalies: Boolean(document.getElementById("rm-auto-heal")?.checked ?? true),
       target_concurrent: Number(document.getElementById("rm-target").value || 1),
       max_runtime_hours: Number(document.getElementById("rm-max-hours").value || 0),
       default_reclaim_hours: Number(document.getElementById("rm-reclaim-hours").value || 12),

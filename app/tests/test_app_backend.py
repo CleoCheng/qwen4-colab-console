@@ -683,7 +683,8 @@ def test_rolling_scheduler_prewarm_handover_keepalive_and_drops(tmp_path: Path):
         action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
     )
 
-    def _acct(aid, *, online=False, ep="gpu-1", prov=False, dep=False, ka=True, ka_stop=False):
+    def _acct(aid, *, online=False, ep="gpu-1", prov=False, dep=False, ka=None, ka_stop=False):
+        ka_running = online if ka is None else ka
         return {
             "id": aid,
             "email": f"{aid}@example.com",
@@ -691,7 +692,7 @@ def test_rolling_scheduler_prewarm_handover_keepalive_and_drops(tmp_path: Path):
             "sessions": ([{"name": "auto-g4", "hardware": "G4", "endpoint": ep}] if online else []),
             "provision": {"provisioning": prov, "running": prov or dep},
             "deploy": {"deploying": dep},
-            "keepalive": {"running": ka, "manual_stopped": ka_stop},
+            "keepalive": {"running": ka_running, "manual_stopped": ka_stop},
         }
 
     # 1. Unlimited runtime (0h), default 12h reclaim, 2h lead -> pre-warm at 10h
@@ -975,3 +976,350 @@ def test_deploy_qwen4_no_pathlib_name_error():
     )
     if not imported_pathlib:
         assert "pathlib.Path(" not in src, "deploy_qwen4.py uses pathlib.Path without importing pathlib"
+
+
+def test_sync_ccswitch_syncs_claude_desktop_and_preserves_current(tmp_path, monkeypatch):
+    """Ensure sync_ccswitch.py upserts claude, claude-desktop (proxy routes), and codex idempotently."""
+    import importlib.util
+    import sqlite3
+
+    script_path = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "sync_ccswitch.py"
+    spec = importlib.util.spec_from_file_location("sync_ccswitch_mod", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    db_path = tmp_path / "cc-switch.db"
+    backup_dir = tmp_path / "backups"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE providers (
+                id TEXT NOT NULL,
+                app_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                settings_config TEXT NOT NULL,
+                website_url TEXT,
+                category TEXT,
+                created_at INTEGER,
+                sort_index INTEGER,
+                notes TEXT,
+                icon TEXT,
+                icon_color TEXT,
+                meta TEXT NOT NULL DEFAULT '{}',
+                is_current BOOLEAN NOT NULL DEFAULT 0,
+                in_failover_queue BOOLEAN NOT NULL DEFAULT 0,
+                cost_multiplier TEXT NOT NULL DEFAULT '1.0',
+                PRIMARY KEY (id, app_type)
+            );
+            CREATE TABLE provider_endpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id TEXT NOT NULL,
+                app_type TEXT NOT NULL,
+                url TEXT NOT NULL,
+                added_at INTEGER
+            );
+            INSERT INTO providers (id, app_type, name, settings_config, is_current)
+            VALUES ('other', 'claude-desktop', 'Other', '{}', 1);
+            """
+        )
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"gateway_enabled": True, "sg_fixed_url": "https://example.invalid/qwen"}),
+        encoding="utf-8",
+    )
+    deploy_path = tmp_path / "deploy_result.json"
+    deploy_path.write_text(
+        json.dumps(
+            {
+                "api_key": "sk-test-token-placeholder",
+                "model_alias": "Qwen4-35B-A3B-Uncensored",
+                "ctx_size": 786432,
+                "ctx_per_slot": 262144,
+                "parallel": 3,
+                "kv_type": "q8_0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(mod, "CONFIG_JSON", cfg_path)
+    monkeypatch.setattr(mod, "DEPLOY_JSON", deploy_path)
+    monkeypatch.setattr(mod, "DB_PATH", db_path)
+    monkeypatch.setattr(mod, "BACKUP_DIR", backup_dir)
+
+    assert mod.main() == 0
+    assert mod.main() == 0  # idempotent update path
+
+    with sqlite3.connect(str(db_path)) as conn:
+        cur = conn.cursor()
+        desktop_row = cur.execute(
+            "SELECT name, website_url, is_current, settings_config, meta FROM providers "
+            "WHERE id=? AND app_type='claude-desktop'",
+            (mod.CLAUDE_DESKTOP_ID,),
+        ).fetchone()
+        assert desktop_row is not None
+        name, site, is_cur, scfg_raw, meta_raw = desktop_row
+        assert name == mod.DISPLAY_NAME
+        assert site == "https://example.invalid/qwen"
+        assert is_cur == 0
+        scfg = json.loads(scfg_raw)
+        assert scfg["env"]["ANTHROPIC_BASE_URL"] == "https://example.invalid/qwen"
+        assert scfg["env"]["ANTHROPIC_MODEL"] == "Qwen4-35B-A3B-Uncensored"
+        assert scfg["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "131072"
+        meta = json.loads(meta_raw)
+        assert meta["claudeDesktopMode"] == "proxy"
+        assert meta["apiFormat"] == "anthropic"
+        for slot in mod.CLAUDE_DESKTOP_SLOTS:
+            assert meta["claudeDesktopModelRoutes"][slot] == {
+                "model": "Qwen4-35B-A3B-Uncensored",
+                "labelOverride": "Qwen4-35B-A3B-Uncensored",
+                "supports1m": False,
+            }
+        other_cur = cur.execute(
+            "SELECT is_current FROM providers WHERE id='other' AND app_type='claude-desktop'"
+        ).fetchone()[0]
+        assert other_cur == 1
+        eps = [
+            r[0]
+            for r in cur.execute(
+                "SELECT url FROM provider_endpoints WHERE provider_id=? AND app_type='claude-desktop'",
+                (mod.CLAUDE_DESKTOP_ID,),
+            ).fetchall()
+        ]
+        assert eps == ["https://example.invalid/qwen"]
+        assert list(backup_dir.glob("cc-switch.pre-colab-qwen4-*.db"))
+
+
+def test_provision_start_cleans_idle_keepalive_and_watchdog_skips(tmp_path, monkeypatch):
+    """Ensure starting provisioning cleans stale keepalive + ENABLED marker without writing STOP,
+    and watchdog cmd_ensure skips respawning keepalive while colab_provision.pid is alive."""
+    from keepalive import colab_provision as pv
+
+    ka = pv.ka
+
+    ka_dir = tmp_path / "keepalive"
+    pv_dir = tmp_path / "provisioner"
+    ka_dir.mkdir(parents=True)
+    pv_dir.mkdir(parents=True)
+    (pv_dir / "colab_provisioner.py").write_text("# stub\n", encoding="utf-8")
+
+    enabled_file = ka_dir / "colab_keepalive.ENABLED"
+    pid_file = ka_dir / "colab_keepalive.pid"
+    stop_file = ka_dir / "colab_keepalive.STOP"
+    wrap_pid = ka_dir / "colab_provision.pid"
+    enabled_file.write_text("2026-12-12T00:00:00\n", encoding="utf-8")
+    pid_file.write_text("42424\n", encoding="utf-8")
+    stop_file.write_text("stale\n", encoding="utf-8")
+
+    monkeypatch.setattr(ka, "HERE", ka_dir)
+    monkeypatch.setattr(ka, "PID_FILE", pid_file)
+    monkeypatch.setattr(ka, "STOP_FILE", stop_file)
+    monkeypatch.setattr(pv, "WORK_DIR", ka_dir)
+    monkeypatch.setattr(pv, "WRAPPER_PID", wrap_pid)
+    monkeypatch.setattr(pv, "WRAPPER_LOG", ka_dir / "colab_provision.log")
+
+    killed: list[tuple[int, bool]] = []
+    stream_killed: list[bool] = []
+    monkeypatch.setattr(ka, "get_pid", lambda: 42424 if pid_file.exists() else None)
+    monkeypatch.setattr(ka, "kill_pid", lambda pid, tree=False: killed.append((pid, tree)))
+    monkeypatch.setattr(ka, "kill_stream", lambda: stream_killed.append(True) or 51515)
+
+    # 1. _cleanup_keepalive_before_release stops loop & stream, removes ENABLED + PID + STOP
+    pv._cleanup_keepalive_before_release(reason="provision")
+    assert killed == [(42424, True)]
+    assert stream_killed == [True]
+    assert not enabled_file.exists()
+    assert not pid_file.exists()
+    assert not stop_file.exists()
+
+    # 2. cmd_start invokes _cleanup_keepalive_before_release before spawning pipeline
+    cleanup_reasons: list[str] = []
+    monkeypatch.setattr(pv, "_cleanup_keepalive_before_release", lambda reason="release": cleanup_reasons.append(reason))
+    monkeypatch.setattr(pv, "provisioner_pid", lambda cfg: None)
+    monkeypatch.setattr(pv, "wrapper_pid", lambda: None)
+    monkeypatch.setattr(pv, "resolve_provision_gpus", lambda cfg: ({"gpus": "G4"}, ["G4"], []))
+    monkeypatch.setattr(ka, "list_sessions", lambda cfg: [])
+    monkeypatch.setattr(pv, "sync_provisioner_config", lambda quiet=True: [])
+
+    class _DummyProc:
+        pid = 99999
+
+    monkeypatch.setattr(pv.subprocess, "Popen", lambda *a, **kw: _DummyProc())
+    cfg = {
+        "provisioner_dir": str(pv_dir),
+        "provision": {"gpus": "G4", "auto_deploy": True, "auto_keepalive": True},
+    }
+    pv.cmd_start(cfg)
+    assert cleanup_reasons == ["provision"]
+    assert wrap_pid.read_text(encoding="utf-8").strip() == "99999"
+
+    # 3. Watchdog cmd_ensure skips respawning keepalive while colab_provision.pid is live
+    spawned: list[bool] = []
+    monkeypatch.setattr(ka, "pid_running", lambda pid, expected_names=None: pid == 99999)
+    monkeypatch.setattr(ka, "get_pid", lambda: None)
+    monkeypatch.setattr(ka, "_spawn_loop_process", lambda: spawned.append(True) or 11111)
+    monkeypatch.setattr(ka, "_ensure_multi_account_profiles", lambda: None)
+    assert ka._is_provisioning_active(ka_dir) is True
+    ka.cmd_ensure()
+    assert spawned == []
+
+
+def test_anomaly_monitor_deploy_failed_unpooled_and_exhausted_stop_keepalive(tmp_path: Path):
+    """Verify anomaly detection, gateway-unreachable safety guard, auto-redeploy cap (3),
+    auto-keepalive suppression on broken VMs, and idle-keepalive cleanup."""
+    from app.scheduler import RollingScheduler
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path,
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config({
+        "enabled": False,
+        "auto_keepalive_enabled": True,
+        "auto_reprovision_on_drop": False,
+        "auto_heal_anomalies": True,
+    })
+
+    def _acct(
+        aid,
+        *,
+        online=True,
+        ep="gpu-ep-1",
+        gw_ok=False,
+        prov=False,
+        dep=False,
+        dep_phase="done",
+        deployed=True,
+        dep_err="",
+        ka=False,
+    ):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": ([{"name": "auto-g4", "hardware": "G4", "endpoint": ep}] if online else []),
+            "gateway_healthy": gw_ok,
+            "provision": {"provisioning": prov, "running": prov or dep, "phase": dep_phase},
+            "deploy": {"deploying": dep, "deployed": deployed, "phase": dep_phase, "error": dep_err},
+            "keepalive": {"running": ka, "manual_stopped": False},
+        }
+
+    t0 = 1_750_000_000.0
+
+    # 1. deploy_failed_online: must NOT start keepalive; triggers deploy_now up to 3 attempts
+    broken = _acct("a1", online=True, gw_ok=False, dep_phase="deploy_failed", deployed=False, dep_err="WebSocket closed", ka=False)
+    sched.tick([broken], now=t0, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [("a1", "deploy_now")]
+    dispatched.clear()
+
+    # Cooldown prevents immediate duplicate retry
+    sched.tick([broken], now=t0 + 60, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == []
+
+    # Retries #2 and #3 after cooldown
+    sched.tick([broken], now=t0 + 200, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [("a1", "deploy_now")]
+    dispatched.clear()
+    sched.tick([broken], now=t0 + 400, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [("a1", "deploy_now")]
+    dispatched.clear()
+
+    # Attempt #4 is exhausted -> NO more deploy_now; if keepalive is running on broken VM, stops it!
+    broken_with_ka = _acct("a1", online=True, gw_ok=False, dep_phase="deploy_failed", deployed=False, ka=True)
+    sched.tick([broken_with_ka], now=t0 + 700, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [("a1", "keepalive_cleanup")]
+    dispatched.clear()
+
+    snap_ex = sched.get_snapshot([broken_with_ka], now=t0 + 705, gateway_enabled=True, gateway_reachable=True)
+    assert snap_ex["anomaly_count"] == 1
+    assert snap_ex["anomalies"][0]["code"] == "deploy_failed_online"
+    assert snap_ex["anomalies"][0]["exhausted"] is True
+    assert snap_ex["anomalies"][0]["severity"] == "critical"
+
+    # 2. online_not_in_pool: suppressed when gateway_reachable=False (emits gateway_unreachable warning only)
+    unpooled = _acct("a2", online=True, ep="ep-a2", gw_ok=False, dep_phase="done", deployed=True, ka=True)
+    sched.tick([unpooled], now=t0 + 1000, gateway_enabled=True, gateway_reachable=False)
+    sched.tick([unpooled], now=t0 + 1300, gateway_enabled=True, gateway_reachable=False)
+    assert dispatched == []
+    snap_gw_down = sched.get_snapshot([unpooled], now=t0 + 1300, gateway_enabled=True, gateway_reachable=False)
+    assert [x["code"] for x in snap_gw_down["anomalies"]] == ["gateway_unreachable"]
+
+    # When gateway IS reachable: debounces 120s before triggering deploy_now
+    sched.tick([unpooled], now=t0 + 2000, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == []  # first seen unpooled at t0+2000 (<120s)
+    sched.tick([unpooled], now=t0 + 2130, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [("a2", "deploy_now")]
+    dispatched.clear()
+
+    # Once a2 becomes gateway_healthy -> anomaly & heal counters clear completely
+    healthy_a2 = _acct("a2", online=True, ep="ep-a2", gw_ok=True, dep_phase="done", deployed=True, ka=True)
+    sched.tick([healthy_a2], now=t0 + 2200, gateway_enabled=True, gateway_reachable=True)
+    snap_ok = sched.get_snapshot([healthy_a2], now=t0 + 2205, gateway_enabled=True, gateway_reachable=True)
+    assert snap_ok["anomaly_count"] == 0
+
+    # 3. idle_keepalive_offline while provisioning -> cleaned up automatically
+    idle_ka = _acct("a3", online=False, prov=True, dep_phase="provisioning", deployed=False, ka=True)
+    sched.tick([idle_ka], now=t0 + 2300, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [("a3", "keepalive_cleanup")]
+    dispatched.clear()
+
+    # 4. auto_heal_anomalies=False -> still reports anomalies in snapshot but dispatches nothing
+    sched.update_config({"auto_heal_anomalies": False})
+    broken_a4 = _acct("a4", online=True, ep="ep-a4", gw_ok=False, dep_phase="deploy_failed", deployed=False, ka=False)
+    sched.tick([broken_a4], now=t0 + 2400, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == []
+    snap_no_heal = sched.get_snapshot([broken_a4], now=t0 + 2400, gateway_enabled=True, gateway_reachable=True)
+    assert any(x["account_id"] == "a4" and x["code"] == "deploy_failed_online" for x in snap_no_heal["anomalies"])
+
+
+def test_deploy_transient_websocket_retry(tmp_path: Path, monkeypatch):
+    """Ensure run_deploy automatically retries when deploy_qwen4.py hits a transient WebSocket close."""
+    from keepalive import colab_provision as pv
+
+    ka = pv.ka
+    ka_dir = tmp_path / "keepalive"
+    pv_dir = tmp_path / "provisioner"
+    st_dir = tmp_path / "state"
+    ka_dir.mkdir(parents=True)
+    pv_dir.mkdir(parents=True)
+    st_dir.mkdir(parents=True)
+    (pv_dir / "deploy_qwen4.py").write_text("print('ok')\n", encoding="utf-8")
+    (pv_dir / "config.json").write_text("{}\n", encoding="utf-8")
+
+    monkeypatch.setattr(ka, "HERE", ka_dir)
+    monkeypatch.setattr(pv, "WORK_DIR", ka_dir)
+    monkeypatch.setattr(pv, "WRAPPER_LOG", ka_dir / "colab_provision.log")
+    monkeypatch.setattr(pv, "state_dir", lambda cfg: st_dir)
+    monkeypatch.setattr(pv, "sync_provisioner_config", lambda quiet=True: [])
+    monkeypatch.setattr(pv, "_resolve_deploy_session", lambda cfg, s: ("auto-g4", ""))
+    monkeypatch.setattr(ka, "stream_pid", lambda: None)
+    monkeypatch.setattr(ka, "get_remote_kernel_status", lambda cfg: ("IDLE", ""))
+    monkeypatch.setattr(ka, "detect_colab_account", lambda cfg: {"email": "test@example.com"})
+    monkeypatch.setattr(ka, "list_sessions", lambda cfg: [("auto-g4", "G4", "gpu-g4-1")])
+    monkeypatch.setattr(ka, "run_colab", lambda args, cfg, timeout=60: (0, "ok"))
+    monkeypatch.setattr(pv.time, "sleep", lambda _s: None)
+
+    exec_calls: list[int] = []
+
+    def fake_exec(cfg, session, deploy_script, deploy_log_path, echo=True, timeout=1200):
+        exec_calls.append(len(exec_calls) + 1)
+        if len(exec_calls) == 1:
+            deploy_log_path.write_text("WebSocketConnectionClosedException: socket is already closed.\n", encoding="utf-8")
+            return 1
+        deploy_log_path.write_text("DEPLOY OK\n", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(pv, "_exec_deploy_script", fake_exec)
+
+    cfg = {
+        "provisioner_dir": str(pv_dir),
+        "gateway_enabled": False,
+        "api_key": "",
+        "provision": {"auto_keepalive": False, "sync_ccswitch": False},
+    }
+    ok, _info = pv.run_deploy(cfg, session="auto-g4", auto_keepalive=False, sync_ccswitch=False, echo=False)
+    assert ok is True
+    assert exec_calls == [1, 2]

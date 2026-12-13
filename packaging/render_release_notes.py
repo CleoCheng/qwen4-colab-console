@@ -33,9 +33,13 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **全平台原生安装与升级包**：新增 macOS `arm64` & `x86_64` 原生 `.app` + `.dmg` 安装镜像、Linux `amd64` & `arm64` 原生 `.deb` + `.rpm` 安装包及免 sudo `install.sh`，并支持 Windows / macOS / Linux 全端应用内 SHA-256 校验自动升级。
-- **积分余额与单位分色显示**：余额数值（亮金/橙/玫红）、单位 `CU`（青蓝）、消耗速率（暖橘）与 `/h`（冷灰）清晰区隔。
-- **🔄 滚动抢占 & 自动守护引擎**：多账号勾选排序、同时在线底线保障、单账号运行时长限制、默认 12h 回收前 2h 提前预热，以及 **滚动抢占 / 自动保活 / 断线重抢** 三项独立开关。
+- **🛡 异常监测与自动自愈引擎（默认开启）**：
+  - 自动检测 **「部署失败空机烧分」**、**「在线持续未入池（≥2 分钟）」**、**「抢占期残留空转保活」** 及 **「网关探活离线」** 四类异常，账号池与卡片内直接告警；
+  - 自动保活不再为空机/部署失败实例续命，异常自愈自动触发重部署与隧道重连（最多 3 次）；连续 3 次仍失败自动停止空机保活止损，防止长时间空烧积分。
+- **🔁 部署瞬断自动重试与端口入池强核验**：`colab upload` 与 `deploy_qwen4.py` 遇 `WebSocketConnectionClosedException` 等瞬时连接中断时自动核验远端会话并重试（最多 3 次）；多节点网关模式下严格校验 SSH 反向隧道端口绑定。
+- **🧹 抢占期清理空转保活**：启动新抢占前自动清理旧实例残留的空转保活循环与 `ENABLED` 标记（不写永久 `STOP` 锁），守护任务在抢占期跳过误拉保活，并修复 `_cleanup_keepalive_before_release` 的 `loop_pid` 调用问题。
+- **🔌 CC Switch 同步新增 Claude Desktop（3P 代理路由）**：`sync_ccswitch.py` 自动同步 `claude`、`claude-desktop`（`proxy` 模式 + 4 槽位模型映射 + `supports1m` 自适应）与 `codex`，并为 Claude Code 补充 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`。
+- **全平台原生安装与无损自动升级**：持续提供 Windows / macOS (`arm64`/`x86_64`) / Linux (`amd64`/`arm64`) 全平台安装包与 SHA-256 校验应用内升级。
 """
 
 

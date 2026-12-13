@@ -478,6 +478,39 @@ def _is_instance_already_serving(cfg, session):
     return False, ""
 
 
+TRANSIENT_DEPLOY_ERR_PATTERNS = (
+    "websocketconnectionclosedexception",
+    "socket is already closed",
+    "connectionreseterror",
+    "connection reset by peer",
+    "brokenpipeerror",
+    "remotedisconnected",
+    "connectionabortederror",
+    "eof occurred in violation of protocol",
+    "sslerror",
+    "proxyerror",
+    "temporary failure in name resolution",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "connection closed",
+    "timed out",
+)
+
+
+def _is_transient_deploy_error(text):
+    low = str(text or "").lower()
+    return any(pat in low for pat in TRANSIENT_DEPLOY_ERR_PATTERNS)
+
+
+def _session_still_alive(cfg, sess):
+    """核验远端 Colab 会话是否仍存活；查询接口失败时 fail-open 返回 True 以便重试。"""
+    active = ka.list_sessions(cfg)
+    if active is None:
+        return True
+    return any(str(s[0]) == str(sess) for s in active)
+
+
 def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True, timeout=1200):
     """执行 deploy_qwen4.py，支持实时流式打印并写入 state/deploy.log。"""
     cmd = ([cfg["colab_exe"]] + ka.base_args(cfg)
@@ -675,7 +708,17 @@ def run_deploy(
                     lp.write_bytes(raw_sh.replace(b"\r\n", b"\n"))
             except OSError:
                 pass
-        rc, out = ka.run_colab(["upload", "-s", sess, str(lp), remote], cfg, timeout=60)
+        rc = 1
+        out = ""
+        for up_try in range(1, 4):
+            rc, out = ka.run_colab(["upload", "-s", sess, str(lp), remote], cfg, timeout=60)
+            if rc == 0:
+                break
+            if up_try < 3 and _session_still_alive(cfg, sess):
+                _emit("WARN 上传 [%s] 失败 (rc=%s)，4s 后进行第 %d/3 次重试..." % (desc, rc, up_try + 1))
+                time.sleep(4)
+            else:
+                break
         if rc != 0:
             msg = "上传失败 [%s -> %s]: rc=%s %s" % (desc, remote, rc, out[:200])
             _emit("ERR " + msg)
@@ -692,7 +735,31 @@ def run_deploy(
         deploy_pid=os.getpid(),
     )
     _emit("[2/4] 执行 deploy_qwen4.py（首次约 5-8 分钟，热重启约 15-30 秒；日志见 state/deploy.log）...")
-    rc = _exec_deploy_script(cfg, sess, deploy_script, deploy_log, echo=echo, timeout=1200)
+    max_exec_tries = 3
+    rc = 1
+    for exec_try in range(1, max_exec_tries + 1):
+        rc = _exec_deploy_script(cfg, sess, deploy_script, deploy_log, echo=echo, timeout=1200)
+        if rc == 0:
+            break
+        log_tail = ""
+        try:
+            if deploy_log.exists():
+                log_tail = deploy_log.read_text(encoding="utf-8", errors="replace")[-3000:]
+        except OSError:
+            pass
+        if exec_try < max_exec_tries and _is_transient_deploy_error(log_tail):
+            if not _session_still_alive(cfg, sess):
+                _emit("ERR 远端会话 %s 已消失，中止部署重试" % sess)
+                break
+            _emit("WARN deploy_qwen4.py 遇瞬时连接中断 (rc=%s)，6s 后自动重试 (第 %d/%d 次)..." % (rc, exec_try + 1, max_exec_tries))
+            tmp_cfg = dict(cfg)
+            tmp_cfg["session"] = sess
+            rst, _ = ka.get_remote_kernel_status(tmp_cfg)
+            if rst == "BUSY":
+                ka.interrupt_remote_kernel(tmp_cfg)
+            time.sleep(6)
+            continue
+        break
     if rc != 0:
         msg = "deploy_qwen4.py 执行失败 (rc=%s)，详见 %s" % (rc, deploy_log)
         _emit("ERR " + msg)
@@ -725,8 +792,8 @@ def run_deploy(
         if rc_p == 0 and port_file.exists():
             claimed_port = port_file.read_text(encoding="utf-8", errors="ignore").strip()
 
-        # 等待网关 5s 探活周期发现新端口（最多轮询 3 次 × 4s）
-        for attempt in range(3):
+        # 等待网关 5s 探活周期发现新端口（最多轮询 4 次 × 4s）
+        for attempt in range(4):
             st_gw, data_gw = fetch_gateway_status(cfg, timeout=10)
             if st_gw == 200 and isinstance(data_gw, dict):
                 gw_ok = True
@@ -741,12 +808,16 @@ def run_deploy(
                     node_registered = False
                 if node_registered:
                     break
-            if attempt < 2:
+            if attempt < 3:
                 time.sleep(4)
 
         _emit("网关核验: %s | 抢占端口=%s | 本节点入池=%s | 当前总活跃节点=%d"
               % (_sg_fixed_url(cfg), claimed_port or "未知",
                  "已上线" if node_registered else ("隧道未绑定端口" if not claimed_port else ("待探活" if gw_ok else "查询失败")), gw_nodes))
+        if gw_ok and not node_registered and not claimed_port:
+            msg = "模型部署已结束但 SSH 反向隧道未成功绑定网关端口，节点未入池"
+            _emit("ERR " + msg)
+            return False, {"error": msg, "session": sess, "claimed_port": "", "node_registered": False, "healthy_nodes": gw_nodes}
     else:
         if result_path.exists():
             try:
@@ -1002,6 +1073,8 @@ def cmd_start(cfg):
     stop_f = state_dir(cfg) / "STOP"
     if stop_f.exists():            # 清掉残留 STOP，否则起来就退出
         stop_f.unlink()
+    # 无目标 GPU 在线且即将进入抢占：先停掉旧实例残留的空转保活，避免界面同时显示「抢占中」与「保活中」
+    _cleanup_keepalive_before_release(reason="provision")
     changed = sync_provisioner_config(quiet=True)
     if changed:
         wlog("已同步 provisioner config.json: %s" % ", ".join(changed))
@@ -1240,16 +1313,23 @@ def cmd_sync(cfg=None):
     sync_provisioner_config()
 
 
-def _cleanup_keepalive_before_release():
-    """释放实例前先干净停止本账号保活循环与 attach 流（不写永久 STOP 锁，以免后续抢占无法自动保活）。"""
-    kpid = ka.loop_pid()
+def _cleanup_keepalive_before_release(reason="release"):
+    """释放实例或进入抢占前先干净停止本账号保活循环与 attach 流：
+    - 移除 colab_keepalive.ENABLED，避免 2 分钟自动守护在无实例/抢占期间把空转保活重新拉起；
+    - 终止保活循环与保活流并清理 PID 文件；
+    - 清除 STOP 标记（不写永久手动停止锁），以便抢占部署完成后自动保活可正常重新拉起。"""
+    try:
+        (ka.HERE / "colab_keepalive.ENABLED").unlink(missing_ok=True)
+    except OSError:
+        pass
+    kpid = ka.get_pid()
     if kpid:
         ka.kill_pid(kpid, tree=True)
-        wlog("release: 已停止保活循环 PID %d" % kpid)
+        wlog("%s: 已停止保活循环 PID %d" % (reason, kpid))
     ka.PID_FILE.unlink(missing_ok=True)
     spid = ka.kill_stream()
     if spid:
-        wlog("release: 已停止保活流 PID %d" % spid)
+        wlog("%s: 已停止保活流 PID %d" % (reason, spid))
     ka.STOP_FILE.unlink(missing_ok=True)
 
 
@@ -1322,6 +1402,12 @@ def archive_state(cfg):
         wlog("已归档上次记录 -> state/archive/%s (%s)" % (stamp, ", ".join(copied)))
 
 
+def cmd_cleanup_keepalive(cfg=None):
+    """异常止损/空转清理：停止本账号空转保活并移除 ENABLED 标记（不写永久 STOP 锁）。"""
+    _cleanup_keepalive_before_release(reason="anomaly")
+    print("已清理空转保活进程与 ENABLED 标记（保留自动保活能力）。")
+
+
 def cmd_nightly(cfg):
     wlog("=== 释放并重抢流程: 停保活 + 归档 + 释放当前实例 + 启动新抢占 ===")
     cmd_stop_instance(cfg)
@@ -1350,6 +1436,7 @@ def main():
     handlers = {"start": cmd_start, "stop": cmd_stop, "status": cmd_status,
                 "stop-instance": cmd_stop_instance, "nightly": cmd_nightly,
                 "deploy": cmd_deploy, "gateway": cmd_gateway,
+                "cleanup-keepalive": cmd_cleanup_keepalive,
                 "_run_pipeline": _run_pipeline,
                 "sync": cmd_sync, "config": ka.cmd_config}
     fn = handlers.get(cmd)

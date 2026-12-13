@@ -657,12 +657,21 @@ class OpsController:
                 ma = msnap.get("account") if isinstance(msnap, dict) else None
                 if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
                     self._push_local_account_balance(cfg, ma, force=force_acct)
-            # Run rolling provisioning / pre-warm / auto-keepalive / drop-recovery scheduler tick
+            # Run rolling provisioning / pre-warm / auto-keepalive / drop-recovery / anomaly-healing scheduler tick
             with self._lock:
                 gw_nodes_copy = copy.deepcopy(self._gateway_cache.get("nodes") or [])
+                gw_reachable = bool(self._gateway_cache.get("ok"))
             gw_en = bool(cfg.get("gateway_enabled", True))
             accts_snap = self.accounts.get_accounts_snapshot(gateway_enabled=gw_en, gateway_nodes=gw_nodes_copy)
-            self.scheduler.tick(accts_snap, gw_nodes_copy)
+            tick_actions = self.scheduler.tick(
+                accts_snap,
+                gw_nodes_copy,
+                gateway_enabled=gw_en,
+                gateway_reachable=gw_reachable,
+            )
+            for ev in tick_actions:
+                if ev.get("action") in ("deploy_now", "keepalive_cleanup"):
+                    self._record_event(f"anomaly_{ev['action']}", bool(ev.get("ok")), str(ev.get("reason") or ""))
         except Exception:
             pass
 
@@ -973,10 +982,15 @@ class OpsController:
             "default_focus_id": default_focus_id,
         }
 
-        rolling_snap = self.scheduler.get_snapshot(accounts_list)
+        rolling_snap = self.scheduler.get_snapshot(
+            accounts_list,
+            gateway_enabled=gw_enabled,
+            gateway_reachable=bool(gw_snap.get("ok")),
+        )
         per_acct_roll = rolling_snap.get("per_account") or {}
         for pa in accounts_list:
             pa["rolling"] = per_acct_roll.get(pa["id"]) or {}
+        anomalies_list = list(rolling_snap.get("anomalies") or [])
 
         return {
             "timestamp": _now_iso(),
@@ -990,6 +1004,7 @@ class OpsController:
             "accounts": accounts_list,
             "accounts_summary": accounts_summary,
             "rolling": rolling_snap,
+            "anomalies": anomalies_list,
             "workflow": {
                 "stages": stages,
                 "phase": pipeline_phase or ("running" if has_active_session else "idle"),

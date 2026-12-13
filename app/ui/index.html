@@ -141,6 +141,11 @@
                       <span class="sw-dot"></span>
                       <span>断线重抢</span>
                     </label>
+                    <label class="switch-pill sw-rose" id="lbl-sw-autoheal" title="检测到在线未入池、部署失败空机或无实例空转保活时自动自愈，连续失败 3 次自动停空机保活止损">
+                      <input type="checkbox" id="sw-auto-heal" checked />
+                      <span class="sw-dot"></span>
+                      <span>异常自愈</span>
+                    </label>
                   </div>
                   <div class="rolling-strip-right">
                     <span class="rolling-mini-info" id="rolling-status-mini">未选账号 · 并发 1 台</span>
@@ -691,6 +696,13 @@
           <div>
             <div class="roll-toggle-title">断线自动重抢</div>
             <div class="roll-toggle-desc">实例意外掉线/被回收后自动补位</div>
+          </div>
+        </label>
+        <label class="roll-toggle-card">
+          <input type="checkbox" id="rm-auto-heal" />
+          <div>
+            <div class="roll-toggle-title">异常监测与自愈</div>
+            <div class="roll-toggle-desc">在线未入池/部署失败自动重部署，超限停空机保活止损</div>
           </div>
         </label>
       </div>

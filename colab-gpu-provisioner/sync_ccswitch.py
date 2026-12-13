@@ -1,4 +1,4 @@
-"""Idempotently add or update `Colab G4 Qwen4-35B` in CC Switch for both Claude Code and Codex.
+"""Idempotently add or update `Colab G4 Qwen4-35B` in CC Switch for Claude Code, Claude Desktop, and Codex.
 
 Reads endpoint URLs and API key from state/deploy_result.json.
 Creates an online SQLite backup (WAL-safe) before writing and preserves `is_current`
@@ -22,8 +22,15 @@ DB_PATH = CC_DIR / "cc-switch.db"
 BACKUP_DIR = CC_DIR / "backups"
 
 CLAUDE_ID = "colab-g4-qwen4-claude"
+CLAUDE_DESKTOP_ID = "colab-g4-qwen4-claude-desktop"
 CODEX_ID = "colab-g4-qwen4-codex"
 DISPLAY_NAME = "Colab G4 Qwen4-35B"
+CLAUDE_DESKTOP_SLOTS = (
+    "claude-sonnet-5",
+    "claude-opus-5",
+    "claude-fable-5",
+    "claude-haiku-4-5",
+)
 
 
 def online_backup(src_path: pathlib.Path, dst_path: pathlib.Path) -> None:
@@ -66,11 +73,12 @@ def main() -> int:
     print(f"Backup created: {backup_path} ({backup_path.stat().st_size} bytes)")
 
     now_ms = int(time.time() * 1000)
+    endpoint_note = f"Fixed gateway: {primary_base}" if sg_base else f"Standalone tunnel: {primary_base}"
     notes = (
         f"Colab G4 (RTX PRO 6000 96GB) {model} Q8_0 + MTP | "
         f"{ctx_per_slot // 1024}K/slot ({ctx_size // 1024}K unified {kv_type} KV, {parallel} slots, "
         f"auto-compact {auto_compact // 1024}K, 64G RAM cache) | "
-        f"Fixed gateway: {primary_base}" if sg_base else f"Standalone tunnel: {primary_base}"
+        f"{endpoint_note}"
     )
 
     claude_cfg = {
@@ -90,12 +98,28 @@ def main() -> int:
             "CLAUDE_CODE_SUBAGENT_MODEL": model,
             "CLAUDE_CODE_EFFORT_LEVEL": "high",
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32768",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(auto_compact),
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
         },
     }
     claude_meta = {
         "commonConfigEnabled": True,
+        "endpointAutoSelect": True,
+        "apiFormat": "anthropic",
+    }
+    supports_1m = ctx_per_slot >= 1_000_000
+    claude_desktop_meta = {
+        "commonConfigEnabled": True,
+        "claudeDesktopMode": "proxy",
+        "claudeDesktopModelRoutes": {
+            slot: {
+                "model": model,
+                "labelOverride": model,
+                "supports1m": supports_1m,
+            }
+            for slot in CLAUDE_DESKTOP_SLOTS
+        },
         "endpointAutoSelect": True,
         "apiFormat": "anthropic",
     }
@@ -155,6 +179,18 @@ def main() -> int:
             [u for u in (primary_base, cf_base) if u],
         ),
         (
+            CLAUDE_DESKTOP_ID,
+            "claude-desktop",
+            DISPLAY_NAME,
+            json.dumps(claude_cfg, ensure_ascii=False),
+            primary_base,
+            "custom",
+            now_ms,
+            notes,
+            json.dumps(claude_desktop_meta, ensure_ascii=False),
+            [u for u in (primary_base, cf_base) if u],
+        ),
+        (
             CODEX_ID,
             "codex",
             DISPLAY_NAME,
@@ -210,7 +246,11 @@ def main() -> int:
 
         # Verify integrity and exact inserted rows (no secrets printed)
         print("\n=== VERIFICATION ===")
-        for pid, app in ((CLAUDE_ID, "claude"), (CODEX_ID, "codex")):
+        for pid, app in (
+            (CLAUDE_ID, "claude"),
+            (CLAUDE_DESKTOP_ID, "claude-desktop"),
+            (CODEX_ID, "codex"),
+        ):
             r = cur.execute(
                 "SELECT id, app_type, name, category, website_url, is_current, cost_multiplier "
                 "FROM providers WHERE id=? AND app_type=?",

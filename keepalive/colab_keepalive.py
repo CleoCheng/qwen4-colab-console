@@ -1881,11 +1881,25 @@ def ensure_watchdog_task(quiet=False):
                 pass
 
 
+def _is_provisioning_active(ka_dir=None):
+    """检查指定保活工作目录是否正处于抢占/部署流水线中，避免守护任务在抢占期间拉起空转保活。"""
+    d = Path(ka_dir) if ka_dir is not None else HERE
+    pf = d / "colab_provision.pid"
+    if not pf.exists():
+        return False
+    try:
+        pid = int(pf.read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError):
+        return False
+    expected = ("python", "qwen4console") if os.name == "nt" else None
+    return bool(pid_running(pid, expected_names=expected))
+
+
 def cmd_ensure():
     """自动守护入口（供计划任务/cron 定期调用）：
     - 若已启用多账号池（accounts/*/profile.json 存在），仅巡检多账号池中所有已启用的保活进程，
       不再拉起旧版单账号根目录保活（避免双轨冲突）；
-    - 否则按单账号模式守护根目录保活循环（存在 STOP 标记绝不重启）。"""
+    - 否则按单账号模式守护根目录保活循环（存在 STOP 标记或正在抢占时绝不重启）。"""
     accts_dir = HERE.parent / "accounts"
     has_multi = (
         not (os.environ.get("QWEN4_WORK_DIR") or "").strip()
@@ -1893,7 +1907,7 @@ def cmd_ensure():
         and any((d / "profile.json").exists() for d in accts_dir.iterdir() if d.is_dir())
     )
     try:
-        if not has_multi and not STOP_FILE.exists() and not get_pid():
+        if not has_multi and not STOP_FILE.exists() and not _is_provisioning_active(HERE) and not get_pid():
             cfg = load_config()
             pid = _spawn_loop_process()
             say("自动守护: 检测到保活循环未运行且无手动停止标记，已自动拉起 PID %d (session=%s)"
@@ -1916,6 +1930,8 @@ def _ensure_multi_account_profiles():
         if (ka_dir / "colab_keepalive.STOP").exists():
             continue
         if not (ka_dir / "colab_keepalive.ENABLED").exists():
+            continue
+        if _is_provisioning_active(ka_dir):
             continue
         env = os.environ.copy()
         env["QWEN4_WORK_DIR"] = str(ka_dir)
