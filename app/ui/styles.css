@@ -1884,6 +1884,13 @@ html, body {
   color: #6ee7b7;
 }
 
+.rt-tag.rt-tag-err {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: rgba(244, 63, 94, 0.35);
+  color: #fda4af;
+  cursor: help;
+}
+
 .node-creds {
   display: flex;
   flex-direction: column;

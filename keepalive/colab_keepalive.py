@@ -444,6 +444,25 @@ def run_colab(args, cfg, stdin_text=None, timeout=STATUS_TIMEOUT):
 COLAB_SESSIONS_JSON = Path.home() / ".config" / "colab-cli" / "sessions.json"
 
 
+_REFRESH_AUTH_USER_SNIPPET = (
+    "def _refresh_authorized_user(raw_c):\n"
+    "    raw_clean = dict(raw_c)\n"
+    "    raw_clean.pop('quota_project_id', None)\n"
+    "    creds = Credentials.from_authorized_user_info(raw_clean)\n"
+    "    try:\n"
+    "        creds.refresh(Request())\n"
+    "        return creds\n"
+    "    except Exception as exc:\n"
+    "        if 'invalid_scope' in str(exc).lower() and raw_clean.get('scopes'):\n"
+    "            raw_no_scopes = dict(raw_clean)\n"
+    "            raw_no_scopes.pop('scopes', None)\n"
+    "            creds2 = Credentials.from_authorized_user_info(raw_no_scopes)\n"
+    "            creds2.refresh(Request())\n"
+    "            return creds2\n"
+    "        raise\n"
+)
+
+
 def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
     """Query current authenticated Colab Google account email, CCU balance & eligible GPUs.
     Supports both isolated per-account ADC credentials (`colab_credentials_file`) and
@@ -451,13 +470,17 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
     now = time.time()
     override_acct = str(cfg.get("colab_account") or "").strip()
     cpath = Path(cache_path) if cache_path else ACCOUNT_CACHE
-    if not force_refresh and cpath.exists():
+    prev_cached = None
+    if cpath.exists():
         try:
             cached = json.loads(cpath.read_text(encoding="utf-8-sig"))
-            if isinstance(cached, dict) and (now - float(cached.get("fetched_at") or 0.0)) < ttl_s:
-                if override_acct and not cached.get("email"):
-                    cached["email"] = override_acct
-                return cached
+            if isinstance(cached, dict):
+                prev_cached = cached
+                eff_ttl = ttl_s if cached.get("balance_cu") is not None else min(ttl_s, 30)
+                if not force_refresh and (now - float(cached.get("fetched_at") or 0.0)) < eff_ttl:
+                    if override_acct and not cached.get("email"):
+                        cached["email"] = override_acct
+                    return cached
         except (OSError, ValueError):
             pass
 
@@ -477,18 +500,17 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
     snippet = (
         "import json, os\n"
         "from colab_cli import auth as ca\n"
+        "from google.oauth2.credentials import Credentials\n"
+        "from google.auth.transport.requests import Request, AuthorizedSession\n"
+        + _REFRESH_AUTH_USER_SNIPPET +
         "cred_path = (os.environ.get('GOOGLE_APPLICATION_CREDENTIALS') or '').strip()\n"
         "if cred_path and os.path.exists(cred_path):\n"
-        "    from google.oauth2.credentials import Credentials\n"
-        "    from google.auth.transport.requests import Request, AuthorizedSession\n"
         "    raw_c = json.load(open(cred_path, encoding='utf-8-sig'))\n"
-        "    raw_c.pop('quota_project_id', None)\n"
-        "    creds = Credentials.from_authorized_user_info(raw_c, scopes=ca.PUBLIC_SCOPES)\n"
-        "    creds.refresh(Request())\n"
+        "    creds = _refresh_authorized_user(raw_c)\n"
         "    sess = AuthorizedSession(creds)\n"
         "else:\n"
         "    sess = ca.get_credentials()\n"
-        "out = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
+        "out = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': [], 'error': ''}\n"
         "try:\n"
         "    u = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=10).json()\n"
         "    out['email'] = str(u.get('email') or '').strip()\n"
@@ -497,18 +519,21 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
         "try:\n"
         "    r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
         "                 headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=10)\n"
-        "    txt = r.text\n"
-        "    if txt.startswith(\")]}'\"):\n"
-        "        txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
-        "    d = json.loads(txt)\n"
-        "    if 'currentBalance' in d:\n"
-        "        out['balance_cu'] = round(float(d['currentBalance']), 2)\n"
-        "    if 'consumptionRateHourly' in d:\n"
-        "        out['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
-        "    out['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
-        "    out['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
-        "except Exception:\n"
-        "    pass\n"
+        "    if r.status_code != 200:\n"
+        "        out['error'] = f'ccu-info HTTP {r.status_code}'\n"
+        "    else:\n"
+        "        txt = r.text\n"
+        "        if txt.startswith(\")]}'\"):\n"
+        "            txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
+        "        d = json.loads(txt)\n"
+        "        if 'currentBalance' in d:\n"
+        "            out['balance_cu'] = round(float(d['currentBalance']), 2)\n"
+        "        if 'consumptionRateHourly' in d:\n"
+        "            out['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
+        "        out['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
+        "        out['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
+        "except Exception as exc:\n"
+        "    out['error'] = f'ccu-info: {type(exc).__name__}: {exc}'\n"
         "print(json.dumps(out, ensure_ascii=False))\n"
     )
     env = colab_subprocess_env(cfg)
@@ -529,13 +554,24 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
                 result.update(parsed)
                 if override_acct and not result.get("email"):
                     result["email"] = override_acct
-                try:
-                    cpath.parent.mkdir(parents=True, exist_ok=True)
-                    cpath.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                except OSError:
-                    pass
+                if result.get("balance_cu") is not None or not (prev_cached and prev_cached.get("balance_cu") is not None):
+                    try:
+                        cpath.parent.mkdir(parents=True, exist_ok=True)
+                        cpath.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except OSError:
+                        pass
+        else:
+            err_lines = [ln.strip() for ln in ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines() if ln.strip()]
+            result["error"] = (err_lines[-1] if err_lines else f"exit code {p.returncode}")[:240]
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
+    if result.get("balance_cu") is None and prev_cached and prev_cached.get("balance_cu") is not None:
+        fallback = dict(prev_cached)
+        if override_acct and not fallback.get("email"):
+            fallback["email"] = override_acct
+        if result.get("error"):
+            fallback["error"] = result["error"]
+        return fallback
     return result
 
 
@@ -778,11 +814,9 @@ def oauth_validate_credentials(cfg, creds_dict):
         "import json, sys\n"
         "from google.oauth2.credentials import Credentials\n"
         "from google.auth.transport.requests import Request, AuthorizedSession\n"
-        "from colab_cli import auth as ca\n"
+        + _REFRESH_AUTH_USER_SNIPPET +
         "raw_c = json.loads(sys.stdin.read())\n"
-        "raw_c.pop('quota_project_id', None)\n"
-        "creds = Credentials.from_authorized_user_info(raw_c, scopes=ca.PUBLIC_SCOPES)\n"
-        "creds.refresh(Request())\n"
+        "creds = _refresh_authorized_user(raw_c)\n"
         "sess = AuthorizedSession(creds)\n"
         "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
         "u_resp = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=12)\n"

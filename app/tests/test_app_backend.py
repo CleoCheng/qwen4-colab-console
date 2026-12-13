@@ -1323,3 +1323,90 @@ def test_deploy_transient_websocket_retry(tmp_path: Path, monkeypatch):
     ok, _info = pv.run_deploy(cfg, session="auto-g4", auto_keepalive=False, sync_ccswitch=False, echo=False)
     assert ok is True
     assert exec_calls == [1, 2]
+
+
+def test_oauth_refresh_respects_granted_scopes_and_surfaces_errors(tmp_path: Path, monkeypatch):
+    """Ensure OAuth refresh preserves granted scopes (avoiding invalid_scope on minimal-scope
+    tokens), retries without scopes on invalid_scope, and surfaces subprocess errors cleanly."""
+    from keepalive import colab_keepalive as ka
+
+    # 1. Execute _REFRESH_AUTH_USER_SNIPPET with a fake google-auth Credentials class
+    calls: list[dict] = []
+
+    class FakeCreds:
+        def __init__(self, info):
+            self.info = dict(info)
+            self.scopes = info.get("scopes")
+
+        @classmethod
+        def from_authorized_user_info(cls, info, scopes=None):
+            assert scopes is None, "must not force PUBLIC_SCOPES onto authorized_user credentials"
+            return cls(info)
+
+        def refresh(self, _req):
+            calls.append(dict(self.info))
+            if self.info.get("scopes") and "bad-scope" in self.info["scopes"]:
+                raise RuntimeError("invalid_scope: Bad Request")
+
+    ns = {"Credentials": FakeCreds, "Request": lambda: object()}
+    exec(ka._REFRESH_AUTH_USER_SNIPPET, ns)
+    refresh_fn = ns["_refresh_authorized_user"]
+
+    # Minimal 3-scope credential refreshes directly with its own scopes (no quota_project_id)
+    c1 = refresh_fn({
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rtok",
+        "quota_project_id": "proj",
+        "scopes": ["openid", "https://www.googleapis.com/auth/userinfo.email"],
+    })
+    assert "quota_project_id" not in c1.info
+    assert c1.scopes == ["openid", "https://www.googleapis.com/auth/userinfo.email"]
+    assert len(calls) == 1
+
+    # Credential with an ungranted scope retries cleanly with scopes stripped
+    calls.clear()
+    c2 = refresh_fn({
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rtok",
+        "scopes": ["openid", "bad-scope"],
+    })
+    assert len(calls) == 2
+    assert "scopes" in calls[0]
+    assert "scopes" not in calls[1]
+    assert c2.scopes is None
+
+    # 2. detect_colab_account captures stderr error when subprocess fails and preserves prior cache
+    cache_file = tmp_path / "acct_cache.json"
+    monkeypatch.setattr(ka, "_sibling_venv_python", lambda _cfg: "python")
+
+    class FakeProc:
+        def __init__(self, rc, stdout="", stderr=""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    captured_snippets: list[str] = []
+
+    def fake_run_fail(cmd, **_kw):
+        captured_snippets.append(cmd[2])
+        return FakeProc(1, stdout="", stderr="Traceback...\nRefreshError: invalid_scope: Bad Request\n")
+
+    monkeypatch.setattr(ka.subprocess, "run", fake_run_fail)
+    res_err = ka.detect_colab_account({"colab_account": "user@example.com"}, force_refresh=True, cache_path=cache_file)
+    assert res_err["balance_cu"] is None
+    assert "invalid_scope" in res_err["error"]
+    assert "scopes=ca.PUBLIC_SCOPES" not in captured_snippets[0]
+
+    # Seed valid cache; subsequent transient failure keeps cached balance_cu & attaches error
+    cache_file.write_text(
+        json.dumps({"email": "user@example.com", "balance_cu": 2321.5, "consumption_rate_hourly": 12.35, "fetched_at": 100.0}),
+        encoding="utf-8",
+    )
+    res_fallback = ka.detect_colab_account({"colab_account": "user@example.com"}, force_refresh=True, cache_path=cache_file)
+    assert res_fallback["balance_cu"] == 2321.5
+    assert "invalid_scope" in res_fallback["error"]
+    # Cache file was not overwritten with None
+    assert json.loads(cache_file.read_text(encoding="utf-8"))["balance_cu"] == 2321.5
+

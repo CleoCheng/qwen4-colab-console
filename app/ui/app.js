@@ -1056,7 +1056,9 @@
           : "";
         const cuPill = hasBal
           ? `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>`
-          : `<span class="rt-tag">积分查询中</span>`;
+          : (acct.error
+              ? `<span class="rt-tag rt-tag-err" title="${escHtml(acct.error)}">⚠ 积分查询失败</span>`
+              : `<span class="rt-tag">积分查询中</span>`);
 
         const gpusElig = Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length
           ? `<span class="rt-tag">${escHtml(acct.eligible_gpus.join("/"))}</span>`

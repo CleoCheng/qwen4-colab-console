@@ -33,13 +33,10 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🛡 异常监测与自动自愈引擎（默认开启）**：
-  - 自动检测 **「部署失败空机烧分」**、**「在线持续未入池（≥2 分钟）」**、**「抢占期残留空转保活」** 及 **「网关探活离线」** 四类异常，账号池与卡片内直接告警；
-  - 自动保活不再为空机/部署失败实例续命，异常自愈自动触发重部署与隧道重连（最多 3 次）；连续 3 次仍失败自动停止空机保活止损，防止长时间空烧积分。
-- **🔁 部署瞬断自动重试与端口入池强核验**：`colab upload` 与 `deploy_qwen4.py` 遇 `WebSocketConnectionClosedException` 等瞬时连接中断时自动核验远端会话并重试（最多 3 次）；多节点网关模式下严格校验 SSH 反向隧道端口绑定。
-- **🧹 抢占期清理空转保活**：启动新抢占前自动清理旧实例残留的空转保活循环与 `ENABLED` 标记（不写永久 `STOP` 锁），守护任务在抢占期跳过误拉保活，并修复 `_cleanup_keepalive_before_release` 的 `loop_pid` 调用问题。
-- **🔌 CC Switch 同步新增 Claude Desktop（3P 代理路由）**：`sync_ccswitch.py` 自动同步 `claude`、`claude-desktop`（`proxy` 模式 + 4 槽位模型映射 + `supports1m` 自适应）与 `codex`，并为 Claude Code 补充 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`。
-- **全平台原生安装与无损自动升级**：持续提供 Windows / macOS (`arm64`/`x86_64`) / Linux (`amd64`/`arm64`) 全平台安装包与 SHA-256 校验应用内升级。
+- **⚡ 修复部分账号长期卡在「积分查询中」的 OAuth 刷新问题**：
+  - 修复 `detect_colab_account` 与跨设备令牌校验 `oauth_validate_credentials` 刷新 `authorized_user` 凭证时强制覆盖 `scopes=PUBLIC_SCOPES` 的缺陷——当账号在 Google 授权页仅授予基础权限（`openid` / `userinfo.email` / `userinfo.profile`）时，不再触发 `400 invalid_scope: Bad Request`，并支持遇到 `invalid_scope` 时自动回退按令牌原有授权刷新；
+  - 修复 `ccu-info` / 令牌刷新子进程失败时静默吞掉 stderr 的问题：查询失败时保留上次有效积分缓存不被清空，无缓存时界面直接显示 **「⚠ 积分查询失败」** 并在悬停提示中展示真实错误原因，且缩短失败缓存 TTL 以便恢复后迅速重试。
+- **🛡 继承 v1.2.5 核心能力**：内置异常监测与自动自愈引擎、部署瞬断自动重试、抢占期空转保活清理、Claude Desktop CC Switch 同步与全平台原生安装/无损升级。
 """
 
 
