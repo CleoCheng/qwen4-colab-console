@@ -1410,3 +1410,124 @@ def test_oauth_refresh_respects_granted_scopes_and_surfaces_errors(tmp_path: Pat
     # Cache file was not overwritten with None
     assert json.loads(cache_file.read_text(encoding="utf-8"))["balance_cu"] == 2321.5
 
+
+def test_fast_startup_warm_cache_sync_flags_and_parallel_poll(tmp_path: Path, monkeypatch):
+    """Ensure restarts warm-load runtime caches with synced=False/syncing=True, fast-path kernel
+    checks skip `colab status` subprocess, multi-account polling skips legacy single-account poll,
+    `refresh_soft` works, and static HTML action buttons start disabled."""
+    from app import backend as bk
+
+    orig_load = bk.ka.load_config
+    monkeypatch.setattr(bk.ka, "load_config", lambda: {**orig_load(), "gateway_enabled": True})
+
+    acct_root = tmp_path / "accounts"
+    ctl = bk.OpsController(start_pollers=False, accounts_root=acct_root)
+    fake_creds = {
+        "type": "authorized_user",
+        "client_id": "cid-sync",
+        "client_secret": "csec-sync",
+        "refresh_token": "rt-sync-1234567890",
+    }
+    meta = ctl.accounts.save_profile_credentials(fake_creds, {"email": "fast@example.com", "balance_cu": 500.0})
+    aid = meta["id"]
+
+    # 1. Fast-path poll uses get_remote_kernel_status directly (never spawning get_status_follow)
+    follow_called: list[bool] = []
+    monkeypatch.setattr(ctl.accounts._ka, "list_sessions", lambda cfg: [("auto-g4", "G4", "gpu-g4-fast")])
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "get_remote_kernel_status",
+        lambda cfg: ("BUSY", "远端内核真实 BUSY (last_activity=2026-12-14T00:00:00Z, conns=1)"),
+    )
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "get_status_follow",
+        lambda cfg, force_remote=False: follow_called.append(True) or ("BUSY", "slow"),
+    )
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "detect_colab_account",
+        lambda cfg, force_refresh=False, ttl_s=60, cache_path=None: {
+            "email": "fast@example.com",
+            "balance_cu": 512.5,
+            "consumption_rate_hourly": 12.35,
+            "eligible_gpus": ["G4"],
+            "ineligible_gpus": [],
+            "fetched_at": 1797180000.0,
+            "error": "",
+        },
+    )
+
+    polled = ctl.accounts.poll_account_once(aid, force_account_refresh=False)
+    assert polled["synced"] is True
+    assert polled["kernel_state"] == "BUSY"
+    assert polled["conns"] == 1
+    assert follow_called == [], "fast path must skip redundant colab status subprocess when remote HTTP succeeds"
+
+    # Also save a gateway warm cache to verify restart warm-loading of gateway_snapshot_cache.json
+    ctl._save_disk_gateway_cache({
+        "ok": True,
+        "gateway_enabled": True,
+        "mode": "gateway",
+        "url": "https://gw.example.invalid/qwen",
+        "status": "ok",
+        "healthy_nodes": 1,
+        "total_discovered_nodes": 1,
+        "nodes": [{"id": "127.0.0.1:18162", "healthy": True, "runtime": {"account": "fast@example.com"}}],
+        "slots_by_node": {},
+        "updated_at": "2026-12-14 02:00:00",
+    })
+
+    # 2. Simulate app restart on same accounts_root: warm cache loads immediately with synced=False & syncing=True
+    ctl2 = bk.OpsController(start_pollers=False, accounts_root=acct_root)
+    snap_boot = ctl2.get_snapshot()
+    assert snap_boot["gateway"]["from_cache"] is True
+    assert snap_boot["gateway"]["healthy_nodes"] == 1
+    assert snap_boot["sync"]["gateway_ready"] is False
+    assert snap_boot["sync"]["accounts_ready"] is False
+    assert snap_boot["sync"]["initial_ready"] is False
+    assert snap_boot["sync"]["syncing_accounts"] == 1
+    a0 = snap_boot["accounts"][0]
+    assert a0["id"] == aid
+    assert len(a0["sessions"]) == 1 and a0["sessions"][0]["endpoint"] == "gpu-g4-fast"
+    assert a0["from_cache"] is True
+    assert a0["synced"] is False
+    assert a0["syncing"] is True
+
+    # 3. _poll_colab_once skips legacy global ka.list_sessions when multi-account pool has profiles
+    legacy_calls: list[bool] = []
+    monkeypatch.setattr(bk.ka, "list_sessions", lambda cfg: legacy_calls.append(True) or [])
+    monkeypatch.setattr(ctl2.accounts._ka, "list_sessions", lambda cfg: [("auto-g4", "G4", "gpu-g4-fast")])
+    monkeypatch.setattr(ctl2.accounts._ka, "get_remote_kernel_status", lambda cfg: ("BUSY", "conns=1"))
+    monkeypatch.setattr(
+        ctl2.accounts._ka,
+        "detect_colab_account",
+        lambda cfg, force_refresh=False, ttl_s=60, cache_path=None: {
+            "email": "fast@example.com",
+            "balance_cu": 512.5,
+            "fetched_at": 1797180000.0,
+            "error": "",
+        },
+    )
+    monkeypatch.setattr(ctl2, "_poll_gateway_once", lambda: setattr(ctl2, "_gw_ready", True))
+    monkeypatch.setattr(ctl2, "_push_local_account_balance", lambda *a, **kw: None)
+
+    ctl2._poll_colab_once()
+    assert legacy_calls == [], "multi-account poll must skip slow legacy global keyring poll"
+    res_soft = ctl2.run_action("refresh_soft")
+    assert res_soft["ok"] is True
+
+    snap_ready = ctl2.get_snapshot()
+    assert snap_ready["sync"]["accounts_ready"] is True
+    assert snap_ready["sync"]["initial_ready"] is True
+    assert snap_ready["sync"]["syncing_accounts"] == 0
+    assert snap_ready["accounts"][0]["synced"] is True
+    assert snap_ready["accounts"][0]["syncing"] is False
+
+    # 4. Static HTML buttons default to disabled to prevent pre-hydration misclicks
+    html = (Path(__file__).resolve().parents[1] / "ui" / "index.html").read_text(encoding="utf-8")
+    for btn_id in ("btn-refresh", "btn-batch-prov-start", "btn-prov-start", "btn-stop-instance", "sw-rolling-enabled"):
+        assert f'id="{btn_id}"' in html
+        line = next(ln for ln in html.splitlines() if f'id="{btn_id}"' in ln)
+        assert "disabled" in line, f"{btn_id} should start disabled in index.html"
+

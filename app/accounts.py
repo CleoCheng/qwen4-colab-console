@@ -107,8 +107,63 @@ class AccountPoolManager:
         self._decode_output = decode_output
         self._lock = threading.RLock()
         self._runtime_cache: dict[str, dict[str, Any]] = {}
+        self._polling_ids: set[str] = set()
         self._migrated_checked = False
         self._root.mkdir(parents=True, exist_ok=True)
+        self._load_disk_runtime_caches()
+
+    def _load_disk_runtime_caches(self) -> None:
+        """Warm-load last persisted per-account runtime snapshots so restarts render real structure
+        immediately instead of flashing empty '待命', while keeping `synced=False` until live verified."""
+        now = time.time()
+        for meta in self.list_profiles():
+            aid = meta.get("id")
+            if not aid:
+                continue
+            pdir = self.profile_dir(aid)
+            ka_dir = pdir / "keepalive"
+            raw = _read_json(ka_dir / "runtime_snapshot_cache.json")
+            if not isinstance(raw, dict):
+                continue
+            cached_at = float(raw.get("cached_at") or 0.0)
+            if cached_at > 0 and (now - cached_at) > 86400.0:
+                continue
+            acct_info = raw.get("account") if isinstance(raw.get("account"), dict) else None
+            if not acct_info:
+                acct_info = _read_json(ka_dir / "colab_account_cache.json") or {"email": meta.get("email", "")}
+            sessions = raw.get("sessions") if isinstance(raw.get("sessions"), list) else []
+            with self._lock:
+                self._runtime_cache[aid] = {
+                    "sessions": sessions,
+                    "kernel_state": str(raw.get("kernel_state") or ("IDLE" if sessions else "NONE")),
+                    "kernel_detail": str(raw.get("kernel_detail") or ""),
+                    "conns": raw.get("conns"),
+                    "account": acct_info,
+                    "error": "",
+                    "updated_at": str(raw.get("updated_at") or ""),
+                    "cached_at": cached_at,
+                    "synced": False,
+                    "from_cache": True,
+                }
+
+    def get_sync_state(self, profiles: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        profs = profiles if profiles is not None else self.list_profiles()
+        ids = [str(p.get("id") or "") for p in profs if p.get("id")]
+        with self._lock:
+            synced_cnt = sum(1 for aid in ids if bool((self._runtime_cache.get(aid) or {}).get("synced")))
+            polling_active = [aid for aid in ids if aid in self._polling_ids]
+            syncing_cnt = sum(
+                1
+                for aid in ids
+                if (aid in self._polling_ids) or not bool((self._runtime_cache.get(aid) or {}).get("synced"))
+            )
+        return {
+            "total": len(ids),
+            "synced_count": synced_cnt,
+            "syncing_count": syncing_cnt,
+            "all_synced": (len(ids) == 0) or (synced_cnt >= len(ids)),
+            "polling_ids": sorted(polling_active),
+        }
 
     @property
     def root(self) -> Path:
@@ -581,6 +636,15 @@ class AccountPoolManager:
         if not single_act:
             raise ValueError(f"未知批量操作: {action}")
 
+        if action == "refresh_all":
+            self.poll_all_once(force_account_refresh=True)
+            return {
+                "ok": True,
+                "message": f"已并发刷新全部 {len(profiles)} 个账号状态与实时积分",
+                "results": [{"account_id": p["id"], "email": p.get("email", ""), "ok": True} for p in profiles],
+                "skipped": 0,
+            }
+
         snap_by_id = {x["id"]: x for x in self.get_accounts_snapshot()}
         targets: list[dict[str, Any]] = []
         skipped = 0
@@ -639,74 +703,132 @@ class AccountPoolManager:
         cfg = self._build_runtime_cfg(account_id)
         ka_dir = pdir / "keepalive"
 
-        sessions_list: list[dict[str, str]] = []
-        sess_err = ""
-        try:
-            active = self._ka.list_sessions(cfg)
-            if active is None:
-                sess_err = "查询会话失败（检查代理或凭证）"
-            else:
-                for name, hw, ep in active:
-                    sessions_list.append({"name": name, "hardware": hw, "endpoint": ep})
-        except Exception as exc:
-            sess_err = f"{type(exc).__name__}: {exc}"
-
-        k_state = "NONE"
-        k_detail = "暂无活跃 Colab 实例"
-        conns = None
-        if sessions_list:
-            try:
-                tmp_cfg = dict(cfg)
-                tmp_cfg["session"] = sessions_list[0]["name"]
-                k_state, k_detail = self._ka.get_status_follow(tmp_cfg, force_remote=True)
-                conns = self._ka._extract_remote_conns(k_detail)
-            except Exception as exc:
-                k_state = "ERR"
-                k_detail = f"{type(exc).__name__}: {exc}"
-        elif sess_err:
-            k_state = "ERR"
-            k_detail = sess_err
-
-        acct_info: dict[str, Any] = {}
-        try:
-            acct_info = self._ka.detect_colab_account(
-                cfg,
-                force_refresh=force_account_refresh,
-                ttl_s=60,
-                cache_path=ka_dir / "colab_account_cache.json",
-            )
-        except Exception:
-            acct_info = _read_json(ka_dir / "colab_account_cache.json") or {}
-
-        snap = {
-            "sessions": sessions_list,
-            "kernel_state": k_state,
-            "kernel_detail": k_detail,
-            "conns": conns,
-            "account": acct_info,
-            "error": sess_err,
-            "updated_at": _now_iso(),
-        }
         with self._lock:
-            self._runtime_cache[account_id] = snap
-        return snap
+            self._polling_ids.add(account_id)
+        try:
+            sessions_list: list[dict[str, str]] = []
+            sess_err = ""
+            acct_info: dict[str, Any] = {}
+
+            def _fetch_sessions() -> tuple[list[dict[str, str]], str]:
+                s_list: list[dict[str, str]] = []
+                err = ""
+                try:
+                    active = self._ka.list_sessions(cfg)
+                    if active is None:
+                        err = "查询会话失败（检查代理或凭证）"
+                    else:
+                        for name, hw, ep in active:
+                            s_list.append({"name": name, "hardware": hw, "endpoint": ep})
+                except Exception as exc:
+                    err = f"{type(exc).__name__}: {exc}"
+                return s_list, err
+
+            def _fetch_account() -> dict[str, Any]:
+                try:
+                    return self._ka.detect_colab_account(
+                        cfg,
+                        force_refresh=force_account_refresh,
+                        ttl_s=60,
+                        cache_path=ka_dir / "colab_account_cache.json",
+                    )
+                except Exception:
+                    return _read_json(ka_dir / "colab_account_cache.json") or {}
+
+            # Run session listing and CU balance query concurrently (saves ~2s per account when cache refreshes)
+            with ThreadPoolExecutor(max_workers=2) as sub_pool:
+                fut_sess = sub_pool.submit(_fetch_sessions)
+                fut_acct = sub_pool.submit(_fetch_account)
+                sessions_list, sess_err = fut_sess.result()
+
+                k_state = "NONE"
+                k_detail = "暂无活跃 Colab 实例"
+                conns = None
+                if sessions_list:
+                    try:
+                        tmp_cfg = dict(cfg)
+                        tmp_cfg["session"] = sessions_list[0]["name"]
+                        # Fast path: query Jupyter runtime proxy directly via HTTP (~0.3s, 0 subprocesses)
+                        # instead of spawning `colab status` (~2.0s subprocess) before doing the same HTTP check.
+                        rst, rdetail = (None, "")
+                        if hasattr(self._ka, "get_remote_kernel_status"):
+                            try:
+                                rst, rdetail = self._ka.get_remote_kernel_status(tmp_cfg)
+                            except Exception:
+                                rst, rdetail = (None, "")
+                        if rst in ("BUSY", "IDLE") or rst:
+                            k_state, k_detail = rst, rdetail
+                        else:
+                            k_state, k_detail = self._ka.get_status_follow(tmp_cfg, force_remote=True)
+                        conns = self._ka._extract_remote_conns(k_detail)
+                    except Exception as exc:
+                        k_state = "ERR"
+                        k_detail = f"{type(exc).__name__}: {exc}"
+                elif sess_err:
+                    k_state = "ERR"
+                    k_detail = sess_err
+
+                acct_info = fut_acct.result()
+
+            now_ts = round(time.time(), 1)
+            snap = {
+                "sessions": sessions_list,
+                "kernel_state": k_state,
+                "kernel_detail": k_detail,
+                "conns": conns,
+                "account": acct_info,
+                "error": sess_err,
+                "updated_at": _now_iso(),
+                "cached_at": now_ts,
+                "synced": True,
+                "from_cache": False,
+            }
+            with self._lock:
+                self._runtime_cache[account_id] = snap
+            if not sess_err:
+                try:
+                    _write_json(
+                        ka_dir / "runtime_snapshot_cache.json",
+                        {
+                            "sessions": sessions_list,
+                            "kernel_state": k_state,
+                            "kernel_detail": k_detail,
+                            "conns": conns,
+                            "updated_at": snap["updated_at"],
+                            "cached_at": now_ts,
+                        },
+                    )
+                except OSError:
+                    pass
+            return snap
+        finally:
+            with self._lock:
+                self._polling_ids.discard(account_id)
 
     def poll_all_once(self, *, force_account_refresh: bool = False) -> dict[str, dict[str, Any]]:
         self.ensure_migrated_from_keyring()
         profiles = self.list_profiles()
         if not profiles:
             return {}
+        ids = [p["id"] for p in profiles if p.get("id")]
+        with self._lock:
+            self._polling_ids.update(ids)
         out: dict[str, dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=min(4, len(profiles))) as pool:
-            futs = {
-                pool.submit(self.poll_account_once, p["id"], force_account_refresh=force_account_refresh): p["id"]
-                for p in profiles
-            }
-            for fut, aid in futs.items():
-                try:
-                    out[aid] = fut.result()
-                except Exception:
-                    pass
+        try:
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(ids)))) as pool:
+                futs = {
+                    pool.submit(self.poll_account_once, aid, force_account_refresh=force_account_refresh): aid
+                    for aid in ids
+                }
+                for fut, aid in futs.items():
+                    try:
+                        out[aid] = fut.result()
+                    except Exception:
+                        pass
+        finally:
+            with self._lock:
+                for aid in ids:
+                    self._polling_ids.discard(aid)
         return out
 
     @staticmethod
@@ -996,6 +1118,7 @@ class AccountPoolManager:
         items: list[dict[str, Any]] = []
         with self._lock:
             cache_copy = copy.deepcopy(self._runtime_cache)
+            polling_ids = set(self._polling_ids)
 
         gw_by_email: dict[str, dict[str, Any]] = {}
         for gn in gateway_nodes or []:
@@ -1092,6 +1215,9 @@ class AccountPoolManager:
                     "conns": rt_cache.get("conns"),
                     "error": rt_cache.get("error") or "",
                     "updated_at": rt_cache.get("updated_at") or "",
+                    "synced": bool(rt_cache.get("synced", False)),
+                    "syncing": bool((aid in polling_ids) or not rt_cache.get("synced", False)),
+                    "from_cache": bool(rt_cache.get("from_cache", False)),
                     "gateway_healthy": in_gw,
                     "gateway_node_id": gw_nid,
                     "workflow": wf,

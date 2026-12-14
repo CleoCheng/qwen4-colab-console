@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -141,7 +142,7 @@ def _http_get_json_direct(
             return st, data
         return _do({}, timeout)
 
-    st, data = _do({}, timeout)
+    st, data = _do({}, min(timeout, 4.5) if (allow_proxy_fallback and sys_proxies) else timeout)
     if st == 0 and allow_proxy_fallback and sys_proxies:
         st2, data2 = _do(sys_proxies, min(timeout, 8.0))
         if st2 != 0:
@@ -376,14 +377,53 @@ class OpsController:
             "ts": 0.0,
         }
         self._deploy_proc_pid: Optional[int] = None
+        self._data_root = sched_root
+        self._gw_cache_file = sched_root / "gateway_snapshot_cache.json"
+        self._gw_ready: bool = False
+        self._gw_polling: bool = False
+        self._gw_last_done_ts: float = 0.0
+        self._colab_ready: bool = False
+        self._colab_polling: bool = False
+        self._colab_last_done_ts: float = 0.0
+        self._pollers_started: bool = bool(start_pollers)
+        self._load_disk_gateway_cache()
 
         self._threads: list[threading.Thread] = []
         if start_pollers:
             self.start_pollers()
 
+    def _load_disk_gateway_cache(self) -> None:
+        """Warm-load last persisted gateway snapshot on restart while keeping `_gw_ready=False`
+        until the first live gateway poll completes."""
+        try:
+            raw = _read_json_safe(self._gw_cache_file)
+            if not isinstance(raw, dict):
+                return
+            cached_at = float(raw.get("cached_at") or 0.0)
+            if cached_at > 0 and (time.time() - cached_at) > 86400.0:
+                return
+            snap = raw.get("gateway")
+            if isinstance(snap, dict) and snap.get("mode"):
+                snap_copy = dict(snap)
+                snap_copy["from_cache"] = True
+                self._gateway_cache = snap_copy
+        except Exception:
+            pass
+
+    def _save_disk_gateway_cache(self, snap: dict[str, Any]) -> None:
+        try:
+            self._gw_cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._gw_cache_file.with_suffix(".json.tmp")
+            payload = {"cached_at": round(time.time(), 1), "gateway": snap}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self._gw_cache_file)
+        except OSError:
+            pass
+
     def start_pollers(self) -> None:
         if self._threads:
             return
+        self._pollers_started = True
         t_gw = threading.Thread(target=self._gateway_poll_loop, name="ops-gw-poll", daemon=True)
         t_cb = threading.Thread(target=self._colab_poll_loop, name="ops-colab-poll", daemon=True)
         self._threads = [t_gw, t_cb]
@@ -412,6 +452,15 @@ class OpsController:
     # ---------- Background Pollers ----------
 
     def _poll_gateway_once(self) -> None:
+        self._gw_polling = True
+        try:
+            self._poll_gateway_once_inner()
+        finally:
+            self._gw_polling = False
+            self._gw_ready = True
+            self._gw_last_done_ts = time.time()
+
+    def _poll_gateway_once_inner(self) -> None:
         cfg = ka.load_config()
         gw_enabled = bool(cfg.get("gateway_enabled", True))
         if not gw_enabled:
@@ -475,20 +524,47 @@ class OpsController:
             prefer_proxy=prefer_proxy,
         )
         elapsed_s = time.monotonic() - t0
-        # If direct route was slow/flaky (>5s) and system proxy exists, prefer proxy for 60s
-        if st == 200 and not prefer_proxy and elapsed_s > 5.0 and not _is_loopback_url(gw_url):
+        # If direct route was slow/flaky (>2.5s) and system proxy exists, prefer proxy for 180s
+        if st == 200 and not prefer_proxy and elapsed_s > 2.5 and not _is_loopback_url(gw_url):
             if urllib.request.getproxies():
-                self._gw_prefer_proxy_until = time.monotonic() + 60.0
+                self._gw_prefer_proxy_until = time.monotonic() + 180.0
 
         if st == 200 and isinstance(data, dict):
             self._gw_fail_streak = 0
-            # Throttle /slots detail fetches to once every 15s (primary slot counts already come from /_gateway/status)
-            slots_by_node = copy.deepcopy(self._gw_slots_cache)
-            if (time.monotonic() - self._gw_last_slots_ts) >= 15.0 or not self._gw_slots_cache:
+            healthy_cnt = int(data.get("healthy_nodes") or 0)
+            slots_by_node = copy.deepcopy(self._gw_slots_cache) if healthy_cnt > 0 else {}
+            base_snap = {
+                "ok": True,
+                "gateway_enabled": True,
+                "mode": "gateway",
+                "url": gw_url,
+                "openai_base_url": f"{gw_url}/v1",
+                "anthropic_base_url": gw_url,
+                "status": data.get("status", "ok"),
+                "uptime_s": data.get("uptime_s", 0),
+                "discovery_mode": data.get("discovery_mode", ""),
+                "healthy_nodes": healthy_cnt,
+                "total_discovered_nodes": int(data.get("total_discovered_nodes") or 0),
+                "models": data.get("models") or {},
+                "routing_stats": data.get("routing_stats") or {},
+                "nodes": data.get("nodes") or [],
+                "slots_by_node": slots_by_node,
+                "error": "",
+                "degraded_warning": "",
+                "updated_at": _now_iso(),
+            }
+            # Publish primary gateway health immediately after 1 RTT so UI unlocks right away
+            with self._lock:
+                self._gateway_cache = base_snap
+                self._gw_ready = True
+                self._gw_last_done_ts = time.time()
+
+            # Throttle /slots detail fetches to once every 15s (skip completely when 0 healthy nodes)
+            if healthy_cnt > 0 and ((time.monotonic() - self._gw_last_slots_ts) >= 15.0 or not self._gw_slots_cache):
                 st_s, sdata = _http_get_json_direct(
                     f"{gw_url}/slots",
                     api_key=api_key,
-                    timeout=8.0,
+                    timeout=6.0,
                     allow_proxy_fallback=True,
                     prefer_proxy=(time.monotonic() < self._gw_prefer_proxy_until),
                 )
@@ -509,31 +585,14 @@ class OpsController:
                                     for s in slist
                                     if isinstance(s, dict)
                                 ]
-                    slots_by_node = fresh_slots
                     self._gw_slots_cache = fresh_slots
                     self._gw_last_slots_ts = time.monotonic()
-            snap = {
-                "ok": True,
-                "gateway_enabled": True,
-                "mode": "gateway",
-                "url": gw_url,
-                "openai_base_url": f"{gw_url}/v1",
-                "anthropic_base_url": gw_url,
-                "status": data.get("status", "ok"),
-                "uptime_s": data.get("uptime_s", 0),
-                "discovery_mode": data.get("discovery_mode", ""),
-                "healthy_nodes": int(data.get("healthy_nodes") or 0),
-                "total_discovered_nodes": int(data.get("total_discovered_nodes") or 0),
-                "models": data.get("models") or {},
-                "routing_stats": data.get("routing_stats") or {},
-                "nodes": data.get("nodes") or [],
-                "slots_by_node": slots_by_node,
-                "error": "",
-                "degraded_warning": "",
-                "updated_at": _now_iso(),
-            }
-            with self._lock:
-                self._gateway_cache = snap
+                    updated_snap = dict(base_snap, slots_by_node=fresh_slots)
+                    with self._lock:
+                        self._gateway_cache = updated_snap
+                    self._save_disk_gateway_cache(updated_snap)
+                    return
+            self._save_disk_gateway_cache(base_snap)
         else:
             self._gw_fail_streak += 1
             if not _is_loopback_url(gw_url) and urllib.request.getproxies():
@@ -612,68 +671,100 @@ class OpsController:
         return False
 
     def _poll_colab_once(self) -> None:
+        self._colab_polling = True
+        try:
+            self._poll_colab_once_inner()
+        finally:
+            self._colab_polling = False
+            self._colab_ready = True
+            self._colab_last_done_ts = time.time()
+
+    def _poll_colab_once_inner(self) -> None:
         cfg = ka.load_config()
-        sid = ka.stream_pid()
+        force_acct = self._force_account_refresh
+        self._force_account_refresh = False
+
+        # Ensure keyring auto-migration runs once before deciding multi-account vs legacy single-account mode
+        self.accounts.ensure_migrated_from_keyring()
+        profiles = self.accounts.list_profiles()
+
         sessions_list: list[dict[str, str]] = []
         sess_err = ""
-        try:
-            active = ka.list_sessions(cfg)
-            if active is None:
-                sess_err = "查询 Colab 会话列表失败（请检查代理或 colab 登录状态）"
-            else:
-                for name, hw, ep in active:
-                    sessions_list.append({"name": name, "hardware": hw, "endpoint": ep})
-        except Exception as exc:
-            sess_err = f"{type(exc).__name__}: {exc}"
-
         k_state = "NONE"
         k_detail = "当前账号无活跃 Colab 实例"
         conns = None
-        if sessions_list:
-            try:
-                k_state, k_detail = ka.get_status_follow(cfg, force_remote=(sid is None))
-                conns = ka._extract_remote_conns(k_detail)
-            except Exception as exc:
-                k_state = "ERR"
-                k_detail = f"{type(exc).__name__}: {exc}"
-        elif sess_err:
-            k_state = "ERR"
-            k_detail = sess_err
-
         acct_info: dict[str, Any] = {}
-        force_acct = self._force_account_refresh
-        self._force_account_refresh = False
-        try:
-            acct_info = ka.detect_colab_account(cfg, force_refresh=force_acct, ttl_s=60)
-            if isinstance(acct_info, dict) and acct_info.get("email") and acct_info.get("balance_cu") is not None:
-                self._push_local_account_balance(cfg, acct_info, force=force_acct)
-        except Exception:
-            acct_info = {}
 
-        # Concurrently poll all bound multi-account profiles & push their live CU balances to gateway
-        try:
-            multi_snaps = self.accounts.poll_all_once(force_account_refresh=force_acct)
-            for _aid, msnap in multi_snaps.items():
-                ma = msnap.get("account") if isinstance(msnap, dict) else None
-                if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
-                    self._push_local_account_balance(cfg, ma, force=force_acct)
-            # Run rolling provisioning / pre-warm / auto-keepalive / drop-recovery / anomaly-healing scheduler tick
-            with self._lock:
-                gw_nodes_copy = copy.deepcopy(self._gateway_cache.get("nodes") or [])
-                gw_reachable = bool(self._gateway_cache.get("ok"))
-            gw_en = bool(cfg.get("gateway_enabled", True))
-            accts_snap = self.accounts.get_accounts_snapshot(gateway_enabled=gw_en, gateway_nodes=gw_nodes_copy)
-            tick_actions = self.scheduler.tick(
-                accts_snap,
-                gw_nodes_copy,
-                gateway_enabled=gw_en,
-                gateway_reachable=gw_reachable,
-            )
-            for ev in tick_actions:
-                if ev.get("action") in ("deploy_now", "keepalive_cleanup"):
-                    self._record_event(f"anomaly_{ev['action']}", bool(ev.get("ok")), str(ev.get("reason") or ""))
-        except Exception:
-            pass
+        if profiles:
+            # Multi-account pool active: skip the 6-8s legacy global keyring poll completely and
+            # poll all bound accounts in parallel immediately at t=0!
+            try:
+                multi_snaps = self.accounts.poll_all_once(force_account_refresh=force_acct)
+                for _aid, msnap in multi_snaps.items():
+                    ma = msnap.get("account") if isinstance(msnap, dict) else None
+                    if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
+                        self._push_local_account_balance(cfg, ma, force=force_acct)
+
+                # Mirror first active (or first) bound account into legacy _colab_cache for compatibility
+                picked_snap = next(
+                    (ms for ms in multi_snaps.values() if isinstance(ms, dict) and (ms.get("sessions") or [])),
+                    next((ms for ms in multi_snaps.values() if isinstance(ms, dict)), None),
+                )
+                if isinstance(picked_snap, dict):
+                    sessions_list = list(picked_snap.get("sessions") or [])
+                    k_state = str(picked_snap.get("kernel_state") or "NONE")
+                    k_detail = str(picked_snap.get("kernel_detail") or "")
+                    conns = picked_snap.get("conns")
+                    acct_info = dict(picked_snap.get("account") or {})
+                    sess_err = str(picked_snap.get("error") or "")
+
+                # Run rolling provisioning / pre-warm / auto-keepalive / drop-recovery / anomaly-healing scheduler tick
+                with self._lock:
+                    gw_nodes_copy = copy.deepcopy(self._gateway_cache.get("nodes") or [])
+                    gw_reachable = bool(self._gateway_cache.get("ok"))
+                gw_en = bool(cfg.get("gateway_enabled", True))
+                accts_snap = self.accounts.get_accounts_snapshot(gateway_enabled=gw_en, gateway_nodes=gw_nodes_copy)
+                tick_actions = self.scheduler.tick(
+                    accts_snap,
+                    gw_nodes_copy,
+                    gateway_enabled=gw_en,
+                    gateway_reachable=gw_reachable,
+                )
+                for ev in tick_actions:
+                    if ev.get("action") in ("deploy_now", "keepalive_cleanup"):
+                        self._record_event(f"anomaly_{ev['action']}", bool(ev.get("ok")), str(ev.get("reason") or ""))
+            except Exception:
+                pass
+        else:
+            # Legacy single-account mode (no bound multi-account profiles yet)
+            sid = ka.stream_pid()
+            try:
+                active = ka.list_sessions(cfg)
+                if active is None:
+                    sess_err = "查询 Colab 会话列表失败（请检查代理或 colab 登录状态）"
+                else:
+                    for name, hw, ep in active:
+                        sessions_list.append({"name": name, "hardware": hw, "endpoint": ep})
+            except Exception as exc:
+                sess_err = f"{type(exc).__name__}: {exc}"
+
+            if sessions_list:
+                try:
+                    k_state, k_detail = ka.get_status_follow(cfg, force_remote=(sid is None))
+                    conns = ka._extract_remote_conns(k_detail)
+                except Exception as exc:
+                    k_state = "ERR"
+                    k_detail = f"{type(exc).__name__}: {exc}"
+            elif sess_err:
+                k_state = "ERR"
+                k_detail = sess_err
+
+            try:
+                acct_info = ka.detect_colab_account(cfg, force_refresh=force_acct, ttl_s=60)
+                if isinstance(acct_info, dict) and acct_info.get("email") and acct_info.get("balance_cu") is not None:
+                    self._push_local_account_balance(cfg, acct_info, force=force_acct)
+            except Exception:
+                acct_info = {}
 
         with self._lock:
             self._colab_cache = {
@@ -992,6 +1083,25 @@ class OpsController:
             pa["rolling"] = per_acct_roll.get(pa["id"]) or {}
         anomalies_list = list(rolling_snap.get("anomalies") or [])
 
+        now_ts = time.time()
+        acct_sync = self.accounts.get_sync_state(profiles=[{"id": a["id"]} for a in accounts_list])
+        gw_ready = bool(self._gw_ready or not gw_enabled)
+        accounts_ready = (len(accounts_list) == 0) or bool(acct_sync["all_synced"])
+        colab_done = accounts_ready if accounts_list else bool(self._colab_ready)
+        sync_meta = {
+            "pollers_started": bool(self._pollers_started),
+            "initial_ready": bool(gw_ready and colab_done),
+            "gateway_ready": gw_ready,
+            "accounts_ready": accounts_ready,
+            "gateway_polling": bool(self._gw_polling),
+            "colab_polling": bool(self._colab_polling),
+            "syncing_accounts": int(acct_sync["syncing_count"]),
+            "gateway_updated_ts": round(self._gw_last_done_ts, 1),
+            "colab_updated_ts": round(self._colab_last_done_ts, 1),
+            "gateway_age_s": round(max(0.0, now_ts - self._gw_last_done_ts), 1) if self._gw_last_done_ts > 0 else None,
+            "colab_age_s": round(max(0.0, now_ts - self._colab_last_done_ts), 1) if self._colab_last_done_ts > 0 else None,
+        }
+
         return {
             "timestamp": _now_iso(),
             "app_version": APP_VERSION,
@@ -1001,6 +1111,7 @@ class OpsController:
             "update_status": self.updater.get_status(),
             "mode": "gateway" if gw_enabled else "standalone",
             "gateway_enabled": gw_enabled,
+            "sync": sync_meta,
             "accounts": accounts_list,
             "accounts_summary": accounts_summary,
             "rolling": rolling_snap,
@@ -1564,29 +1675,63 @@ class OpsController:
 
     def run_action(self, action: str) -> dict[str, Any]:
         with self._action_lock:
-            if action in ("refresh", "refresh_balance"):
+            if action in ("refresh", "refresh_balance", "refresh_soft"):
                 cfg_now = ka.load_config()
+                force_cu = action != "refresh_soft"
+                has_multi = bool(self.accounts.list_profiles())
                 acct_now: dict[str, Any] = {}
-                try:
-                    acct_now = ka.detect_colab_account(cfg_now, force_refresh=True, ttl_s=60)
-                    if isinstance(acct_now, dict):
-                        with self._lock:
-                            self._colab_cache["account"] = acct_now
-                        if acct_now.get("email") and acct_now.get("balance_cu") is not None:
-                            self._push_local_account_balance(cfg_now, acct_now, force=True)
-                except Exception:
-                    self._force_account_refresh = True
-                try:
-                    multi_snaps = self.accounts.poll_all_once(force_account_refresh=True)
-                    for _aid, msnap in multi_snaps.items():
-                        ma = msnap.get("account") if isinstance(msnap, dict) else None
-                        if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
-                            self._push_local_account_balance(cfg_now, ma, force=True)
-                except Exception:
-                    pass
-                self._poll_gateway_once()
+
+                def _refresh_accounts_task() -> dict[str, dict[str, Any]]:
+                    self._colab_polling = True
+                    try:
+                        if has_multi:
+                            snaps = self.accounts.poll_all_once(force_account_refresh=force_cu)
+                            for _aid, msnap in snaps.items():
+                                ma = msnap.get("account") if isinstance(msnap, dict) else None
+                                if isinstance(ma, dict) and ma.get("email") and ma.get("balance_cu") is not None:
+                                    self._push_local_account_balance(cfg_now, ma, force=force_cu)
+                            return snaps
+                        return {}
+                    finally:
+                        self._colab_polling = False
+                        self._colab_ready = True
+                        self._colab_last_done_ts = time.time()
+
+                def _refresh_legacy_task() -> dict[str, Any]:
+                    if has_multi:
+                        return {}
+                    try:
+                        a = ka.detect_colab_account(cfg_now, force_refresh=force_cu, ttl_s=60)
+                        if isinstance(a, dict):
+                            with self._lock:
+                                self._colab_cache["account"] = a
+                            if a.get("email") and a.get("balance_cu") is not None:
+                                self._push_local_account_balance(cfg_now, a, force=force_cu)
+                        return a if isinstance(a, dict) else {}
+                    except Exception:
+                        self._force_account_refresh = True
+                        return {}
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    fut_gw = pool.submit(self._poll_gateway_once)
+                    fut_multi = pool.submit(_refresh_accounts_task)
+                    fut_legacy = pool.submit(_refresh_legacy_task)
+                    try:
+                        acct_now = fut_legacy.result()
+                    except Exception:
+                        acct_now = {}
+                    try:
+                        fut_multi.result()
+                    except Exception:
+                        pass
+                    try:
+                        fut_gw.result()
+                    except Exception:
+                        pass
+
+                if action == "refresh_soft":
+                    return {"ok": True, "message": "已同步最新节点与账号状态"}
                 if action == "refresh":
-                    self.trigger_remote_refresh()
                     msg = "已刷新节点、账号剩余积分与远端 Colab 状态"
                 else:
                     bal = acct_now.get("balance_cu")

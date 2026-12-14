@@ -33,10 +33,15 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **⚡ 修复部分账号长期卡在「积分查询中」的 OAuth 刷新问题**：
-  - 修复 `detect_colab_account` 与跨设备令牌校验 `oauth_validate_credentials` 刷新 `authorized_user` 凭证时强制覆盖 `scopes=PUBLIC_SCOPES` 的缺陷——当账号在 Google 授权页仅授予基础权限（`openid` / `userinfo.email` / `userinfo.profile`）时，不再触发 `400 invalid_scope: Bad Request`，并支持遇到 `invalid_scope` 时自动回退按令牌原有授权刷新；
-  - 修复 `ccu-info` / 令牌刷新子进程失败时静默吞掉 stderr 的问题：查询失败时保留上次有效积分缓存不被清空，无缓存时界面直接显示 **「⚠ 积分查询失败」** 并在悬停提示中展示真实错误原因，且缩短失败缓存 TTL 以便恢复后迅速重试。
-- **🛡 继承 v1.2.5 核心能力**：内置异常监测与自动自愈引擎、部署瞬断自动重试、抢占期空转保活清理、Claude Desktop CC Switch 同步与全平台原生安装/无损升级。
+- **⚡ 重启与切回应用加载提速（~15s → ~2.4–3.4s）**：
+  - 多账号池有绑定账号时，轮询与刷新直接跳过旧版单账号 6–8 秒串行 keyring 查询；
+  - 单账号内 `list_sessions` 与余额查询改为并发，且在线实例直接走纯 Python HTTP 查远端 Jupyter 内核（免去每台重复拉起 ~2.1s 的 `colab status` 子进程）；批量 `refresh_all` 与全局刷新全部并发化；
+  - 网关探活优化超时与代理自动切换（直连慢于 2.5s 自动切代理 180s），并在收到 `/_gateway/status` 首包后立即解锁；
+  - 持久化账号与网关热缓存（`runtime_snapshot_cache.json` / `gateway_snapshot_cache.json`），重启 50ms 内预显真实结构不再闪假「待命」；同步期前端轮询自适应提速至 420ms。
+- **🛡 加载与切回应用期间全链路防误触锁定**：
+  - 所有静态写操作按钮与策略开关初始默认 `disabled`，启动核验、单账号同步、点击刷新与操作执行期间屏蔽全部变更类按钮（只读浏览、复制、查日志保持可用）并显示 **「↻ 同步中...」**；
+  - 监听窗口切回（`visibilitychange` / `focus`）与切回总览页：离开超 1.5s 返回时当前事件帧同步锁住按钮，立即拉取最新快照（过期超 15s 自动触发轻量 `refresh_soft`），数据落定后再经 260ms 防抖保护窗解锁，彻底杜绝因数据延迟导致的误点击。
+- **🔧 继承 v1.2.5 / v1.2.6 核心能力**：包含异常监测与自动自愈、OAuth 最小 scope 积分查询修复、跨设备令牌兼容与全平台无损自动升级。
 """
 
 

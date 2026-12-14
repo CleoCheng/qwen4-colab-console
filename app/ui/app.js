@@ -8,8 +8,16 @@
     fullLogAccountId: "",
     focusedAccountId: "",
     lastSnapshot: null,
+    lastSnapshotAt: 0,
+    lastHiddenAt: 0,
     configLoaded: false,
     busyAction: false,
+    busyAccountId: "",
+    resumingSync: false,
+    resumeGuardUntil: 0,
+    snapshotInFlight: false,
+    pollTimer: null,
+    guardTimer: null,
     privacyMode: true,
     revealedKeys: new Set(),
     revealedAccounts: new Set(),
@@ -226,9 +234,115 @@
     if (e.target.id === "confirm-modal") closeModal(false);
   });
 
+  // ---------- Sync & Anti-Misclick Lock Helpers ----------
+
+  const SYNC_LOCK_TIP = "正在同步最新状态，暂屏蔽操作按钮以防误点击";
+
+  function isSnapshotHydrating(snap = state.lastSnapshot) {
+    if (!snap) return true;
+    const sync = snap.sync || null;
+    if (!sync || sync.pollers_started === false) return false;
+    return !sync.initial_ready;
+  }
+
+  function isGatewaySyncing(snap = state.lastSnapshot) {
+    if (!snap) return true;
+    const sync = snap.sync || null;
+    if (!sync || sync.pollers_started === false) return false;
+    return !sync.gateway_ready && snap.gateway_enabled !== false;
+  }
+
+  function isAccountSyncing(acct, snap = state.lastSnapshot) {
+    if (!snap || !acct) return true;
+    const sync = snap.sync || null;
+    if (!sync || sync.pollers_started === false) return false;
+    return Boolean(acct.syncing) || acct.synced === false;
+  }
+
+  function isGlobalActionLocked(snap = state.lastSnapshot) {
+    return Boolean(
+      !snap ||
+      state.resumingSync ||
+      state.busyAction ||
+      Date.now() < state.resumeGuardUntil ||
+      isGatewaySyncing(snap)
+    );
+  }
+
+  function isPoolBatchLocked(snap = state.lastSnapshot) {
+    if (isGlobalActionLocked(snap)) return true;
+    if (isSnapshotHydrating(snap)) return true;
+    const accts = Array.isArray(snap?.accounts) ? snap.accounts : [];
+    return accts.some((a) => isAccountSyncing(a, snap));
+  }
+
+  function isAccountActionLocked(acct, snap = state.lastSnapshot) {
+    if (isGlobalActionLocked(snap)) return true;
+    if (isAccountSyncing(acct, snap)) return true;
+    if (state.busyAccountId && (state.busyAccountId === "all" || state.busyAccountId === acct?.id)) {
+      return true;
+    }
+    return false;
+  }
+
+  function applyTransientLocks(reasonText = "↻ 正在同步最新状态...") {
+    // Synchronously lock all state-mutating controls in the live DOM before any async fetch
+    // so clicks landing right after Alt-Tab/focus or action start can never misfire.
+    const ids = [
+      "btn-refresh",
+      "btn-batch-prov-start",
+      "btn-batch-prov-stop",
+      "btn-batch-ka-start",
+      "btn-batch-refresh",
+      "btn-open-rolling-modal",
+      "sw-rolling-enabled",
+      "sw-auto-keepalive",
+      "sw-auto-reprovision",
+      "sw-auto-heal",
+      "btn-prov-start",
+      "btn-prov-stop",
+      "btn-deploy-now",
+      "btn-nightly",
+      "btn-ka-start",
+      "btn-ka-stop",
+      "btn-ka-now",
+      "btn-stop-instance",
+    ];
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el) el.disabled = true;
+    }
+    document.getElementById("rolling-switches-wrap")?.classList.add("is-locked");
+    document
+      .querySelectorAll("[data-acct-act], [data-acct-batch], [data-acct-del], [data-roll-chk]")
+      .forEach((el) => {
+        el.disabled = true;
+      });
+    document.querySelectorAll(".acct-card").forEach((c) => c.classList.add("is-syncing"));
+    const refreshBtn = document.getElementById("btn-refresh");
+    if (refreshBtn) refreshBtn.textContent = "↻ 同步中...";
+    if (state.resumingSync) {
+      const pill = document.getElementById("cluster-pill");
+      if (pill) {
+        pill.className = "cluster-pill pill-syncing";
+        pill.textContent = reasonText;
+      }
+    }
+  }
+
+  function armPostSyncGuard(ms = 260) {
+    state.resumeGuardUntil = Math.max(state.resumeGuardUntil, Date.now() + ms);
+    if (state.guardTimer) clearTimeout(state.guardTimer);
+    state.guardTimer = setTimeout(() => {
+      state.guardTimer = null;
+      if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+    }, ms + 15);
+  }
+
   // ---------- Navigation ----------
 
   function switchView(viewName) {
+    const prevView = state.activeView;
     state.activeView = viewName;
     document.querySelectorAll(".nav-item").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === viewName);
@@ -239,6 +353,12 @@
     document.getElementById("topbar-title").textContent = VIEW_TITLES[viewName] || viewName;
     if (viewName === "logs") refreshFullLogs();
     if (viewName === "config" && !state.configLoaded) loadConfigForm();
+    if (viewName === "overview" && prevView !== "overview") {
+      const staleMs = state.lastSnapshotAt ? Date.now() - state.lastSnapshotAt : 99999;
+      if (staleMs >= 1600) {
+        syncOnAppResume({ softRefreshIfStale: false, guardMs: 200 });
+      }
+    }
   }
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -563,8 +683,18 @@
       : `${healthy}/${totalN}`;
 
     const pill = document.getElementById("cluster-pill");
+    const gwSyncing = isGatewaySyncing(snap);
+    const poolSyncing = isPoolBatchLocked(snap);
+    const refreshBtn = document.getElementById("btn-refresh");
+    if (refreshBtn) {
+      refreshBtn.disabled = poolSyncing;
+      refreshBtn.textContent = poolSyncing ? "↻ 同步中..." : "↻ 刷新远端";
+    }
     pill.title = gw.degraded_warning ? `网关状态提示: ${gw.degraded_warning}` : "";
-    if (isStandalone) {
+    if (state.resumingSync || gwSyncing) {
+      pill.className = "cluster-pill pill-syncing";
+      pill.textContent = state.resumingSync ? "↻ 正在同步最新状态..." : "↻ 正在连接并核验节点状态...";
+    } else if (isStandalone) {
       if (healthy >= 1) {
         pill.className = "cluster-pill pill-ok";
         pill.textContent = "● 单机直连模式运行中（免 VPS）";
@@ -788,16 +918,26 @@
     const fNeedsDeploy = fHasSess && !fIsDep && (!fIsDeployed || (!isStandalone && !focused?.gateway_healthy));
     const fKaRun = Boolean(focused?.keepalive?.running);
     const fDpPct = focused?.deploy?.progress?.percent;
+    const fLocked = !focused || isAccountActionLocked(focused, snap);
+    const fSyncing = Boolean(focused && isAccountSyncing(focused, snap));
 
     const btnProvStart = document.getElementById("btn-prov-start");
     const btnProvStop = document.getElementById("btn-prov-stop");
     if (fIsProv) {
       btnProvStart.style.display = "none";
       btnProvStop.style.display = "inline-flex";
+      btnProvStop.disabled = fLocked;
+      btnProvStop.title = fLocked ? SYNC_LOCK_TIP : "停止当前账号的抢占轮询";
     } else {
       btnProvStart.style.display = "inline-flex";
       btnProvStop.style.display = "none";
-      if (fIsDep) {
+      btnProvStop.disabled = true;
+      if (fSyncing) {
+        btnProvStart.disabled = true;
+        btnProvStart.className = "btn btn-secondary btn-xs";
+        btnProvStart.textContent = "↻ 同步中...";
+        btnProvStart.title = SYNC_LOCK_TIP;
+      } else if (fIsDep) {
         btnProvStart.disabled = true;
         btnProvStart.className = "btn btn-deploying btn-xs";
         btnProvStart.textContent = fDpPct != null ? `⏳ 部署中 (${fDpPct}%)` : "⏳ 部署中...";
@@ -808,10 +948,10 @@
         btnProvStart.textContent = "✓ 已有实例";
         btnProvStart.title = "当前账号已持有在线 GPU 实例，无需重复抢占；如需换机请使用「停旧抢新」";
       } else {
-        btnProvStart.disabled = !focused;
+        btnProvStart.disabled = fLocked;
         btnProvStart.className = "btn btn-primary btn-xs";
         btnProvStart.textContent = "▶ 启动抢占";
-        btnProvStart.title = "为当前聚焦账号启动抢占 → 自动部署 → 自动保活全流水线";
+        btnProvStart.title = fLocked ? SYNC_LOCK_TIP : "为当前聚焦账号启动抢占 → 自动部署 → 自动保活全流水线";
       }
     }
 
@@ -828,47 +968,47 @@
         btnDeployNow.className = "btn btn-secondary btn-xs";
         btnDeployNow.textContent = isStandalone ? "单机部署" : "部署入池";
         btnDeployNow.dataset.confirm = "";
-        btnDeployNow.title = "当前账号暂无在线 GPU 实例，请先启动抢占";
+        btnDeployNow.title = fLocked ? SYNC_LOCK_TIP : "当前账号暂无在线 GPU 实例，请先启动抢占";
       } else if (fNeedsDeploy) {
-        btnDeployNow.disabled = false;
+        btnDeployNow.disabled = fLocked;
         btnDeployNow.className = "btn btn-primary btn-xs";
         btnDeployNow.textContent = isStandalone ? "🚀 单机部署" : "🚀 部署入池";
         btnDeployNow.dataset.confirm = "";
-        btnDeployNow.title = "在当前在线实例上部署模型并接入公网入口";
+        btnDeployNow.title = fLocked ? SYNC_LOCK_TIP : "在当前在线实例上部署模型并接入公网入口";
       } else {
-        btnDeployNow.disabled = false;
+        btnDeployNow.disabled = fLocked;
         btnDeployNow.className = "btn btn-secondary btn-xs";
         btnDeployNow.textContent = "↻ 重部署";
         btnDeployNow.dataset.confirm = "当前聚焦账号的模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）";
-        btnDeployNow.title = "重新拉起模型服务与反向隧道（会短暂重启模型）";
+        btnDeployNow.title = fLocked ? SYNC_LOCK_TIP : "重新拉起模型服务与反向隧道（会短暂重启模型）";
       }
     }
 
     const btnNightly = document.getElementById("btn-nightly");
     if (btnNightly) {
-      btnNightly.disabled = Boolean(!focused || !fHasSess || fIsDep);
-      btnNightly.title = !fHasSess ? "当前无在线实例，直接点「启动抢占」即可" : (fIsDep ? "部署进行中，暂不可释放重抢" : "立即释放当前 GPU 实例并马上重启抢占");
+      btnNightly.disabled = Boolean(fLocked || !fHasSess || fIsDep);
+      btnNightly.title = fLocked ? SYNC_LOCK_TIP : (!fHasSess ? "当前无在线实例，直接点「启动抢占」即可" : (fIsDep ? "部署进行中，暂不可释放重抢" : "立即释放当前 GPU 实例并马上重启抢占"));
     }
     const btnKaStart = document.getElementById("btn-ka-start");
     if (btnKaStart) {
-      btnKaStart.disabled = Boolean(!focused || !fHasSess || fIsDep || fKaRun);
+      btnKaStart.disabled = Boolean(fLocked || !fHasSess || fIsDep || fKaRun);
       btnKaStart.textContent = fKaRun ? "✓ 保活中" : "启动保活";
-      btnKaStart.title = fKaRun ? "该账号保活守护已在运行中" : (!fHasSess ? "暂无在线实例，部署后会自动启动保活" : (fIsDep ? "部署完成后将自动启动保活" : "启动该账号的持久化保活与守护"));
+      btnKaStart.title = fLocked ? SYNC_LOCK_TIP : (fKaRun ? "该账号保活守护已在运行中" : (!fHasSess ? "暂无在线实例，部署后会自动启动保活" : (fIsDep ? "部署完成后将自动启动保活" : "启动该账号的持久化保活与守护")));
     }
     const btnKaStop = document.getElementById("btn-ka-stop");
     if (btnKaStop) {
-      btnKaStop.disabled = Boolean(!focused || !fKaRun);
-      btnKaStop.title = fKaRun ? "手动停止保活并暂停该账号自动守护" : "当前账号未运行保活";
+      btnKaStop.disabled = Boolean(fLocked || !fKaRun);
+      btnKaStop.title = fLocked ? SYNC_LOCK_TIP : (fKaRun ? "手动停止保活并暂停该账号自动守护" : "当前账号未运行保活");
     }
     const btnKaNow = document.getElementById("btn-ka-now");
     if (btnKaNow) {
-      btnKaNow.disabled = Boolean(!focused || !fHasSess || fIsDep);
-      btnKaNow.title = !fHasSess ? "暂无在线实例" : (fIsDep ? "部署进行中，请稍候" : "立即触发一次心跳与模型 Hello 探活");
+      btnKaNow.disabled = Boolean(fLocked || !fHasSess || fIsDep);
+      btnKaNow.title = fLocked ? SYNC_LOCK_TIP : (!fHasSess ? "暂无在线实例" : (fIsDep ? "部署进行中，请稍候" : "立即触发一次心跳与模型 Hello 探活"));
     }
     const btnStopInst = document.getElementById("btn-stop-instance");
     if (btnStopInst) {
-      btnStopInst.disabled = Boolean(!focused || !fHasSess || fIsDep);
-      btnStopInst.title = !fHasSess ? "当前无在线 GPU 实例" : (fIsDep ? "部署进行中，请稍候" : "立即销毁并释放该账号的 Colab GPU 实例");
+      btnStopInst.disabled = Boolean(fLocked || !fHasSess || fIsDep);
+      btnStopInst.title = fLocked ? SYNC_LOCK_TIP : (!fHasSess ? "当前无在线 GPU 实例" : (fIsDep ? "部署进行中，请稍候" : "立即销毁并释放该账号的 Colab GPU 实例"));
     }
 
     // Overview Nodes (Quick Drawer Tab)
@@ -936,12 +1076,18 @@
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
     const summary = snap.accounts_summary || {};
     const isStandalone = snap.gateway_enabled === false || snap.mode === "standalone";
+    const poolLocked = isPoolBatchLocked(snap);
+    const syncingCount = accounts.filter((a) => isAccountSyncing(a, snap)).length;
     const sumEl = document.getElementById("accounts-pool-summary");
     if (sumEl) {
       if (!accounts.length) {
         sumEl.textContent = "尚未绑定账号";
       } else {
         const bits = [escHtml(`${accounts.length} 账号`)];
+        if (syncingCount > 0 || state.resumingSync) {
+          const sTxt = syncingCount > 0 ? `↻ 同步中 (${syncingCount}/${accounts.length})` : "↻ 同步中...";
+          bits.push(`<span class="sync-sum-badge" title="${escHtml(SYNC_LOCK_TIP)}">${escHtml(sTxt)}</span>`);
+        }
         if (summary.deploying > 0) bits.push(escHtml(`${summary.deploying} 部署中`));
         if (summary.provisioning > 0) bits.push(escHtml(`${summary.provisioning} 抢占中`));
         bits.push(escHtml(`${summary.active_sessions || 0} 在线`));
@@ -949,7 +1095,7 @@
           bits.push(`<span class="cu-sum-wrap"><span class="cu-sum-num">${escHtml(formatCu(summary.total_balance_cu))}</span><span class="cu-sum-unit">CU</span></span>`);
         }
         const anomalies = Array.isArray(snap.anomalies) ? snap.anomalies : (Array.isArray(snap.rolling?.anomalies) ? snap.rolling.anomalies : []);
-        if (anomalies.length > 0) {
+        if (anomalies.length > 0 && syncingCount === 0 && !state.resumingSync) {
           const anomTip = anomalies.map((x) => `${x.email ? `[${x.email}] ` : ""}${x.title}: ${x.message}`).join("\n");
           bits.push(`<span class="anom-sum-badge" title="${escHtml(anomTip)}">⚠ ${anomalies.length} 异常</span>`);
         }
@@ -969,31 +1115,38 @@
 
     const bProvStart = document.getElementById("btn-batch-prov-start");
     if (bProvStart) {
-      bProvStart.disabled = idleCount === 0;
-      bProvStart.textContent = idleCount > 0 ? `▶ 抢占空闲 (${idleCount})` : (accounts.length ? "✓ 无空闲可抢" : "▶ 全部抢占");
-      bProvStart.title = idleCount > 0
-        ? `仅对 ${idleCount} 个空闲无实例账号启动抢占（自动跳过已在线/部署中账号）`
-        : "所有已绑定账号均已在线或在抢占/部署中";
+      bProvStart.disabled = poolLocked || idleCount === 0;
+      bProvStart.textContent = poolLocked
+        ? "↻ 同步中..."
+        : (idleCount > 0 ? `▶ 抢占空闲 (${idleCount})` : (accounts.length ? "✓ 无空闲可抢" : "▶ 全部抢占"));
+      bProvStart.title = poolLocked
+        ? SYNC_LOCK_TIP
+        : (idleCount > 0
+            ? `仅对 ${idleCount} 个空闲无实例账号启动抢占（自动跳过已在线/部署中账号）`
+            : "所有已绑定账号均已在线或在抢占/部署中");
     }
     const bProvStop = document.getElementById("btn-batch-prov-stop");
     if (bProvStop) {
-      bProvStop.disabled = provCount === 0;
+      bProvStop.disabled = poolLocked || provCount === 0;
       bProvStop.textContent = provCount > 0 ? `■ 停抢 (${provCount})` : "■ 全部停抢";
-      bProvStop.title = provCount > 0 ? `停止正在抢占轮询的 ${provCount} 路任务` : "当前没有进行中的抢占任务";
+      bProvStop.title = poolLocked ? SYNC_LOCK_TIP : (provCount > 0 ? `停止正在抢占轮询的 ${provCount} 路任务` : "当前没有进行中的抢占任务");
     }
     const bKaStart = document.getElementById("btn-batch-ka-start");
     if (bKaStart) {
-      bKaStart.disabled = needKaCount === 0;
+      bKaStart.disabled = poolLocked || needKaCount === 0;
       bKaStart.textContent = needKaCount > 0
         ? `▶ 保活在线 (${needKaCount})`
         : (onlineCount > 0 ? "✓ 在线均已保活" : "全部保活");
-      bKaStart.title = needKaCount > 0
-        ? `为 ${needKaCount} 台未开启保活的在线实例启动持久保活`
-        : (onlineCount > 0 ? "所有在线实例均已处于保活守护状态" : "当前暂无在线实例");
+      bKaStart.title = poolLocked
+        ? SYNC_LOCK_TIP
+        : (needKaCount > 0
+            ? `为 ${needKaCount} 台未开启保活的在线实例启动持久保活`
+            : (onlineCount > 0 ? "所有在线实例均已处于保活守护状态" : "当前暂无在线实例"));
     }
     const bRefresh = document.getElementById("btn-batch-refresh");
     if (bRefresh) {
-      bRefresh.disabled = accounts.length === 0;
+      bRefresh.disabled = poolLocked || accounts.length === 0;
+      bRefresh.textContent = poolLocked ? "↻ 同步中" : "↻ 刷新";
     }
 
     // Keep Log Center account dropdown synced (bound accounts first!)
@@ -1064,9 +1217,21 @@
           ? `<span class="rt-tag">${escHtml(acct.eligible_gpus.join("/"))}</span>`
           : "";
 
-        const anom = a.rolling?.anomaly || null;
+        const acctSyncing = isAccountSyncing(a, snap);
+        const acctLocked = isAccountActionLocked(a, snap);
+        const lockAttr = acctLocked ? "disabled" : "";
+        const anom = acctSyncing ? null : (a.rolling?.anomaly || null);
         let statusBadge = `<span class="cluster-pill pill-idle">待命</span>`;
-        if (isDeploying) {
+        if (acctSyncing) {
+          const hintTxt = isDeploying
+            ? "部署中"
+            : hasSess
+            ? `在线 ${sess[0].hardware || "GPU"}`
+            : isProvisioning
+            ? "抢占中"
+            : "";
+          statusBadge = `<span class="cluster-pill pill-syncing" title="${escHtml(SYNC_LOCK_TIP)}">↻ 同步中${hintTxt ? ` · ${escHtml(hintTxt)}` : "..."}</span>`;
+        } else if (isDeploying) {
           const pctTxt = dp?.percent != null ? ` ${dp.percent}%` : "";
           statusBadge = `<span class="cluster-pill pill-deploying">⚙ 部署中${escHtml(pctTxt)}</span>`;
         } else if (hasSess) {
@@ -1112,9 +1277,10 @@
           `;
         } else {
           const gwTag = hasSess && a.gateway_node_id ? ` · 网关 ${a.gateway_node_id}` : "";
+          const cacheNote = acctSyncing && a.from_cache ? "（核验中）" : "";
           const detailLine = hasSess
-            ? `实例: ${sess[0].name} (${sess[0].endpoint})${gwTag}`
-            : (isProvisioning && pvInfo.last_event ? pvInfo.last_event : (a.error || `${gpuPolicy} · ${proxyPolicy}`));
+            ? `实例: ${sess[0].name} (${sess[0].endpoint})${gwTag}${cacheNote}`
+            : (isProvisioning && pvInfo.last_event ? pvInfo.last_event : (acctSyncing ? "正在核验远端 Colab 会话与余额..." : (a.error || `${gpuPolicy} · ${proxyPolicy}`)));
           detailBlockHtml = `<div class="acct-detail-line" title="${escHtml(detailLine)}">${escHtml(detailLine)}</div>`;
           if (anom) {
             const sev = anom.severity === "critical" ? "critical" : (anom.severity === "error" ? "error" : "warn");
@@ -1123,18 +1289,18 @@
           }
         }
 
-        // Strict state-machine buttons for this account card
+        // Strict state-machine buttons for this account card (locked while syncing/resuming/busy)
         const s0Name = hasSess ? (sess[0].name || "auto-g4") : "";
         const s0Hw = hasSess ? (sess[0].hardware || "GPU") : "";
         let btnSlot1 = "";
         if (isProvisioning) {
-          btnSlot1 = `<button type="button" class="btn btn-warn btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_stop">■ 停抢</button>`;
+          btnSlot1 = `<button type="button" class="btn btn-warn btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="provision_stop" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "停止抢占")}">■ 停抢</button>`;
         } else if (isDeploying) {
           btnSlot1 = `<button type="button" class="btn btn-online-done btn-xs" disabled title="实例已分配，模型正在自动部署中">✓ 已抢到</button>`;
         } else if (hasSess) {
-          btnSlot1 = `<button type="button" class="btn btn-warn-outline btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="release_reprovision" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 当前的 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)}) 并立刻重新抢占？（会先停保活、释放旧实例并马上启动新一轮抢占与部署）" title="快到期时一键释放当前实例并立即重启抢占">↻ 释放重抢</button>`;
+          btnSlot1 = `<button type="button" class="btn btn-warn-outline btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="release_reprovision" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 当前的 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)}) 并立刻重新抢占？（会先停保活、释放旧实例并马上启动新一轮抢占与部署）" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "快到期时一键释放当前实例并立即重启抢占")}">↻ 释放重抢</button>`;
         } else {
-          btnSlot1 = `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="provision_start">▶ 抢占</button>`;
+          btnSlot1 = `<button type="button" class="btn btn-primary btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="provision_start" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "启动抢占")}">▶ 抢占</button>`;
         }
 
         let btnSlot2 = "";
@@ -1142,27 +1308,27 @@
           const pctS = dp?.percent != null ? ` ${dp.percent}%` : "";
           btnSlot2 = `<button type="button" class="btn btn-deploying btn-xs" disabled title="${escHtml(dp?.title || "正在部署模型...")}">⏳ 部署中${escHtml(pctS)}</button>`;
         } else if (!hasSess) {
-          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" disabled title="请先抢占到 GPU 实例后再部署">部署</button>`;
+          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" disabled title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "请先抢占到 GPU 实例后再部署")}">部署</button>`;
         } else if (!isDeployed || (!isStandalone && !a.gateway_healthy)) {
-          btnSlot2 = `<button type="button" class="btn btn-primary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" title="立即在当前实例上部署模型并接入网关">🚀 ${isStandalone ? "部署" : "部署入池"}</button>`;
+          btnSlot2 = `<button type="button" class="btn btn-primary btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "立即在当前实例上部署模型并接入网关")}">🚀 ${isStandalone ? "部署" : "部署入池"}</button>`;
         } else {
-          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" data-acct-confirm="该账号模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）" title="重新部署模型与隧道">重部署</button>`;
+          btnSlot2 = `<button type="button" class="btn btn-secondary btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="deploy_now" data-acct-confirm="该账号模型服务已在运行，确认重新部署模型与隧道？（将短暂停顿约 15-30 秒）" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "重新部署模型与隧道")}">重部署</button>`;
         }
 
         let btnSlot3 = "";
         if (kaInfo.running) {
-          btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_stop" data-acct-confirm="确认手动停止 ${escHtml(shownEmail)} 的保活？停止后全局守护将暂停自动拉起。" title="手动停止该账号保活守护">停保活</button>`;
+          btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_stop" data-acct-confirm="确认手动停止 ${escHtml(shownEmail)} 的保活？停止后全局守护将暂停自动拉起。" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "手动停止该账号保活守护")}">停保活</button>`;
         } else if (hasSess && !isDeploying) {
-          btnSlot3 = `<button type="button" class="btn btn-emerald btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_start" title="启动持久保活与自动守护">▶ 保活</button>`;
+          btnSlot3 = `<button type="button" class="btn btn-emerald btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="keepalive_start" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "启动持久保活与自动守护")}">▶ 保活</button>`;
         } else {
-          btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" disabled title="${isDeploying ? "部署完成后将自动启动保活" : "暂无在线实例，部署完成后会自动启动保活"}">保活</button>`;
+          btnSlot3 = `<button type="button" class="btn btn-ghost btn-xs" disabled title="${isDeploying ? "部署完成后将自动启动保活" : (acctLocked ? SYNC_LOCK_TIP : "暂无在线实例，部署完成后会自动启动保活")}">保活</button>`;
         }
 
         const btnRelease = (hasSess && !isDeploying)
-          ? `<button type="button" class="btn btn-danger-outline btn-xs" data-acct-id="${escHtml(aid)}" data-acct-act="stop_instance" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 的在线 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)})？（将停止保活并销毁远端实例，不会自动重抢；如需立刻重抢请点「释放重抢」）" title="立即释放当前 Colab GPU 实例">⏏ 释放</button>`
+          ? `<button type="button" class="btn btn-danger-outline btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="stop_instance" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 的在线 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)})？（将停止保活并销毁远端实例，不会自动重抢；如需立刻重抢请点「释放重抢」）" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "立即释放当前 Colab GPU 实例")}">⏏ 释放</button>`
           : "";
 
-    const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
+        const recLogTab = isDeploying ? "deploy" : (isProvisioning ? "provisioner" : "keepalive");
         const isFocused = aid === state.focusedAccountId;
         const rollInfo = a.rolling || {};
         const inRoll = Boolean(rollInfo.in_rolling);
@@ -1189,10 +1355,10 @@
           kaTxt,
         ].filter(Boolean);
         return `
-          <div class="acct-card ${isFocused ? "focused" : ""}" data-select-acct-card="${escHtml(aid)}">
+          <div class="acct-card ${isFocused ? "focused" : ""} ${acctSyncing || state.resumingSync ? "is-syncing" : ""}" data-select-acct-card="${escHtml(aid)}">
             <div class="acct-card-top">
               <div class="acct-id-wrap">
-                <input type="checkbox" class="acct-roll-chk" data-roll-chk="${escHtml(aid)}" ${inRoll ? "checked" : ""} title="勾选加入滚动抢占队列" />
+                <input type="checkbox" class="acct-roll-chk" data-roll-chk="${escHtml(aid)}" ${inRoll ? "checked" : ""} ${lockAttr} title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "勾选加入滚动抢占队列")}" />
                 ${isFocused ? `<span class="acct-focus-dot" title="当前聚焦账号"></span>` : ""}
                 ${rollTag}
                 <span class="acct-email" title="${revealed ? escHtml(a.email) : "已脱敏显示"}">${escHtml(shownEmail)}</span>
@@ -1214,7 +1380,7 @@
                 <button type="button" class="btn btn-ghost btn-xs" data-acct-export="${escHtml(aid)}" title="导出可跨设备免登录复用的长效同步令牌">${hasSess ? "令牌" : "📋 令牌"}</button>
                 <button type="button" class="btn btn-ghost btn-xs" data-acct-edit="${escHtml(aid)}" title="${escHtml(compactMeta.join(" · "))}">${hasSess ? "策略" : "⚙ 策略"}</button>
                 <button type="button" class="btn btn-ghost btn-xs" data-acct-logs="${escHtml(aid)}" data-acct-log-src="${escHtml(recLogTab)}">日志</button>
-                <button type="button" class="btn btn-danger-outline btn-xs" data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}">移除</button>
+                <button type="button" class="btn btn-danger-outline btn-xs" ${lockAttr} data-acct-del="${escHtml(aid)}" data-acct-email="${escHtml(a.email || aid)}" data-acct-online="${hasSess ? "1" : "0"}" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "移除账号")}">移除</button>
               </div>
               <div class="acct-foot-meta">
                 ${ageChip}
@@ -1231,24 +1397,33 @@
   function renderRollingStrip(snap) {
     const r = snap?.rolling || {};
     const rc = r.config || {};
+    const locked = isPoolBatchLocked(snap);
     const swRoll = document.getElementById("sw-rolling-enabled");
     const swKa = document.getElementById("sw-auto-keepalive");
     const swRe = document.getElementById("sw-auto-reprovision");
     const swHeal = document.getElementById("sw-auto-heal");
+    const swWrap = document.getElementById("rolling-switches-wrap");
+    const btnOpenRoll = document.getElementById("btn-open-rolling-modal");
+    if (swWrap) swWrap.classList.toggle("is-locked", locked);
+    if (btnOpenRoll) btnOpenRoll.disabled = locked;
     if (swRoll) {
       swRoll.checked = Boolean(rc.enabled);
+      swRoll.disabled = locked;
       document.getElementById("lbl-sw-rolling")?.classList.toggle("on", Boolean(rc.enabled));
     }
     if (swKa) {
       swKa.checked = rc.auto_keepalive_enabled !== false;
+      swKa.disabled = locked;
       document.getElementById("lbl-sw-autoka")?.classList.toggle("on", rc.auto_keepalive_enabled !== false);
     }
     if (swRe) {
       swRe.checked = rc.auto_reprovision_on_drop !== false;
+      swRe.disabled = locked;
       document.getElementById("lbl-sw-autoreprov")?.classList.toggle("on", rc.auto_reprovision_on_drop !== false);
     }
     if (swHeal) {
       swHeal.checked = rc.auto_heal_anomalies !== false;
+      swHeal.disabled = locked;
       document.getElementById("lbl-sw-autoheal")?.classList.toggle("on", rc.auto_heal_anomalies !== false);
     }
     const mini = document.getElementById("rolling-status-mini");
@@ -1266,18 +1441,108 @@
     }
   }
 
-  // ---------- Polling Loops ----------
+  // ---------- Polling Loops & App-Resume Fast Sync ----------
+
+  function scheduleNextPoll(delayMs = null) {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    const fast = !state.lastSnapshot || isPoolBatchLocked(state.lastSnapshot) || state.resumingSync;
+    const ms = delayMs != null ? delayMs : (fast ? 420 : 2000);
+    state.pollTimer = setTimeout(async () => {
+      state.pollTimer = null;
+      await pollSnapshot();
+      scheduleNextPoll();
+    }, ms);
+  }
 
   async function pollSnapshot() {
+    if (state.snapshotInFlight) return state.lastSnapshot;
+    state.snapshotInFlight = true;
     try {
       const snap = await apiFetch("/api/snapshot");
+      state.lastSnapshotAt = Date.now();
       renderSnapshot(snap);
+      return snap;
     } catch (err) {
       const pill = document.getElementById("cluster-pill");
       pill.className = "cluster-pill pill-err";
       pill.textContent = "● 本地服务未响应";
+      return null;
+    } finally {
+      state.snapshotInFlight = false;
     }
   }
+
+  let resumeSyncPromise = null;
+  async function syncOnAppResume({ softRefreshIfStale = true, guardMs = 260 } = {}) {
+    if (resumeSyncPromise) return resumeSyncPromise;
+    // Lock controls synchronously BEFORE first await so clicks landing during focus return are blocked
+    state.resumingSync = true;
+    applyTransientLocks("↻ 正在同步最新状态...");
+    resumeSyncPromise = (async () => {
+      try {
+        // Wait briefly if another snapshot fetch is already mid-flight, then pull fresh local snapshot
+        while (state.snapshotInFlight) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        let snap = await pollSnapshot();
+        const sync = snap?.sync || null;
+        if (softRefreshIfStale && sync && sync.pollers_started !== false) {
+          const colabAge = sync.colab_age_s;
+          if (!sync.colab_polling && colabAge != null && colabAge >= 15) {
+            // Backend cache is older than 15s -> run fast concurrent soft refresh (~1.5-2s)
+            try {
+              await apiFetch("/api/action/refresh_soft", { method: "POST" });
+              snap = await pollSnapshot();
+            } catch (_) {}
+          } else if (sync.colab_polling || sync.gateway_polling) {
+            // Wait up to 4.5s for in-flight background poll to settle so DOM doesn't jump mid-click
+            const deadline = Date.now() + 4500;
+            while (Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 320));
+              snap = await pollSnapshot();
+              if (!snap?.sync?.colab_polling && !snap?.sync?.gateway_polling) break;
+            }
+          }
+        }
+      } finally {
+        state.resumingSync = false;
+        armPostSyncGuard(guardMs);
+        if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+        scheduleNextPoll();
+        resumeSyncPromise = null;
+      }
+    })();
+    return resumeSyncPromise;
+  }
+
+  function handleWindowReturn() {
+    if (document.hidden) return;
+    const now = Date.now();
+    const awayMs = state.lastHiddenAt ? (now - state.lastHiddenAt) : 0;
+    const staleMs = state.lastSnapshotAt ? (now - state.lastSnapshotAt) : 99999;
+    state.lastHiddenAt = 0;
+    // Trigger instant anti-misclick sync lock whenever returning from another app/tab (>1.5s away or >2.5s stale)
+    if (awayMs >= 1500 || staleMs >= 2500) {
+      syncOnAppResume({ softRefreshIfStale: awayMs >= 5000 || staleMs >= 15000, guardMs: 260 });
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      state.lastHiddenAt = Date.now();
+    } else {
+      handleWindowReturn();
+    }
+  });
+  window.addEventListener("blur", () => {
+    if (!state.lastHiddenAt) state.lastHiddenAt = Date.now();
+  });
+  window.addEventListener("focus", () => {
+    handleWindowReturn();
+  });
 
   async function refreshOverviewManualLog() {
     if (state.activeView !== "overview" || state.ovLogMode === "auto") return;
@@ -1341,19 +1606,24 @@
       return;
     }
     const acctActBtn = e.target.closest("[data-acct-act]");
-    if (acctActBtn && !acctActBtn.disabled) {
+    if (acctActBtn) {
+      if (acctActBtn.disabled) return;
+      const aid = acctActBtn.dataset.acctId;
+      const acctObj = (state.lastSnapshot?.accounts || []).find((a) => a.id === aid);
+      if (isAccountActionLocked(acctObj, state.lastSnapshot)) return;
       const confirmMsg = acctActBtn.dataset.acctConfirm || "";
       if (confirmMsg) {
         askConfirm(confirmMsg).then((ok) => {
-          if (ok) executeAccountAction(acctActBtn.dataset.acctId, acctActBtn.dataset.acctAct);
+          if (ok) executeAccountAction(aid, acctActBtn.dataset.acctAct);
         });
       } else {
-        executeAccountAction(acctActBtn.dataset.acctId, acctActBtn.dataset.acctAct);
+        executeAccountAction(aid, acctActBtn.dataset.acctAct);
       }
       return;
     }
     const batchBtn = e.target.closest("[data-acct-batch]");
-    if (batchBtn && !batchBtn.disabled) {
+    if (batchBtn) {
+      if (batchBtn.disabled || isPoolBatchLocked(state.lastSnapshot)) return;
       executeAccountAction("all", batchBtn.dataset.acctBatch);
       return;
     }
@@ -1384,6 +1654,7 @@
     }
     const delBtn = e.target.closest("[data-acct-del]");
     if (delBtn) {
+      if (delBtn.disabled || isGlobalActionLocked(state.lastSnapshot)) return;
       deleteAccountProfile(
         delBtn.dataset.acctDel,
         delBtn.dataset.acctEmail || delBtn.dataset.acctDel,
@@ -1407,6 +1678,10 @@
     if (chk) {
       const aid = chk.dataset.rollChk;
       const selected = Boolean(chk.checked);
+      if (chk.disabled || isPoolBatchLocked(state.lastSnapshot)) {
+        chk.checked = !selected;
+        return;
+      }
       try {
         const res = await apiFetch("/api/rolling/account", {
           method: "POST",
@@ -1430,6 +1705,9 @@
 
   document.querySelectorAll("[data-focused-act]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const focusedObj = (state.lastSnapshot?.accounts || []).find((a) => a.id === state.focusedAccountId);
+      if (isAccountActionLocked(focusedObj, state.lastSnapshot)) return;
       if (!state.focusedAccountId) {
         showToast("请先绑定并选择一个 Google 账号", "err");
         return;
@@ -1484,12 +1762,13 @@
   // ---------- Actions ----------
 
   async function executeAction(actionName, confirmMsg = "") {
-    if (state.busyAction) return;
+    if (state.busyAction || state.resumingSync || Date.now() < state.resumeGuardUntil) return;
     if (confirmMsg) {
       const ok = await askConfirm(confirmMsg);
       if (!ok) return;
     }
     state.busyAction = true;
+    applyTransientLocks("↻ 正在执行操作并同步...");
     try {
       const res = await apiFetch(`/api/action/${encodeURIComponent(actionName)}`, { method: "POST" });
       showToast(res.message || "操作已执行", res.ok === false ? "err" : "ok");
@@ -1500,6 +1779,8 @@
       showToast(`操作失败: ${err.message}`, "err");
     } finally {
       state.busyAction = false;
+      if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+      scheduleNextPoll();
     }
   }
 
@@ -1574,8 +1855,10 @@
   // ---------- Multi-Account Pool Actions & Edit Modal ----------
 
   async function executeAccountAction(accountId, actionName) {
-    if (state.busyAction) return;
+    if (state.busyAction || state.resumingSync || Date.now() < state.resumeGuardUntil) return;
     state.busyAction = true;
+    state.busyAccountId = accountId || "all";
+    applyTransientLocks("↻ 正在执行操作并同步...");
     try {
       const res = await apiFetch("/api/accounts/action", {
         method: "POST",
@@ -1587,6 +1870,9 @@
       showToast(`账号操作失败: ${err.message}`, "err");
     } finally {
       state.busyAction = false;
+      state.busyAccountId = "";
+      if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
+      scheduleNextPoll();
     }
   }
 
@@ -2082,6 +2368,12 @@
   let rollingModalOrder = [];
 
   async function saveRollingPartial(partial) {
+    if (isPoolBatchLocked(state.lastSnapshot)) {
+      if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+      return;
+    }
+    state.busyAction = true;
+    applyTransientLocks("↻ 正在保存策略...");
     try {
       const res = await apiFetch("/api/rolling/config", { method: "POST", body: partial });
       showToast(res.message || "滚动策略已更新", "ok");
@@ -2089,10 +2381,17 @@
     } catch (err) {
       showToast(`保存失败: ${err.message}`, "err");
       if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+    } finally {
+      state.busyAction = false;
+      if (state.lastSnapshot) renderSnapshot(state.lastSnapshot);
     }
   }
 
   document.getElementById("sw-rolling-enabled")?.addEventListener("change", async (e) => {
+    if (isPoolBatchLocked(state.lastSnapshot)) {
+      if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+      return;
+    }
     const wantOn = Boolean(e.target.checked);
     const snap = state.lastSnapshot || {};
     const curIds = snap.rolling?.config?.account_ids || [];
@@ -2111,14 +2410,26 @@
   });
 
   document.getElementById("sw-auto-keepalive")?.addEventListener("change", async (e) => {
+    if (isPoolBatchLocked(state.lastSnapshot)) {
+      if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+      return;
+    }
     await saveRollingPartial({ auto_keepalive_enabled: Boolean(e.target.checked) });
   });
 
   document.getElementById("sw-auto-reprovision")?.addEventListener("change", async (e) => {
+    if (isPoolBatchLocked(state.lastSnapshot)) {
+      if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+      return;
+    }
     await saveRollingPartial({ auto_reprovision_on_drop: Boolean(e.target.checked) });
   });
 
   document.getElementById("sw-auto-heal")?.addEventListener("change", async (e) => {
+    if (isPoolBatchLocked(state.lastSnapshot)) {
+      if (state.lastSnapshot) renderRollingStrip(state.lastSnapshot);
+      return;
+    }
     await saveRollingPartial({ auto_heal_anomalies: Boolean(e.target.checked) });
   });
 
@@ -2281,8 +2592,7 @@
 
   // ---------- Boot ----------
   updatePrivacyButton();
-  pollSnapshot();
-  setInterval(pollSnapshot, 2000);
+  pollSnapshot().finally(() => scheduleNextPoll());
   setInterval(refreshOverviewManualLog, 2500);
   setInterval(refreshFullLogs, 2500);
 })();

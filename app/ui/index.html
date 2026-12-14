@@ -64,8 +64,8 @@
             v__APP_VERSION__ · 检查更新
           </button>
           <span class="topbar-clock" id="topbar-clock">--:--:--</span>
-          <button class="btn btn-ghost btn-sm" id="btn-refresh" title="立即刷新节点与远端 Colab 状态">
-            ↻ 刷新远端
+          <button class="btn btn-ghost btn-sm" id="btn-refresh" disabled title="立即刷新节点与远端 Colab 状态">
+            ↻ 同步中...
           </button>
         </div>
       </header>
@@ -119,37 +119,37 @@
                 </div>
                 <div class="pane-toolbar">
                   <button type="button" class="btn btn-primary btn-xs" data-open-auth-modal="1">+ 绑定账号</button>
-                  <button type="button" class="btn btn-emerald btn-xs" id="btn-batch-prov-start" data-acct-batch="provision_start_all">▶ 全部抢占</button>
-                  <button type="button" class="btn btn-warn btn-xs" id="btn-batch-prov-stop" data-acct-batch="provision_stop_all">■ 全部停抢</button>
-                  <button type="button" class="btn btn-secondary btn-xs" id="btn-batch-ka-start" data-acct-batch="keepalive_start_all">全部保活</button>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-batch-refresh" data-acct-batch="refresh_all" title="刷新全部账号与余额">↻ 刷新</button>
+                  <button type="button" class="btn btn-emerald btn-xs" id="btn-batch-prov-start" data-acct-batch="provision_start_all" disabled>▶ 同步中...</button>
+                  <button type="button" class="btn btn-warn btn-xs" id="btn-batch-prov-stop" data-acct-batch="provision_stop_all" disabled>■ 全部停抢</button>
+                  <button type="button" class="btn btn-secondary btn-xs" id="btn-batch-ka-start" data-acct-batch="keepalive_start_all" disabled>全部保活</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-batch-refresh" data-acct-batch="refresh_all" disabled title="刷新全部账号与余额">↻ 刷新</button>
                 </div>
                 <div class="rolling-strip">
-                  <div class="rolling-switches">
+                  <div class="rolling-switches is-locked" id="rolling-switches-wrap">
                     <label class="switch-pill sw-sky" id="lbl-sw-rolling" title="开启后按勾选账号顺序滚动抢占、提前预热并维持目标在线台数">
-                      <input type="checkbox" id="sw-rolling-enabled" />
+                      <input type="checkbox" id="sw-rolling-enabled" disabled />
                       <span class="sw-dot"></span>
                       <span>滚动抢占</span>
                     </label>
                     <label class="switch-pill sw-emerald" id="lbl-sw-autoka" title="检测到在线实例未开保活时自动拉起保活守护">
-                      <input type="checkbox" id="sw-auto-keepalive" checked />
+                      <input type="checkbox" id="sw-auto-keepalive" checked disabled />
                       <span class="sw-dot"></span>
                       <span>自动保活</span>
                     </label>
                     <label class="switch-pill sw-amber" id="lbl-sw-autoreprov" title="在线实例意外掉线或被回收时自动重启抢占补位">
-                      <input type="checkbox" id="sw-auto-reprovision" checked />
+                      <input type="checkbox" id="sw-auto-reprovision" checked disabled />
                       <span class="sw-dot"></span>
                       <span>断线重抢</span>
                     </label>
                     <label class="switch-pill sw-rose" id="lbl-sw-autoheal" title="检测到在线未入池、部署失败空机或无实例空转保活时自动自愈，连续失败 3 次自动停空机保活止损">
-                      <input type="checkbox" id="sw-auto-heal" checked />
+                      <input type="checkbox" id="sw-auto-heal" checked disabled />
                       <span class="sw-dot"></span>
                       <span>异常自愈</span>
                     </label>
                   </div>
                   <div class="rolling-strip-right">
-                    <span class="rolling-mini-info" id="rolling-status-mini">未选账号 · 并发 1 台</span>
-                    <button type="button" class="btn btn-ghost btn-xs" id="btn-open-rolling-modal" title="设置滚动抢占账号顺序、在线台数、单账号时长与提前抢占时间">⚙ 滚动规则</button>
+                    <span class="rolling-mini-info" id="rolling-status-mini">正在同步策略...</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-open-rolling-modal" disabled title="设置滚动抢占账号顺序、在线台数、单账号时长与提前抢占时间">⚙ 滚动规则</button>
                   </div>
                 </div>
               </div>
@@ -171,16 +171,16 @@
 
                 <div class="actions-bar actions-bar-compact" id="wf-actions-bar">
                   <div class="action-group">
-                    <button class="btn btn-primary btn-xs" data-focused-act="provision_start" id="btn-prov-start">▶ 启动抢占</button>
-                    <button class="btn btn-warn btn-xs" data-focused-act="provision_stop" id="btn-prov-stop" style="display:none;">■ 停止抢占</button>
-                    <button class="btn btn-secondary btn-xs" data-focused-act="deploy_now" id="btn-deploy-now">部署入池</button>
-                    <button class="btn btn-secondary btn-xs" data-focused-act="release_reprovision" id="btn-nightly" data-confirm="确认立即释放当前聚焦账号的 GPU 实例并立刻重新抢占？将先停止保活、归档旧记录、释放远端实例，随后自动重启抢占部署流水线。">↻ 释放重抢</button>
+                    <button class="btn btn-primary btn-xs" data-focused-act="provision_start" id="btn-prov-start" disabled>▶ 启动抢占</button>
+                    <button class="btn btn-warn btn-xs" data-focused-act="provision_stop" id="btn-prov-stop" style="display:none;" disabled>■ 停止抢占</button>
+                    <button class="btn btn-secondary btn-xs" data-focused-act="deploy_now" id="btn-deploy-now" disabled>部署入池</button>
+                    <button class="btn btn-secondary btn-xs" data-focused-act="release_reprovision" id="btn-nightly" disabled data-confirm="确认立即释放当前聚焦账号的 GPU 实例并立刻重新抢占？将先停止保活、归档旧记录、释放远端实例，随后自动重启抢占部署流水线。">↻ 释放重抢</button>
                   </div>
                   <div class="action-group">
-                    <button class="btn btn-emerald btn-xs" data-focused-act="keepalive_start" id="btn-ka-start">启动保活</button>
-                    <button class="btn btn-ghost btn-xs" data-focused-act="keepalive_stop" id="btn-ka-stop" data-confirm="确认手动停止当前聚焦账号的保活？停止后全局守护不会再自动拉起该账号保活，直到再次手动启动。">停保活</button>
-                    <button class="btn btn-ghost btn-xs" data-focused-act="keepalive_now" id="btn-ka-now">Hello 探测</button>
-                    <button class="btn btn-danger-outline btn-xs" data-focused-act="stop_instance" id="btn-stop-instance" data-confirm="确认立即释放并销毁当前聚焦账号的 Colab GPU 实例？（将停止保活并释放远端实例，不会自动重抢；如需释放后立刻重抢请点「释放重抢」）">⏏ 释放实例</button>
+                    <button class="btn btn-emerald btn-xs" data-focused-act="keepalive_start" id="btn-ka-start" disabled>启动保活</button>
+                    <button class="btn btn-ghost btn-xs" data-focused-act="keepalive_stop" id="btn-ka-stop" disabled data-confirm="确认手动停止当前聚焦账号的保活？停止后全局守护不会再自动拉起该账号保活，直到再次手动启动。">停保活</button>
+                    <button class="btn btn-ghost btn-xs" data-focused-act="keepalive_now" id="btn-ka-now" disabled>Hello 探测</button>
+                    <button class="btn btn-danger-outline btn-xs" data-focused-act="stop_instance" id="btn-stop-instance" disabled data-confirm="确认立即释放并销毁当前聚焦账号的 Colab GPU 实例？（将停止保活并释放远端实例，不会自动重抢；如需释放后立刻重抢请点「释放重抢」）">⏏ 释放实例</button>
                   </div>
                 </div>
               </div>
