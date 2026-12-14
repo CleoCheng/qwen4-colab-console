@@ -946,3 +946,84 @@ def test_node_meta_telemetry_props_fallback_and_uptime(live_cluster, tmp_path) -
     reg_b = gw.BackendRegistry(cfg_p)
     assert reg_b._meta_store["127.0.0.1:18199"]["hardware"]["gpu_name"] == "H100"
     assert reg_b._account_balances["owner@example.com"]["balance_cu"] == 999.5
+
+
+def test_basalt_slot_state_and_props_detection() -> None:
+    """Ensure Basalt's string slot states ('idle' / 'decoding' / 'prefill'), /health loaded flag,
+    and /props metadata (NVFP4/MXFP8 + basalt engine tag) are handled accurately."""
+    assert gw._slot_is_busy({"id": 0, "is_processing": False, "state": "idle"}) is False
+    assert gw._slot_is_busy({"id": 1, "is_processing": True, "state": "decoding"}) is True
+    assert gw._slot_is_busy({"id": 2, "is_processing": False, "state": "prefill"}) is True
+    assert gw._slot_is_busy({"id": 3, "is_processing": False, "state": 0}) is False
+    assert gw._slot_is_busy({"id": 4, "is_processing": False, "state": 1}) is True
+
+    props_basalt = {
+        "default_generation_settings": {"n_ctx": 524288},
+        "total_slots": 4,
+        "model_path": "/content/models/Qwen4-35B-A3B-OpenUncensored-Calib-NVFP4-Q8Dense-DFlash2.basalt",
+        "modalities": {"vision": True},
+        "build_info": "basalt 0.7.3",
+        "basalt": {"version": "0.7.3", "capabilities": ["answer_now"]},
+    }
+    info = gw._extract_props_info(props_basalt)
+    assert info["engine"] == "basalt"
+    assert info["quant"] == "NVFP4"
+    assert info["ctx_per_slot"] == 524288
+    assert info["total_slots"] == 4
+    assert info["vision_enabled"] is True
+
+    import http.server
+
+    state_box = {"loaded": True, "busy": False}
+
+    class MockBasaltHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code: int, obj: Any):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"status": "ok", "service": "basalt", "loaded": state_box["loaded"]})
+            elif self.path == "/v1/models":
+                self._send(200, {"data": [{"id": "Qwen4-35B-A3B-Uncensored"}]})
+            elif self.path == "/slots":
+                self._send(200, [
+                    {"id": 0, "n_ctx": 524288, "is_processing": state_box["busy"], "state": "decoding" if state_box["busy"] else "idle"},
+                    {"id": 1, "n_ctx": 524288, "is_processing": False, "state": "idle"},
+                ])
+            elif self.path == "/props":
+                self._send(200, props_basalt)
+            else:
+                self._send(404, {"error": "not found"})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockBasaltHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        reg = gw.BackendRegistry(dict(gw.DEFAULT_CONFIG))
+        r1 = reg._probe_one("127.0.0.1", port, "static", None, need_props=True)
+        assert r1["ok"] is True
+        assert r1["backend_kind"] == "basalt"
+        assert r1["total_slots"] == 2
+        assert r1["busy_slots"] == 0, "Basalt state='idle' must NOT be treated as busy"
+        assert r1["props_info"]["engine"] == "basalt"
+        assert r1["props_info"]["quant"] == "NVFP4"
+
+        state_box["busy"] = True
+        r2 = reg._probe_one("127.0.0.1", port, "static", None, need_props=False)
+        assert r2["busy_slots"] == 1
+
+        state_box["loaded"] = False
+        r3 = reg._probe_one("127.0.0.1", port, "static", None, need_props=False)
+        assert r3["ok"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -296,14 +296,28 @@ def extract_model_ids(models_payload: Any) -> tuple[list[str], list[dict[str, An
     return ids, data_objs, legacy_objs
 
 
-_QUANT_RE = re.compile(r"(Q8_0|Q6_K|Q5_K_M|Q4_K_M|Q4_K_S|IQ4_XS|BF16|F16)", re.IGNORECASE)
+_QUANT_RE = re.compile(r"(NVFP4|MXFP8|FP8|Q8_0|Q6_K|Q5_K_M|Q4_K_M|Q4_K_S|IQ4_XS|BF16|F16)", re.IGNORECASE)
+
+
+def _slot_is_busy(slot: Any) -> bool:
+    """Return True if a /slots entry (llama-server int state or Basalt string state) is actively busy."""
+    if not isinstance(slot, dict):
+        return False
+    if slot.get("is_processing"):
+        return True
+    st = slot.get("state", 0)
+    if isinstance(st, str):
+        return st.strip().lower() not in ("", "idle", "0", "false", "none")
+    return bool(st)
 
 
 def _extract_props_info(body: Any) -> dict[str, Any]:
-    """Extract lightweight runtime specs from llama-server `GET /props`."""
+    """Extract lightweight runtime specs from llama-server or Basalt `GET /props`."""
     if not isinstance(body, dict):
         return {}
     info: dict[str, Any] = {}
+    if isinstance(body.get("basalt"), dict) or str(body.get("build_info") or "").lower().startswith("basalt"):
+        info["engine"] = "basalt"
     dgs = body.get("default_generation_settings")
     if isinstance(dgs, dict) and dgs.get("n_ctx"):
         try:
@@ -390,6 +404,8 @@ _HW_META_KEYS = (
 )
 
 _RT_META_KEYS = (
+    "engine",
+    "drafter",
     "quant",
     "ctx_size",
     "ctx_per_slot",
@@ -471,8 +487,10 @@ class BackendNode:
                     if bal_info.get("balance_updated_at") is not None:
                         rt["balance_updated_at"] = bal_info["balance_updated_at"]
 
-        # Backfill runtime details from llama-server /props when push telemetry is absent
+        # Backfill runtime details from llama-server / Basalt /props when push telemetry is absent
         if self.props_info:
+            if not rt.get("engine") and self.props_info.get("engine"):
+                rt["engine"] = self.props_info["engine"]
             if not rt.get("ctx_per_slot") and self.props_info.get("ctx_per_slot"):
                 rt["ctx_per_slot"] = self.props_info["ctx_per_slot"]
             if not rt.get("quant") and self.props_info.get("quant"):
@@ -866,9 +884,13 @@ class BackendRegistry:
         # 1. Health check
         st_h, body_h, lat_h, err_h = _probe_http_json(host, port, "/health", timeout_s)
         health_ok = False
+        is_basalt_health = isinstance(body_h, dict) and str(body_h.get("service") or "").lower() == "basalt"
         if st_h == 200:
-            if isinstance(body_h, dict) and str(body_h.get("status", "")).lower() in ("loading", "error", "unhealthy"):
-                return {"ok": False, "error": f"/health status={body_h.get('status')}", "latency_ms": lat_h}
+            if isinstance(body_h, dict):
+                if str(body_h.get("status", "")).lower() in ("loading", "error", "unhealthy"):
+                    return {"ok": False, "error": f"/health status={body_h.get('status')}", "latency_ms": lat_h}
+                if body_h.get("loaded") is False:
+                    return {"ok": False, "error": "/health loaded=false", "latency_ms": lat_h}
             health_ok = True
         elif st_h == 404:
             # Ollama or custom OpenAI server without /health: verify via /v1/models below
@@ -912,27 +934,27 @@ class BackendRegistry:
                 "latency_ms": lat_m,
             }
 
-        # 3. Optional llama-server /slots & /props inspection
+        # 3. Optional llama-server / Basalt /slots & /props inspection
         total_slots = 0
         busy_slots = 0
-        backend_kind = "generic"
+        backend_kind = "basalt" if is_basalt_health else "generic"
         props_info: Optional[dict[str, Any]] = None
         st_s, body_s, _, _ = _probe_http_json(host, port, "/slots", min(timeout_s, 1.5), api_key=working_key or None)
         if st_s == 200 and isinstance(body_s, list):
-            backend_kind = "llama-server"
+            if backend_kind != "basalt":
+                backend_kind = "llama-server"
             total_slots = len(body_s)
-            busy_slots = sum(
-                1
-                for slot in body_s
-                if isinstance(slot, dict) and bool(slot.get("is_processing") or slot.get("state", 0))
-            )
+            busy_slots = sum(1 for slot in body_s if _slot_is_busy(slot))
         elif st_h == 200 and isinstance(body_h, dict) and body_h.get("status") == "ok":
-            backend_kind = "llama-server"
+            if backend_kind != "basalt":
+                backend_kind = "llama-server"
 
-        if need_props and backend_kind == "llama-server":
+        if need_props and backend_kind in ("llama-server", "basalt"):
             st_p, body_p, _, _ = _probe_http_json(host, port, "/props", min(timeout_s, 1.5), api_key=working_key or None)
             if st_p == 200 and isinstance(body_p, dict):
                 props_info = _extract_props_info(body_p)
+                if props_info.get("engine") == "basalt":
+                    backend_kind = "basalt"
 
         return {
             "ok": health_ok and bool(models_ids),

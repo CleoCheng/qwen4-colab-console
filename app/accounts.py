@@ -918,6 +918,10 @@ class AccountPoolManager:
                         step_tag, title, detail, percent = "2/4 · 1/6", "探测实例硬件规格", "读取 GPU 显存、CPU 与磁盘信息...", 20
                     elif "=== [2/6]" in ln:
                         step_tag, title, detail, percent = "2/4 · 2/6", "计算防 KV 溢出推理参数", "按显存规划 Q8_0 / 768K / 3 槽位...", 24
+                    elif "=== [3/6] Installing Basalt" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "部署 Basalt 原生引擎 (Blackwell)", "拉取预编译 Basalt 与服务端依赖 (约 10-20 秒)...", 34
+                    elif "Basalt version:" in ln:
+                        step_tag, title, detail, percent = "2/4 · 3/6", "Basalt 引擎就绪", ln[:90], 53
                     elif "=== [3/6]" in ln:
                         step_tag, title, detail, percent = "2/4 · 3/6", "编译 llama.cpp (CUDA)", "准备构建工具链 (首次约 1-2 分钟)...", 30
                     elif "apt-get" in ln and percent < 35:
@@ -943,12 +947,19 @@ class AccountPoolManager:
                             step_tag, title, detail, percent = "2/4 · 4/6", "下载 Vision 视觉权重", f"正在下载 {fname}...", max(percent, 78)
                         elif "mtp" in fname.lower():
                             step_tag, title, detail, percent = "2/4 · 4/6", "下载 MTP 加速权重", f"正在下载 {fname}...", max(percent, 81)
+                        elif fname.lower().endswith(".basalt"):
+                            step_tag, title, detail, percent = "2/4 · 4/6", "下载 Basalt 原生模型包", f"正在下载 {fname}...", max(percent, 58)
                         else:
                             step_tag, title, detail, percent = "2/4 · 4/6", "下载主模型权重 (约 59GB)", f"正在下载 {fname} (约需 2-3 分钟)...", max(percent, 58)
                     elif ln.startswith("OK: /content/models/"):
                         fname = ln.split("/")[-1]
                         step_tag, title, detail, percent = "2/4 · 4/6", "权重文件下载完成", f"已完成 {fname}", max(percent, 76)
                         dl_pct = None
+                    elif "=== [5/6] Starting Basalt" in ln:
+                        step_tag, title, detail, percent = "2/4 · 5/6", "启动 Basalt 原生推理服务", "正在加载 NVFP4/MXFP8 权重与 DFlash2 到显存...", 84
+                        dl_file = ""
+                    elif "Launching basalt" in ln:
+                        step_tag, title, detail, percent = "2/4 · 5/6", "加载 Basalt 权重到显存 & 建隧道", "正在初始化 Blackwell Tensor Core 引擎与反向隧道...", 88
                     elif "=== [5/6]" in ln:
                         step_tag, title, detail, percent = "2/4 · 5/6", "启动 llama-server", "正在启动模型服务并加载权重到显存...", 84
                         dl_file = ""
@@ -961,12 +972,15 @@ class AccountPoolManager:
                     elif dl_file and percent < 84:
                         m_pct = re.search(r"(\d{1,3})%\|", ln)
                         m_sz = re.search(r"(\d+(?:\.\d+)?\s*[GMK]i?B\s*/\s*\d+(?:\.\d+)?\s*[GMK]i?B)", ln)
+                        m_curl = re.search(r"downloading\s+\S+:\s+([0-9.]+\s*GiB\s*\([^)]+\))", ln)
                         if m_pct:
                             v = max(0, min(100, int(m_pct.group(1))))
                             if v > 0 or dl_pct is None:
                                 dl_pct = v
                         if m_sz:
                             dl_bytes_txt = m_sz.group(1).replace(" ", "")
+                        elif m_curl:
+                            dl_bytes_txt = m_curl.group(1)
                 if dl_file and percent < 84 and (dl_pct is not None or dl_bytes_txt):
                     if "mmproj" not in dl_file.lower() and "mtp" not in dl_file.lower() and dl_pct is not None:
                         percent = max(percent, min(75, 58 + int(dl_pct * 0.17)))
@@ -1242,6 +1256,8 @@ class AccountPoolManager:
                     "deploy": {
                         "deploying": is_deploying,
                         "deployed": bool(dep_res),
+                        "engine": dep_res.get("engine", ""),
+                        "drafter": dep_res.get("drafter", ""),
                         "phase": phase,
                         "error": str(pipe_st.get("error") or ""),
                         "progress": deploy_progress,

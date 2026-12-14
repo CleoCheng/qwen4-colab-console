@@ -491,6 +491,10 @@
 
     // Runtime badges
     const tags = [];
+    const engName = rt.engine || (n.backend_kind === "basalt" ? "basalt" : "");
+    if (engName === "basalt") {
+      tags.push(`<span class="rt-tag accent">⚡ Basalt</span>`);
+    }
     if (rt.quant) tags.push(`<span class="rt-tag accent">${escHtml(rt.quant)}</span>`);
     if (rt.ctx_size) {
       const ctxK = Math.round(Number(rt.ctx_size) / 1024);
@@ -499,9 +503,13 @@
       tags.push(`<span class="rt-tag">Ctx ${ctxK}K${cpsK ? ` (${par}×${cpsK}K)` : ""}</span>`);
     }
     if (rt.kv_type) tags.push(`<span class="rt-tag">KV ${escHtml(rt.kv_type)}</span>`);
-    if (rt.mtp_enabled) tags.push(`<span class="rt-tag accent">MTP 加速</span>`);
+    if (rt.drafter && rt.drafter !== "off") {
+      tags.push(`<span class="rt-tag accent">${escHtml(String(rt.drafter).toUpperCase())} 加速</span>`);
+    } else if (rt.mtp_enabled) {
+      tags.push(`<span class="rt-tag accent">MTP 加速</span>`);
+    }
     if (rt.vision_enabled) tags.push(`<span class="rt-tag">Vision 视觉</span>`);
-    if (n.backend_kind) tags.push(`<span class="rt-tag">${escHtml(n.backend_kind)}</span>`);
+    if (n.backend_kind && n.backend_kind !== "basalt") tags.push(`<span class="rt-tag">${escHtml(n.backend_kind)}</span>`);
     const rtTagsHtml = tags.length ? `<div class="rt-tags">${tags.join("")}</div>` : "";
 
     // Slot chips (detailed view)
@@ -2250,7 +2258,15 @@
     document.getElementById("gw-fields-wrap").classList.toggle("gw-fields-dim", !enabled);
   }
 
+  function syncEngineFieldsUI() {
+    const eng = document.getElementById("cfg-deploy-engine")?.value || "auto";
+    const isLlamaOnly = eng === "llama";
+    document.getElementById("cfg-basalt-pack-field")?.classList.toggle("gw-fields-dim", isLlamaOnly);
+    document.getElementById("cfg-basalt-drafter-field")?.classList.toggle("gw-fields-dim", isLlamaOnly);
+  }
+
   document.getElementById("cfg-gw-enabled").addEventListener("change", syncGatewayFieldsUI);
+  document.getElementById("cfg-deploy-engine")?.addEventListener("change", syncEngineFieldsUI);
 
   async function loadConfigForm() {
     const form = document.getElementById("config-form");
@@ -2283,6 +2299,9 @@
       setFormValue(form, "provision.sync_ccswitch", p.sync_ccswitch);
 
       const d = cfg.deploy || {};
+      setFormValue(form, "deploy.engine", d.engine || "auto");
+      setFormValue(form, "deploy.basalt_pack", d.basalt_pack || "nvfp4_openuncensored");
+      setFormValue(form, "deploy.basalt_drafter", d.basalt_drafter || "auto");
       setFormValue(form, "deploy.kv_type", d.kv_type);
       setFormValue(form, "deploy.parallel", d.parallel);
       setFormValue(form, "deploy.ctx_size", d.ctx_size);
@@ -2291,6 +2310,7 @@
       setFormValue(form, "deploy.safe_kv_pool", d.safe_kv_pool);
 
       syncGatewayFieldsUI();
+      syncEngineFieldsUI();
       document.getElementById("cfg-file-path").textContent = `配置文件: ${cfg.config_path}`;
       state.configLoaded = true;
     } catch (err) {
@@ -2345,6 +2365,9 @@
         sync_ccswitch: chk("provision.sync_ccswitch"),
       },
       deploy: {
+        engine: val("deploy.engine") || "auto",
+        basalt_pack: val("deploy.basalt_pack") || "nvfp4_openuncensored",
+        basalt_drafter: val("deploy.basalt_drafter") || "auto",
         kv_type: val("deploy.kv_type"),
         parallel: num("deploy.parallel"),
         ctx_size: num("deploy.ctx_size"),

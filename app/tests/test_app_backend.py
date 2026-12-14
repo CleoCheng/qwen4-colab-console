@@ -1531,3 +1531,99 @@ def test_fast_startup_warm_cache_sync_flags_and_parallel_poll(tmp_path: Path, mo
         line = next(ln for ln in html.splitlines() if f'id="{btn_id}"' in ln)
         assert "disabled" in line, f"{btn_id} should start disabled in index.html"
 
+
+def test_dual_engine_basalt_resolution_config_and_progress(console_server, tmp_path: Path, monkeypatch):
+    """Ensure Basalt Blackwell engine resolution, non-Blackwell llama.cpp fallback,
+    backend config validation, and Basalt deploy progress parsing all work cleanly."""
+    import importlib.util
+
+    port, token, ctl = console_server
+    hdr = {"X-App-Token": token}
+
+    # 1. deploy_qwen4.py engine resolution & param selection
+    dq_path = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "deploy_qwen4.py"
+    spec = importlib.util.spec_from_file_location("deploy_qwen4_mod", dq_path)
+    assert spec and spec.loader
+    dq = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dq)
+
+    monkeypatch.setattr(dq, "ENGINE_REQUESTED", "auto")
+    assert dq.resolve_engine({"cuda_arch": "120", "vram_gib": 95.6}) == "basalt"
+    assert dq.resolve_engine({"cuda_arch": "90", "vram_gib": 80.0}) == "llama"
+    monkeypatch.setattr(dq, "ENGINE_REQUESTED", "llama")
+    assert dq.resolve_engine({"cuda_arch": "120", "vram_gib": 95.6}) == "llama"
+    monkeypatch.setattr(dq, "ENGINE_REQUESTED", "basalt")
+    assert dq.resolve_engine({"cuda_arch": "90", "vram_gib": 80.0}) == "llama"
+
+    monkeypatch.setattr(dq, "BASALT_PACK_PRESET", "nvfp4_openuncensored")
+    monkeypatch.setattr(dq, "KV_TYPE_OVERRIDE", "q8_0")
+    monkeypatch.setattr(dq, "CTX_PER_SLOT_OVERRIDE", 524288)
+    monkeypatch.setattr(dq, "PARALLEL_OVERRIDE", 2)
+    bp = dq.select_basalt_params({"vram_gib": 95.6, "sys_ram_gib": 176.9, "disk_free_gib": 170.0})
+    assert bp["engine"] == "basalt"
+    assert bp["quant"] == "NVFP4"
+    assert bp["ctx_candidates"][0] == 524288
+    assert bp["parallel"] == 2
+    assert bp["kv_type_candidates"][0] == "int8"
+    assert bp["ple_io"] == "ram"
+    assert bp["conv_cache_mib"] == 32768
+
+    # Disk space fallback: if disk < 48 GiB, steps down from 43G pack to 32G nvfp4_abliterated
+    bp_small_disk = dq.select_basalt_params({"vram_gib": 95.6, "sys_ram_gib": 64.0, "disk_free_gib": 40.0})
+    assert bp_small_disk["basalt_pack"] == "nvfp4_abliterated"
+
+    # 2. Backend /api/config validation for engine / basalt_pack / basalt_drafter / kv_type=nvfp4
+    from app import backend as bk
+
+    tmp_cfg = tmp_path / "colab_config.json"
+    tmp_cfg.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(bk.ka, "CONFIG_FILE", tmp_cfg)
+    monkeypatch.setattr(bk.pv, "sync_provisioner_config", lambda quiet=True: [])
+    monkeypatch.setattr(ctl, "_poll_gateway_once", lambda: None)
+
+    st_bad, _, _ = _req(port, "POST", "/api/config", headers=hdr, body={"deploy": {"engine": "invalid_eng"}})
+    assert st_bad == 400
+    st_bad2, _, _ = _req(port, "POST", "/api/config", headers=hdr, body={"deploy": {"basalt_pack": "nope"}})
+    assert st_bad2 == 400
+
+    st_ok, _, raw_ok = _req(
+        port,
+        "POST",
+        "/api/config",
+        headers=hdr,
+        body={
+            "deploy": {
+                "engine": "basalt",
+                "basalt_pack": "mxfp8_abliterated",
+                "basalt_drafter": "dmtp",
+                "kv_type": "nvfp4",
+                "parallel": 2,
+                "ctx_per_slot": 524288,
+            }
+        },
+    )
+    assert st_ok == 200
+    cfg_after = json.loads(raw_ok)["config"]["deploy"]
+    assert cfg_after["engine"] == "basalt"
+    assert cfg_after["basalt_pack"] == "mxfp8_abliterated"
+    assert cfg_after["basalt_drafter"] == "dmtp"
+    assert cfg_after["kv_type"] == "nvfp4"
+
+    # 3. _parse_deploy_progress recognizes Basalt stages & curl download progress
+    pstate = tmp_path / "pstate"
+    ka_dir = tmp_path / "ka"
+    pstate.mkdir()
+    ka_dir.mkdir()
+    (pstate / "deploy.log").write_text(
+        "=== [3/6] Installing Basalt (Blackwell native engine) ===\n"
+        "Basalt version: v0.7.3\n"
+        "=== [4/6] Downloading Basalt model pack (HF) ===\n"
+        "Downloading sandpies/Qwen4-35B-A3B-OpenUncensored-Calib-NVFP4-Basalt/Qwen4-35B-A3B-OpenUncensored-Calib-NVFP4-Q8Dense-DFlash2.basalt ...\n"
+        "  downloading Qwen4.basalt: 21.50 GiB (210.4 MiB/s, 100s)\n",
+        encoding="utf-8",
+    )
+    prog = ctl.accounts._parse_deploy_progress(pstate, ka_dir, {"phase": "deploying", "deploy_stage": "run_script"})
+    assert "Basalt" in prog["title"]
+    assert "21.50 GiB" in prog["detail"]
+    assert prog["percent"] >= 58
+

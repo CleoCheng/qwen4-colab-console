@@ -33,15 +33,14 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **⚡ 重启与切回应用加载提速（~15s → ~2.4–3.4s）**：
-  - 多账号池有绑定账号时，轮询与刷新直接跳过旧版单账号 6–8 秒串行 keyring 查询；
-  - 单账号内 `list_sessions` 与余额查询改为并发，且在线实例直接走纯 Python HTTP 查远端 Jupyter 内核（免去每台重复拉起 ~2.1s 的 `colab status` 子进程）；批量 `refresh_all` 与全局刷新全部并发化；
-  - 网关探活优化超时与代理自动切换（直连慢于 2.5s 自动切代理 180s），并在收到 `/_gateway/status` 首包后立即解锁；
-  - 持久化账号与网关热缓存（`runtime_snapshot_cache.json` / `gateway_snapshot_cache.json`），重启 50ms 内预显真实结构不再闪假「待命」；同步期前端轮询自适应提速至 420ms。
-- **🛡 加载与切回应用期间全链路防误触锁定**：
-  - 所有静态写操作按钮与策略开关初始默认 `disabled`，启动核验、单账号同步、点击刷新与操作执行期间屏蔽全部变更类按钮（只读浏览、复制、查日志保持可用）并显示 **「↻ 同步中...」**；
-  - 监听窗口切回（`visibilitychange` / `focus`）与切回总览页：离开超 1.5s 返回时当前事件帧同步锁住按钮，立即拉取最新快照（过期超 15s 自动触发轻量 `refresh_soft`），数据落定后再经 260ms 防抖保护窗解锁，彻底杜绝因数据延迟导致的误点击。
-- **🔧 继承 v1.2.5 / v1.2.6 核心能力**：包含异常监测与自动自愈、OAuth 最小 scope 积分查询修复、跨设备令牌兼容与全平台无损自动升级。
+- **🚀 新增 NVIDIA Blackwell 原生推理引擎 `Basalt`（NVFP4 / MXFP8 + DFlash 2 极速加速）**：
+  - 支持在配置页「推理引擎」一键切换 **`智能加速 (auto)` / `Basalt 原生` / `llama.cpp 通用`**：在 **Colab G4（RTX PRO 6000 Blackwell, `sm_120`）** 上自动部署官方预编译 `Basalt v0.7.3`（免编译 ~2 秒装完），非 Blackwell 显卡（如 H100 `sm_90`）自动无感回退 `llama.cpp`；
+  - 实测同机同题（`OpenUncensored` 破甲版 Qwen4-35B-A3B）生成速度从 `239 tok/s` 跃升至 **`606 tok/s`（~2.54x）**，显存占用从 `75.4 GiB` 骤降至 **`21.7 GiB`**，支持开出 **512K × 2 槽（1M 总上下文）**、原生 OpenAI / Anthropic `/v1/messages` 工具调用、Vision 视觉与 RAM 对话前缀缓存；
+  - 内置 4 套 Basalt 模型包预设（`OpenUncensored 校准 NVFP4 + Q8Dense + DFlash2`、`SC117 Abliterated NVFP4`、`SC117 Abliterated MXFP8 近无损`、官方原版）及 `dflash2 / dmtp / mtp / off` 投机解码与 `nvfp4` KV 选项；
+  - 新增直连 HTTPS `curl -C -` 断点续传下载回退，彻底规避 Colab 共享 IP 下载 HF 权重触发 Xet CDN 429 限流问题。
+- **🌐 多节点网关全面兼容 Basalt**（`dreammeet_gateway.py`）：
+  - 兼容 Basalt `/slots` 字符串状态（`"idle"` / `"decoding"` / `"prefill"`，修复旧版把 `"idle"` 误计为忙碌槽位问题）、`/health` 的 `loaded` 校验与 `/props` 引擎/NVFP4/MXFP8 识别；控制台节点卡片新增 **`⚡ Basalt`** 与 **`DFLASH2 / DMTP 加速`** 徽章。
+- **⚡ 继承 v1.2.7 加载提速与防误触锁定**：重启热缓存 + 并发轮询（~15s → ~2.4–3.4s）以及启动/切回应用期间写操作按钮全链路锁定。
 """
 
 

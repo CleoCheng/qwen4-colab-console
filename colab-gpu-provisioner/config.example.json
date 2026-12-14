@@ -28,11 +28,14 @@
     "sync_ccswitch": true
   },
   "deploy": {
-    "_说明": "96GB G4 推荐配置：q8_0 KV 显存减半支持 768K 总池 + 3x256K 槽 + safe_kv_pool 防溢出。",
+    "_说明": "engine=auto 时 G4 Blackwell 自动启用 Basalt 原生 NVFP4+DFlash2 加速，H100/其他卡自动回退 llama.cpp Q8_0。",
+    "engine": "auto",
+    "basalt_pack": "nvfp4_openuncensored",
+    "basalt_drafter": "auto",
     "kv_type": "q8_0",
     "ctx_size": 0,
-    "ctx_per_slot": 262144,
-    "parallel": 3,
+    "ctx_per_slot": 393216,
+    "parallel": 2,
     "safe_kv_pool": true,
     "codex_auto_compact_limit": 131072
   }

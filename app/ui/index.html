@@ -387,22 +387,52 @@
                   </div>
                 </div>
 
-                <!-- Card 2: Model KV Tuning -->
+                <!-- Card 2: Model Engine & KV Tuning -->
                 <div class="card">
                   <div class="card-head">
                     <div>
-                      <div class="card-title">模型与防 KV 池溢出调优</div>
-                      <div class="card-desc">下次部署自动应用（96GB G4 推荐 q8_0 + 768K + 3×256K）</div>
+                      <div class="card-title">推理引擎与防 KV 池溢出调优</div>
+                      <div class="card-desc">G4 Blackwell 推荐 Basalt NVFP4 + DFlash2（500–900 tok/s）；H100 自动回退 llama.cpp</div>
                     </div>
                   </div>
                   <div class="form-grid">
                     <div class="field-row">
                       <div class="field">
+                        <label>推理引擎 (engine)</label>
+                        <select name="deploy.engine" id="cfg-deploy-engine">
+                          <option value="auto">智能加速（推荐：G4 用 Basalt，非 G4 自动回退 llama.cpp）</option>
+                          <option value="basalt">Basalt 原生引擎（Blackwell FP4/FP8 + DFlash2）</option>
+                          <option value="llama">llama.cpp 通用引擎（Q8_0 GGUF，全显卡通用）</option>
+                        </select>
+                      </div>
+                      <div class="field" id="cfg-basalt-drafter-field">
+                        <label>Basalt 投机解码 (drafter)</label>
+                        <select name="deploy.basalt_drafter">
+                          <option value="auto">auto（推荐：DFlash2 / DMTP）</option>
+                          <option value="dflash2">dflash2（块级极速草稿）</option>
+                          <option value="dmtp">dmtp（MTP + DFlash2 联合）</option>
+                          <option value="mtp">mtp（原生多 token 预测）</option>
+                          <option value="off">off（关闭投机解码）</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="field" id="cfg-basalt-pack-field">
+                      <label>Basalt 破甲模型包 (Blackwell .basalt)</label>
+                      <select name="deploy.basalt_pack">
+                        <option value="nvfp4_openuncensored">OpenUncensored 校准 NVFP4 + Q8Dense + DFlash2 (43.3G · 推荐)</option>
+                        <option value="nvfp4_abliterated">SC117 Abliterated NVFP4 + DFlash2 (32.0G · 更轻快)</option>
+                        <option value="mxfp8_abliterated">SC117 Abliterated MXFP8 + Q8Dense (57.6G · 近无损精度)</option>
+                        <option value="nvfp4_official">官方原版 Qwen4-35B-A3B NVFP4 (32.0G · 未破甲)</option>
+                      </select>
+                    </div>
+                    <div class="field-row">
+                      <div class="field">
                         <label>KV Cache 量化类型</label>
                         <select name="deploy.kv_type">
-                          <option value="q8_0">q8_0（推荐：显存减半）</option>
+                          <option value="q8_0">q8_0 / int8（推荐：显存减半，近无损）</option>
+                          <option value="nvfp4">nvfp4（仅 Basalt：显存再减半，支持 1M 上下文）</option>
                           <option value="auto">auto</option>
-                          <option value="f16">f16</option>
+                          <option value="f16">f16 / fp16</option>
                           <option value="bf16">bf16</option>
                         </select>
                       </div>

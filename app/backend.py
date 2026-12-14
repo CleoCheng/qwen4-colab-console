@@ -1161,6 +1161,8 @@ class OpsController:
                     "updated_at": prov_st.get("updated_at", ""),
                 },
                 "deploy_result": {
+                    "engine": (deploy_res or {}).get("engine"),
+                    "drafter": (deploy_res or {}).get("drafter"),
                     "quant": (deploy_res or {}).get("quant"),
                     "ctx_size": (deploy_res or {}).get("ctx_size"),
                     "ctx_per_slot": (deploy_res or {}).get("ctx_per_slot"),
@@ -1250,6 +1252,9 @@ class OpsController:
                 "sync_ccswitch": bool(prov.get("sync_ccswitch", True)),
             },
             "deploy": {
+                "engine": str(dep.get("engine") or "auto"),
+                "basalt_pack": str(dep.get("basalt_pack") or "nvfp4_openuncensored"),
+                "basalt_drafter": str(dep.get("basalt_drafter") or "auto"),
                 "kv_type": str(dep.get("kv_type") or "q8_0"),
                 "ctx_size": int(dep.get("ctx_size") or 0),
                 "ctx_per_slot": int(dep.get("ctx_per_slot") or 262144),
@@ -1319,10 +1324,25 @@ class OpsController:
         if isinstance(payload.get("deploy"), dict):
             d_in = payload["deploy"]
             d_cur = raw.get("deploy") if isinstance(raw.get("deploy"), dict) else {}
+            if "engine" in d_in:
+                eng = str(d_in["engine"]).strip().lower()
+                if eng not in ("auto", "basalt", "llama"):
+                    raise ValueError("deploy.engine 仅支持 auto / basalt / llama")
+                d_cur["engine"] = eng
+            if "basalt_pack" in d_in:
+                bp = str(d_in["basalt_pack"]).strip().lower()
+                if bp not in ("nvfp4_openuncensored", "nvfp4_abliterated", "mxfp8_abliterated", "nvfp4_official"):
+                    raise ValueError("deploy.basalt_pack 仅支持 nvfp4_openuncensored / nvfp4_abliterated / mxfp8_abliterated / nvfp4_official")
+                d_cur["basalt_pack"] = bp
+            if "basalt_drafter" in d_in:
+                bd = str(d_in["basalt_drafter"]).strip().lower()
+                if bd not in ("auto", "dflash2", "dmtp", "mtp", "off"):
+                    raise ValueError("deploy.basalt_drafter 仅支持 auto / dflash2 / dmtp / mtp / off")
+                d_cur["basalt_drafter"] = bd
             if "kv_type" in d_in:
                 kv = str(d_in["kv_type"]).strip()
-                if kv not in ("auto", "q8_0", "f16", "bf16"):
-                    raise ValueError("kv_type 仅支持 auto / q8_0 / f16 / bf16")
+                if kv not in ("auto", "q8_0", "nvfp4", "f16", "bf16"):
+                    raise ValueError("kv_type 仅支持 auto / q8_0 / nvfp4 / f16 / bf16")
                 d_cur["kv_type"] = kv
             for k, lo, hi in (
                 ("ctx_size", 0, 2097152),
