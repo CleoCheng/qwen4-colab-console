@@ -255,6 +255,79 @@ def compute_affinity_key(
     return hashlib.blake2b(raw, digest_size=16).hexdigest()
 
 
+_ANTHROPIC_MESSAGE_PATHS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
+
+
+def _normalize_anthropic_content_blocks(blocks: list[Any]) -> tuple[list[Any], int]:
+    """Convert unsupported `tool_reference` blocks into plain `text` blocks without mutating input."""
+    replaced = 0
+    out: list[Any] = []
+    for item in blocks:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        if item.get("type") == "tool_reference":
+            tool_name = str(item.get("tool_name") or "").strip()
+            converted: dict[str, Any] = {
+                "type": "text",
+                "text": f"Loaded tool: {tool_name}" if tool_name else "Loaded tool",
+            }
+            if "cache_control" in item:
+                converted["cache_control"] = item["cache_control"]
+            out.append(converted)
+            replaced += 1
+            continue
+        nested = item.get("content")
+        if isinstance(nested, list):
+            new_nested, n_rep = _normalize_anthropic_content_blocks(nested)
+            if n_rep:
+                cloned = dict(item)
+                cloned["content"] = new_nested
+                out.append(cloned)
+                replaced += n_rep
+                continue
+        out.append(item)
+    return (out if replaced else blocks), replaced
+
+
+def normalize_anthropic_request_body(
+    path_only: str,
+    body: bytes,
+    payload: Optional[dict[str, Any]],
+) -> tuple[bytes, Optional[dict[str, Any]], int]:
+    """Downgrade Anthropic `tool_reference` content parts to `text` for Jinja-strict backends.
+
+    Returns the original `body` bytes untouched whenever no rewrite is needed so
+    non-Anthropic routes and upstream prompt prefix serialization remain byte-identical.
+    """
+    if path_only not in _ANTHROPIC_MESSAGE_PATHS or not isinstance(payload, dict):
+        return body, payload, 0
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return body, payload, 0
+
+    total_replaced = 0
+    new_messages: list[Any] = []
+    for msg in messages:
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            new_content, n_rep = _normalize_anthropic_content_blocks(msg["content"])
+            if n_rep:
+                cloned_msg = dict(msg)
+                cloned_msg["content"] = new_content
+                new_messages.append(cloned_msg)
+                total_replaced += n_rep
+                continue
+        new_messages.append(msg)
+
+    if total_replaced == 0:
+        return body, payload, 0
+
+    new_payload = dict(payload)
+    new_payload["messages"] = new_messages
+    new_body = json.dumps(new_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return new_body, new_payload, total_replaced
+
+
 def extract_model_ids(models_payload: Any) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse `/v1/models` JSON from llama-server, vLLM, SGLang, Ollama, or OpenAI-compatible servers."""
     ids: list[str] = []
@@ -1603,6 +1676,15 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                         requested_model = parsed["model"].strip()
             except (UnicodeDecodeError, ValueError):
                 payload = None
+
+        body, payload, norm_tool_refs = normalize_anthropic_request_body(path_only, body, payload)
+        if norm_tool_refs:
+            LOGGER.info(
+                "Normalized %d Anthropic tool_reference block(s) for %s (client=%s)",
+                norm_tool_refs,
+                path_only,
+                client_label,
+            )
 
         affinity_key = compute_affinity_key(lheaders, payload, requested_model)
 

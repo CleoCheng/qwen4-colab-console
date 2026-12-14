@@ -1027,3 +1027,33 @@ def test_basalt_slot_state_and_props_detection() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_normalize_anthropic_tool_reference_blocks() -> None:
+    """Ensure Anthropic tool_reference blocks (including nested inside tool_result) downgrade to text
+    while leaving non-matching requests byte-identical."""
+    orig_payload = {
+        "model": "Qwen4-35B-A3B-Uncensored",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [{"type": "tool_reference", "tool_name": "Bash", "cache_control": {"type": "ephemeral"}}],
+                    }
+                ],
+            }
+        ],
+    }
+    raw = json.dumps(orig_payload).encode("utf-8")
+    new_body, new_payload, cnt = gw.normalize_anthropic_request_body("/v1/messages", raw, orig_payload)
+    assert cnt == 1
+    inner = new_payload["messages"][0]["content"][0]["content"][0]
+    assert inner == {"type": "text", "text": "Loaded tool: Bash", "cache_control": {"type": "ephemeral"}}
+    assert b"Loaded tool: Bash" in new_body
+
+    # Non-Anthropic route returns exact original bytes untouched
+    same_body, _, cnt2 = gw.normalize_anthropic_request_body("/v1/chat/completions", raw, orig_payload)
+    assert cnt2 == 0 and same_body is raw
