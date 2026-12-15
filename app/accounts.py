@@ -1106,6 +1106,8 @@ class AccountPoolManager:
             }
         elif phase == "deploy_failed":
             s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "error", "detail": "部署失败，请查看部署日志"}
+        elif has_sess and phase == "deploy_interrupted" and not in_gateway:
+            s2 = {"id": "deploy", "title": "2. 无头编译与部署", "state": "warn", "detail": "部署曾被中断（升级/重启），将自动重部署入池"}
         elif has_sess and (phase == "done" or dep_res or in_gateway):
             q = dep_res.get("quant") or "Q8_0"
             ctx = dep_res.get("ctx_size") or 0
@@ -1237,10 +1239,13 @@ class AccountPoolManager:
             )
             is_deploying = (phase == "deploying") and bool(wrap_pid or deploy_pid_alive)
             if phase == "deploying" and not is_deploying:
-                # Grace window for freshly written pipeline_status.json / unit tests with synthetic timestamps
+                # Grace window ONLY when no deploy_pid was recorded (synthetic tests / just-started stub)
                 upd_s = str(pipe_st.get("updated_at") or "").strip()
                 if upd_s and not deploy_pid_val:
                     is_deploying = True
+                else:
+                    # Dead deploy PID (e.g. interrupted by in-place upgrade or crash): never leave stale "deploying"!
+                    phase = "deploy_interrupted"
             is_provisioning = bool(prov_pid) or (bool(wrap_pid) and not is_deploying and not sessions and phase in ("", "provisioning"))
             prov_running = bool(is_provisioning or is_deploying)
             deploy_progress = self._parse_deploy_progress(pstate, ka_dir, pipe_st) if is_deploying else None
@@ -1264,6 +1269,17 @@ class AccountPoolManager:
             in_gw = bool(gw_node and gw_node.get("healthy"))
             gw_nid = str(gw_node.get("id") or "") if gw_node else ""
 
+            # Ignore stale deploy_result.json from a previous VM when a newer success.json exists
+            dep_res_for_vm = dep_res
+            if dep_res and not in_gw:
+                succ_p = pstate / "success.json"
+                dep_p = pstate / "deploy_result.json"
+                try:
+                    if succ_p.exists() and dep_p.exists() and (succ_p.stat().st_mtime > dep_p.stat().st_mtime + 10.0):
+                        dep_res_for_vm = {}
+                except OSError:
+                    pass
+
             wf = self._compute_account_workflow(
                 gateway_enabled=gateway_enabled,
                 is_provisioning=is_provisioning,
@@ -1273,7 +1289,7 @@ class AccountPoolManager:
                 attempt=attempt_n,
                 current_gpu=cur_gpu,
                 sessions=sessions,
-                dep_res=dep_res,
+                dep_res=dep_res_for_vm,
                 in_gateway=in_gw,
                 gw_node_id=gw_nid,
                 ka_running=bool(ka_pid),
@@ -1330,17 +1346,17 @@ class AccountPoolManager:
                     },
                     "deploy": {
                         "deploying": is_deploying,
-                        "deployed": bool(dep_res),
-                        "engine": dep_res.get("engine", ""),
-                        "drafter": dep_res.get("drafter", ""),
+                        "deployed": bool(dep_res_for_vm),
+                        "engine": dep_res_for_vm.get("engine", ""),
+                        "drafter": dep_res_for_vm.get("drafter", ""),
                         "phase": phase,
                         "error": str(pipe_st.get("error") or ""),
                         "progress": deploy_progress,
-                        "quant": dep_res.get("quant", ""),
-                        "ctx_size": dep_res.get("ctx_size", 0),
-                        "parallel": dep_res.get("parallel", 0),
-                        "cloudflare_url": dep_res.get("cloudflare_url", ""),
-                        "claimed_port": str(dep_res.get("claimed_remote_port") or pipe_st.get("claimed_port") or ""),
+                        "quant": dep_res_for_vm.get("quant", ""),
+                        "ctx_size": dep_res_for_vm.get("ctx_size", 0),
+                        "parallel": dep_res_for_vm.get("parallel", 0),
+                        "cloudflare_url": dep_res_for_vm.get("cloudflare_url", ""),
+                        "claimed_port": str(dep_res_for_vm.get("claimed_remote_port") or pipe_st.get("claimed_port") or ""),
                     },
                 }
             )
@@ -1382,13 +1398,14 @@ class AccountPoolManager:
         }
 
     def collect_upgrade_resume_state(self) -> list[dict[str, Any]]:
-        """Capture running keepalive/provision flags across all profiles before silent upgrade."""
+        """Capture running keepalive / provision / deploy flags across all profiles before silent upgrade."""
         entries: list[dict[str, Any]] = []
         for item in self.get_accounts_snapshot():
             ka_on = bool(item["keepalive"]["running"] and not item["keepalive"]["manual_stopped"])
-            pv_on = bool(item["provision"]["running"])
-            if ka_on or pv_on:
-                entries.append({"id": item["id"], "keepalive": ka_on, "provision": pv_on})
+            dep_on = bool(item["deploy"]["deploying"])
+            pv_on = bool(item["provision"]["provisioning"]) and not dep_on
+            if ka_on or pv_on or dep_on:
+                entries.append({"id": item["id"], "keepalive": ka_on, "provision": pv_on, "deploy": dep_on})
         return entries
 
     def resume_after_upgrade(self, entries: list[dict[str, Any]]) -> None:
@@ -1397,6 +1414,13 @@ class AccountPoolManager:
                 continue
             aid = str(ent.get("id") or "").strip()
             if not aid or not self.get_profile(aid):
+                continue
+            if ent.get("deploy"):
+                # Resume interrupted model deployment directly (deploy_now auto-starts keepalive on finish)
+                try:
+                    self.run_account_action(aid, "deploy_now")
+                except Exception:
+                    pass
                 continue
             if ent.get("keepalive"):
                 try:

@@ -33,10 +33,10 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🛠️ 彻底修复部署永久卡死 & 保活与部署抢占 Jupyter 内核两个根因问题**：
-  - **非阻塞部署监视器与僵尸进程自动强杀**（`keepalive/colab_provision.py`）：将 `_exec_deploy_script` 从阻塞式 `for line in proc.stdout:` 重构为独立读线程 + `queue.Queue` 轮询；彻底修复 `colab-cli` 在 WebSocket 握手超 10 秒抛出 `RuntimeError: Connection was lost.` 后因后台非 daemon WS 线程泄漏导致子进程僵死不退、父部署进程永久卡死的问题（静默 >10 秒立即树杀并自动触发重试），同时增加启动阶段 180 秒无输出卡死保护与 `connection was lost` 瞬断自动重试；
-  - **保活与部署内核互斥防护**（`keepalive/colab_keepalive.py` + `colab_provision.py`）：保活循环与系统守护任务检测到 `pipeline_status.json` 处于 `phase=deploying`（且部署进程存活）时自动跳过挂流，杜绝刚抢到卡在 `[1/4]` 上传阶段被保活流抢占内核导致部署排队卡死；`run_deploy` 在 `[2/4]` 执行前也会二次确认释放内核。
-- **🔒 继承 v1.3.1 Colab 401 鉴权失效 / 缺权限红标提醒与超时死循环止损**，以及 **v1.3.0 Basalt Blackwell 原生加速（NVFP4 / MXFP8 + DFlash 2）**。
+- **🛠️ 修复升级打断部署无法接续 & 残留 `deploying` 状态屏蔽异常自愈两个根因 bug**：
+  - **升级无缝恢复部署任务**（`app/accounts.py`）：应用内一键升级前将运行中的 `deploy` 与 `provision` 状态分别记录；升级重启后若某账号升级前正在部署模型，自动直接续跑 `deploy_now`（而非误调 `provision_start` 导致看到“已有实例”直接跳过），并且部署期间不再抢先拉起空机保活；
+  - **死部署进程状态纠偏与秒级自愈**（`app/accounts.py` + `app/scheduler.py`）：当 `pipeline_status.json` 残留 `phase="deploying"` 但对应 `deploy_pid` 已退出时，快照自动标为 `deploy_interrupted`；调度器以存活 PID 核验的 `deploy.deploying` 为准，不再被残留字符串误导，并在首轮巡检即自动触发「部署中断 · 自动补部署」入池；同时自动忽略上一台旧实例遗留的过期 `deploy_result.json`。
+- **⚡ 继承 v1.3.2 保活/部署内核互斥与僵尸 WebSocket 强杀重试、v1.3.1 Colab 401 红标提醒与止损、v1.3.0 Basalt Blackwell 原生加速**。
 """
 
 

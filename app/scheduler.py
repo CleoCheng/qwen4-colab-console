@@ -319,6 +319,15 @@ class RollingScheduler:
                 return True
         return False
 
+    @staticmethod
+    def _is_actively_deploying(acct: dict[str, Any]) -> bool:
+        """Trust live-PID-verified `deploy.deploying` boolean when present so a stale
+        `phase='deploying'` left on disk after a killed/crashed upgrade never blocks auto-heal."""
+        dep = acct.get("deploy")
+        if isinstance(dep, dict) and "deploying" in dep:
+            return bool(dep.get("deploying"))
+        return RollingScheduler._extract_deploy_phase(acct) == "deploying"
+
     def _evaluate_account_anomaly(
         self,
         acct: dict[str, Any],
@@ -338,7 +347,7 @@ class RollingScheduler:
         dep_info = acct.get("deploy") or {}
         ka_info = acct.get("keepalive") or {}
         is_prov = bool(pv_info.get("provisioning"))
-        is_dep = bool(dep_info.get("deploying") or self._extract_deploy_phase(acct) == "deploying")
+        is_dep = self._is_actively_deploying(acct)
         dep_phase = self._extract_deploy_phase(acct)
         dep_err = str(dep_info.get("error") or "").strip()
 
@@ -407,11 +416,15 @@ class RollingScheduler:
             rec = self._unpooled_since.get(aid)
             unpooled_s = max(0, int(ts - float(rec["since"]))) if (isinstance(rec, dict) and rec.get("endpoint") == ep) else 0
             attempts = self._get_heal_count(aid, ep)
-            if unpooled_s >= UNPOOLED_DEBOUNCE_S or attempts > 0:
+            interrupted = dep_phase == "deploy_interrupted"
+            if unpooled_s >= UNPOOLED_DEBOUNCE_S or attempts > 0 or interrupted:
                 exhausted = attempts >= MAX_HEAL_ATTEMPTS
                 mins = max(1, unpooled_s // 60)
                 if exhausted:
                     msg = f"在线实例持续未入池且连续 {MAX_HEAL_ATTEMPTS} 次自动重部署失败，已停止空机保活，建议检查日志或释放实例"
+                elif interrupted and unpooled_s < UNPOOLED_DEBOUNCE_S:
+                    retry_txt = f"已重试 {attempts}/{MAX_HEAL_ATTEMPTS} 次" if attempts else "将立即自动补部署入池"
+                    msg = f"实例在线但上次部署被中断（如升级或重启）· {retry_txt}"
                 else:
                     retry_txt = f"已重试 {attempts}/{MAX_HEAL_ATTEMPTS} 次" if attempts else "将自动重部署并重连隧道"
                     msg = f"实例在线已持续 {mins} 分钟未接入网关（可能部署中断或隧道掉线）· {retry_txt}"
@@ -420,7 +433,11 @@ class RollingScheduler:
                     "email": email,
                     "code": "online_not_in_pool",
                     "severity": "critical" if exhausted else "error",
-                    "title": "多次入池失败 · 建议释放" if exhausted else f"在线未入池 ({mins}m)",
+                    "title": (
+                        "多次入池失败 · 建议释放"
+                        if exhausted
+                        else ("部署中断 · 自动补部署" if (interrupted and unpooled_s < UNPOOLED_DEBOUNCE_S) else f"在线未入池 ({mins}m)")
+                    ),
                     "message": msg,
                     "since_s": unpooled_s,
                     "attempts": attempts,
@@ -641,7 +658,7 @@ class RollingScheduler:
                 pv_info = a.get("provision") or {}
                 ka_info = a.get("keepalive") or {}
                 dep_phase = self._extract_deploy_phase(a)
-                is_dep = bool(dep_info.get("deploying") or dep_phase == "deploying")
+                is_dep = self._is_actively_deploying(a)
                 is_prov = bool(pv_info.get("provisioning"))
 
                 if has_sess and not is_dep and not is_prov:
@@ -677,11 +694,11 @@ class RollingScheduler:
                     sess = a.get("sessions") or []
                     dep_info = a.get("deploy") or {}
                     dep_phase = self._extract_deploy_phase(a)
-                    is_dep = bool(dep_info.get("deploying") or dep_phase == "deploying")
+                    is_dep = self._is_actively_deploying(a)
                     ka_info = a.get("keepalive") or {}
                     if not sess or is_dep or ka_info.get("running") or ka_info.get("manual_stopped"):
                         continue
-                    if dep_phase == "deploy_failed":
+                    if dep_phase in ("deploy_failed", "deploy_interrupted"):
                         continue
                     if gateway_enabled is True and gateway_reachable and not bool(a.get("gateway_healthy")) and not bool(dep_info.get("deployed")):
                         continue

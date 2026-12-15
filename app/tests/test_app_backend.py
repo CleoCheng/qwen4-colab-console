@@ -2060,4 +2060,104 @@ def test_keepalive_skips_during_active_deploy_and_exec_kills_zombie_ws_thread(tm
     assert "[STALL]" in dep_log2.read_text(encoding="utf-8")
 
 
+def test_upgrade_resumes_deploy_and_dead_deploy_pid_heals_immediately(tmp_path: Path, monkeypatch):
+    """Verify:
+    1. collect_upgrade_resume_state distinguishes deploy vs provision; resume_after_upgrade calls deploy_now.
+    2. Dead deploy_pid in pipeline_status.json turns phase into deploy_interrupted (never stale 'deploying'),
+       ignores stale deploy_result.json older than success.json, and RollingScheduler immediately auto-heals
+       via deploy_now without starting empty-VM keepalive.
+    3. Even raw dict with deploy.deploying=False + phase='deploying' is not treated as actively deploying.
+    """
+    import os
+    from app.backend import OpsController
+    from app.scheduler import RollingScheduler
+
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    meta = ctl.accounts.save_profile_credentials(
+        creds,
+        {"email": "up@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 1500.0},
+    )
+    aid = meta["id"]
+    pdir = ctl.accounts.profile_dir(aid)
+    pstate = pdir / "provisioner_state"
+
+    # Seed active online session
+    ctl.accounts._runtime_cache[aid] = {
+        "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": "gpu-g4-fresh"}],
+        "kernel_state": "IDLE",
+        "account": {"email": "up@example.com", "auth_status": "ok", "balance_cu": 1500.0},
+        "synced": True,
+    }
+
+    # 1. Active deploy (live deploy_pid) -> collect_upgrade_resume_state captures deploy=True, provision=False
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "deploying", "deploy_pid": os.getpid(), "updated_at": "2026-12-15T12:19:52"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctl.accounts._ka, "pid_running", lambda pid, expected_names=None: pid == os.getpid())
+    resume_entries = ctl.accounts.collect_upgrade_resume_state()
+    assert resume_entries == [{"id": aid, "keepalive": False, "provision": False, "deploy": True}]
+
+    ran_actions: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        ctl.accounts,
+        "run_account_action",
+        lambda a_id, act: ran_actions.append((a_id, act)) or {"ok": True},
+    )
+    ctl.accounts.resume_after_upgrade(resume_entries)
+    assert ran_actions == [(aid, "deploy_now")]
+
+    # 2. Dead deploy_pid + stale deploy_result.json older than success.json -> deploy_interrupted & deployed=False
+    old_dep = pstate / "deploy_result.json"
+    old_dep.write_text(json.dumps({"engine": "basalt", "claimed_remote_port": 18169}), encoding="utf-8")
+    os.utime(old_dep, (1_700_000_000, 1_700_000_000))
+    new_succ = pstate / "success.json"
+    new_succ.write_text(json.dumps({"succeeded_at": "2026-12-15T12:19:44+08:00"}), encoding="utf-8")
+    os.utime(new_succ, (1_700_005_000, 1_700_005_000))
+
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "deploying", "deploy_pid": 999999, "updated_at": "2026-12-15T12:19:52"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctl.accounts._ka, "pid_running", lambda pid, expected_names=None: False)
+
+    snaps = ctl.accounts.get_accounts_snapshot(gateway_enabled=True, gateway_nodes=[])
+    acct_snap = snaps[0]
+    assert acct_snap["deploy"]["deploying"] is False
+    assert acct_snap["deploy"]["phase"] == "deploy_interrupted"
+    assert acct_snap["deploy"]["deployed"] is False
+
+    # 3. RollingScheduler immediately heals deploy_interrupted via deploy_now (and does NOT start keepalive)
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched",
+        action_runner=lambda a_id, act: dispatched.append((a_id, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": False,
+            "auto_keepalive_enabled": True,
+            "auto_reprovision_on_drop": False,
+            "auto_heal_anomalies": True,
+        }
+    )
+    sched.tick([acct_snap], now=1_750_000_000.0, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == [(aid, "deploy_now")]
+
+    # 4. Raw stale phase='deploying' with deploying=False must also not fool _is_actively_deploying
+    stale_raw = {
+        "deploy": {"deploying": False, "phase": "deploying"},
+        "provision": {"phase": "deploying"},
+    }
+    assert RollingScheduler._is_actively_deploying(stale_raw) is False
+
+
+
 
