@@ -1627,3 +1627,340 @@ def test_dual_engine_basalt_resolution_config_and_progress(console_server, tmp_p
     assert "21.50 GiB" in prog["detail"]
     assert prog["percent"] >= 58
 
+
+def test_detect_colab_account_401_missing_scopes_and_stale_cache(tmp_path: Path, monkeypatch):
+    """Ensure HTTP 401 on ccu-info is never hidden by cached CU balance, missing colaboratory scope
+    is surfaced, and subsequent HTTP 200 cleanly clears the unauthorized state."""
+    from keepalive import colab_keepalive as ka
+
+    cred_path = tmp_path / "credentials.json"
+    cred_path.write_text(
+        json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rt",
+                "scopes": [
+                    "openid",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                    "https://www.googleapis.com/auth/userinfo.profile",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "colab_account_cache.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "email": "user@example.com",
+                "balance_cu": 2108.27,
+                "fetched_at": 100.0,
+                "error": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert ka.inspect_credentials_file_scopes(cred_path) == ["colaboratory"]
+
+    monkeypatch.setattr(ka, "_sibling_venv_python", lambda _cfg: sys.executable)
+
+    class _Proc:
+        def __init__(self, payload: dict):
+            self.returncode = 0
+            self.stdout = json.dumps(payload) + "\n"
+            self.stderr = ""
+
+    # 1. Live query returns HTTP 401 -> must preserve stale balance AND expose unauthorized + missing_scopes
+    monkeypatch.setattr(
+        ka.subprocess,
+        "run",
+        lambda *a, **kw: _Proc(
+            {
+                "email": "user@example.com",
+                "balance_cu": None,
+                "consumption_rate_hourly": None,
+                "eligible_gpus": [],
+                "ineligible_gpus": [],
+                "http_status": 401,
+                "error": "ccu-info HTTP 401",
+            }
+        ),
+    )
+    cfg = {
+        "colab_account": "user@example.com",
+        "colab_credentials_file": str(cred_path),
+        "proxy_env": {},
+    }
+    res_401 = ka.detect_colab_account(cfg, force_refresh=True, cache_path=cache_path)
+    assert res_401["balance_cu"] == 2108.27
+    assert res_401["balance_stale"] is True
+    assert res_401["auth_status"] == "unauthorized"
+    assert res_401["http_status"] == 401
+    assert res_401["error"] == "ccu-info HTTP 401"
+    assert res_401["missing_scopes"] == ["colaboratory"]
+
+    # Cache file itself persisted unauthorized status so restarts never hide it
+    persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert persisted["auth_status"] == "unauthorized"
+    assert persisted["balance_stale"] is True
+
+    # 2. User re-authorizes with full scopes and ccu-info returns 200 -> clears unauthorized & stale flags
+    cred_path.write_text(
+        json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rt2",
+                "scopes": [
+                    "openid",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                    "https://www.googleapis.com/auth/colaboratory",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ka.subprocess,
+        "run",
+        lambda *a, **kw: _Proc(
+            {
+                "email": "user@example.com",
+                "balance_cu": 2105.5,
+                "consumption_rate_hourly": 0.0,
+                "eligible_gpus": ["G4", "H100"],
+                "ineligible_gpus": [],
+                "http_status": 200,
+                "error": "",
+            }
+        ),
+    )
+    res_ok = ka.detect_colab_account(cfg, force_refresh=True, cache_path=cache_path)
+    assert res_ok["auth_status"] == "ok"
+    assert res_ok["http_status"] == 200
+    assert res_ok["balance_stale"] is False
+    assert res_ok["error"] == ""
+    assert res_ok["missing_scopes"] == []
+    assert res_ok["balance_cu"] == 2105.5
+
+
+def test_provisioner_401_log_detection_verify_and_pipe_drainer(tmp_path: Path, monkeypatch):
+    """Verify colab_provisioner detects 401 in both stdout and colab.log, does not falsely recover
+    when whoami succeeds but Colab API returns 401, and drains large output without pipe deadlock."""
+    import importlib.util
+    import io
+    from datetime import datetime
+
+    script_path = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "colab_provisioner.py"
+    spec = importlib.util.spec_from_file_location("colab_provisioner_test_mod", script_path)
+    assert spec and spec.loader
+    cp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp)
+
+    # 1. Expanded AUTH_BLOCK_RE catches requests/colab-cli 401 patterns
+    assert cp.AUTH_BLOCK_RE.search("requests.exceptions.HTTPError: 401 Client Error: Unauthorized for url")
+    assert cp.AUTH_BLOCK_RE.search("Response: 401 Unauthorized")
+    assert cp.AUTH_BLOCK_RE.search("<title>Error 401 (Unauthorized)!!1</title>")
+    assert not cp.AUTH_BLOCK_RE.search("Backend returned HTTP 503 while allocating G4")
+
+    # 2. _colab_log_recent_401 detects fresh 401, ignores stale 401, and clears on newer 200 OK
+    clog = tmp_path / "colab.log"
+    now_ts = time.time()
+    old_str = datetime.fromtimestamp(now_ts - 600).strftime("%Y-%m-%d %H:%M:%S")
+    cur_str = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S")
+    newer_str = datetime.fromtimestamp(now_ts + 2).strftime("%Y-%m-%d %H:%M:%S")
+
+    clog.write_text(f"{old_str},100 - colab_cli.client - DEBUG - Response: 401 Unauthorized\n", encoding="utf-8")
+    assert cp._colab_log_recent_401(now_ts - 10, log_path_override=clog) == ""
+
+    clog.write_text(
+        f"{old_str},100 - colab_cli.client - DEBUG - Response: 200 OK\n"
+        f"{cur_str},200 - colab_cli.client - DEBUG - Response: 401 Unauthorized\n",
+        encoding="utf-8",
+    )
+    hit = cp._colab_log_recent_401(now_ts - 5, log_path_override=clog)
+    assert "401 Unauthorized" in hit
+
+    clog.write_text(
+        f"{cur_str},200 - colab_cli.client - DEBUG - Response: 401 Unauthorized\n"
+        f"{newer_str},300 - colab_cli.client - DEBUG - Response: 200 OK\n",
+        encoding="utf-8",
+    )
+    assert cp._colab_log_recent_401(now_ts - 5, log_path_override=clog) == ""
+
+    # 3. verify_auth_recovered must NOT return True if whoami passes but `colab sessions` returns 401
+    log_p = tmp_path / "provisioner.log"
+    stop_p = tmp_path / "STOP"
+
+    def _fake_quick_401(_exe, _auth, args, timeout_s=35.0, stdin_text=None):
+        if args == ["whoami"]:
+            return 0, "Email: user@example.com"
+        return 1, "HTTPError: 401 Client Error: Unauthorized"
+
+    monkeypatch.setattr(cp, "_run_quick_colab", _fake_quick_401)
+    monkeypatch.setattr(cp, "_colab_log_recent_401", lambda _ts: "")
+    rec_fail, diag_fail = cp.verify_auth_recovered("colab", "adc", log_p, stop_p, delays=(0.0, 0.0))
+    assert rec_fail is False
+    assert "401" in diag_fail
+
+    def _fake_quick_ok(_exe, _auth, args, timeout_s=35.0, stdin_text=None):
+        if args == ["whoami"]:
+            return 0, "Email: user@example.com"
+        return 0, "[colab] No active sessions found on server."
+
+    monkeypatch.setattr(cp, "_run_quick_colab", _fake_quick_ok)
+    rec_ok, _ = cp.verify_auth_recovered("colab", "adc", log_p, stop_p, delays=(0.0,))
+    assert rec_ok is True
+
+    # 4. _start_pipe_drainer handles >100KB output without losing tail exception text
+    big_text = "HEAD_MARKER\n" + ("x" * 150000) + "\nTAIL_401_UNAUTHORIZED_MARKER"
+    chunks, th = cp._start_pipe_drainer(io.StringIO(big_text), max_chars=4096)
+    th.join(timeout=5.0)
+    joined = "".join(chunks)
+    assert "HEAD_MARKER" in joined
+    assert "TAIL_401_UNAUTHORIZED_MARKER" in joined
+
+
+def test_scheduler_401_autostop_skip_rolling_and_timeout_loop_anomaly(tmp_path: Path):
+    """Verify RollingScheduler raises auth_unauthorized, auto-stops spinning 401 provisioners,
+    excludes 401 accounts from rolling/drop recovery, and flags consecutive timeout loops."""
+    from app.scheduler import RollingScheduler
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path,
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a_401", "a_ok"],
+            "target_concurrent": 1,
+            "auto_keepalive_enabled": False,
+            "auto_reprovision_on_drop": True,
+            "auto_heal_anomalies": True,
+        }
+    )
+
+    def _make(aid, *, auth_status="ok", prov=False, state="", consec_to=0, missing_scopes=None, online=False):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": f"ep-{aid}"}] if online else [],
+            "gateway_healthy": online,
+            "account": {
+                "email": f"{aid}@example.com",
+                "auth_status": auth_status,
+                "http_status": 401 if auth_status == "unauthorized" else 200,
+                "error": "ccu-info HTTP 401" if auth_status == "unauthorized" else "",
+                "missing_scopes": list(missing_scopes or []),
+                "balance_cu": 2000.0,
+            },
+            "provision": {
+                "provisioning": prov,
+                "state": state,
+                "consecutive_timeouts": consec_to,
+                "last_error": "",
+            },
+            "deploy": {"deploying": False, "deployed": False, "phase": "idle", "error": ""},
+            "keepalive": {"running": False, "manual_stopped": False},
+        }
+
+    # 1. a_401 is still provisioning -> scheduler flags auth_unauthorized, auto-stops a_401,
+    #    and picks healthy a_ok in rolling pool instead of a_401!
+    accts = [
+        _make("a_401", auth_status="unauthorized", prov=True, missing_scopes=["colaboratory"]),
+        _make("a_ok", auth_status="ok", prov=False),
+    ]
+    snap = sched.get_snapshot(accts, now=1000.0, gateway_enabled=True, gateway_reachable=True)
+    anom_401 = snap["per_account"]["a_401"]["anomaly"]
+    assert anom_401 is not None
+    assert anom_401["code"] == "auth_unauthorized"
+    assert anom_401["severity"] == "critical"
+    assert "colaboratory" in anom_401["message"]
+
+    sched.tick(accts, now=1000.0, gateway_enabled=True, gateway_reachable=True)
+    assert ("a_401", "provision_stop") in dispatched
+    assert ("a_ok", "provision_start") in dispatched
+
+    # 2. Even when a_401 is idle (stopped), rolling scheduler NEVER picks a_401
+    dispatched.clear()
+    accts_idle_401 = [
+        _make("a_401", auth_status="unauthorized", prov=False, state="blocked_auth"),
+        _make("a_ok", auth_status="ok", prov=True, consec_to=3),
+    ]
+    snap2 = sched.get_snapshot(accts_idle_401, now=1200.0, gateway_enabled=True, gateway_reachable=True)
+    anom_to = snap2["per_account"]["a_ok"]["anomaly"]
+    assert anom_to is not None
+    assert anom_to["code"] == "provision_timeout_loop"
+    assert "3" in anom_to["title"]
+
+    sched.tick(accts_idle_401, now=1200.0, gateway_enabled=True, gateway_reachable=True)
+    assert all(aid != "a_401" for aid, _ in dispatched)
+
+
+def test_account_reauth_clears_blocked_auth_and_batch_skips_401(tmp_path: Path, monkeypatch):
+    """Verify batch provision_start_all skips 401 accounts and saving fresh credentials clears blocked_auth."""
+    from app.backend import OpsController
+
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    bad_creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-bad",
+        "scopes": ["openid", "https://www.googleapis.com/auth/userinfo.email"],
+    }
+    good_creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-good",
+        "scopes": [
+            "openid",
+            "https://www.googleapis.com/auth/userinfo.email",
+            "https://www.googleapis.com/auth/colaboratory",
+        ],
+    }
+    m1 = ctl.accounts.save_profile_credentials(
+        bad_creds,
+        {"email": "bad@example.com", "auth_status": "unauthorized", "http_status": 401, "error": "ccu-info HTTP 401"},
+    )
+    m2 = ctl.accounts.save_profile_credentials(
+        good_creds,
+        {"email": "good@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 500.0},
+    )
+    pstate1 = ctl.accounts.profile_dir(m1["id"]) / "provisioner_state"
+    (pstate1 / "status.json").write_text(json.dumps({"state": "blocked_auth", "last_error": "HTTP 401"}), encoding="utf-8")
+    (pstate1 / "pipeline_status.json").write_text(json.dumps({"phase": "blocked_auth"}), encoding="utf-8")
+
+    started: list[str] = []
+    monkeypatch.setattr(
+        ctl.accounts,
+        "run_account_action",
+        lambda aid, act: started.append(f"{aid}:{act}") or {"ok": True, "message": "ok"},
+    )
+    res = ctl.accounts.run_batch_action("provision_start_all")
+    assert res["ok"] is True
+    assert started == [f"{m2['id']}:provision_start"]
+    assert res["skipped"] == 1
+
+    # Re-authorizing m1 with valid 6-scope creds clears blocked_auth in status.json & pipeline_status.json
+    ctl.accounts.save_profile_credentials(
+        good_creds,
+        {"email": "bad@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 1200.0, "error": ""},
+    )
+    st_after = json.loads((pstate1 / "status.json").read_text(encoding="utf-8"))
+    pipe_after = json.loads((pstate1 / "pipeline_status.json").read_text(encoding="utf-8"))
+    assert st_after["state"] == "reauthorized"
+    assert pipe_after["phase"] == "idle"
+    snaps = {x["id"]: x for x in ctl.accounts.get_accounts_snapshot()}
+    assert snaps[m1["id"]]["account"]["missing_scopes"] == []
+    assert snaps[m1["id"]]["account"]["auth_status"] == "ok"
+
+

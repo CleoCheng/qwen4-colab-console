@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,11 +42,21 @@ SESSION_LINE_RE = re.compile(
 )
 
 AUTH_BLOCK_RE = re.compile(
-    r"(?:http\s*(?:error\s*)?401\b|invalid_grant|refresherror|"
-    r"enter the authorization code|eoferror|no valid default credentials|"
-    r"unauthorized_client|token has been expired or revoked)",
+    r"(?:http\s*(?:error\s*)?401\b|httperror:\s*401\b|"
+    r"\b401\s+(?:client\s+error|unauthorized)\b|\berror\s+401\b|"
+    r"invalid_grant|refresherror|enter the authorization code|eoferror|"
+    r"no valid default credentials|unauthorized_client|"
+    r"token has been expired or revoked)",
     re.IGNORECASE,
 )
+
+COLAB_LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(?:,\d+)?\s+-")
+COLAB_LOG_401_RE = re.compile(
+    r"(?:Response:\s*401\s+Unauthorized|Error\s+401\s*\(Unauthorized\)|"
+    r'HTTP/1\.[01]"\s+401\b|invalid_grant|unauthorized_client)',
+    re.IGNORECASE,
+)
+COLAB_LOG_200_RE = re.compile(r"Response:\s*200\s+OK", re.IGNORECASE)
 
 VERIFY_BLOCK_RE = re.compile(
     r"(?:recaptcha|hcaptcha|captcha|verify you are human|"
@@ -177,9 +188,99 @@ def _base_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
+    # Prevent Typer/Rich from emitting giant 10KB traceback boxes that fill the 4KB Windows pipe buffer.
+    env["_TYPER_STANDARD_TRACEBACK"] = "1"
+    env["RICH_DISABLE"] = "1"
     if extra:
         env.update(extra)
     return env
+
+
+def _resolve_colab_cli_log_path(log_path_override: Optional[Path] = None) -> Path:
+    if log_path_override is not None:
+        return Path(log_path_override)
+    home = (os.environ.get("USERPROFILE") or os.environ.get("HOME") or "").strip()
+    base = Path(home) if home else Path.home()
+    return base / ".config" / "colab-cli" / "colab.log"
+
+
+def _colab_log_recent_401(since_ts: float, log_path_override: Optional[Path] = None) -> str:
+    """Inspect the isolated profile's colab-cli debug log for recent HTTP 401 Unauthorized responses.
+    Returns a concise diagnostic string if a 401 occurred after `since_ts` without a later 200 OK."""
+    log_p = _resolve_colab_cli_log_path(log_path_override)
+    try:
+        st = log_p.stat()
+    except OSError:
+        return ""
+    if st.st_mtime < (since_ts - 2.0):
+        return ""
+    try:
+        with log_p.open("rb") as fh:
+            size = st.st_size
+            if size > 24576:
+                fh.seek(size - 24576)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    cur_ts: Optional[float] = None
+    saw_ts = False
+    last_401_ts = -1.0
+    last_401_line = ""
+    last_200_ts = -1.0
+    cutoff = since_ts - 3.0
+
+    for raw_line in tail.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = COLAB_LOG_TS_RE.match(line)
+        if m:
+            saw_ts = True
+            try:
+                cur_ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+            except ValueError:
+                pass
+        in_window = (cur_ts >= cutoff) if cur_ts is not None else (not saw_ts)
+        if not in_window:
+            continue
+        if COLAB_LOG_401_RE.search(line):
+            last_401_ts = cur_ts if cur_ts is not None else st.st_mtime
+            last_401_line = line[:180]
+        elif COLAB_LOG_200_RE.search(line):
+            last_200_ts = cur_ts if cur_ts is not None else st.st_mtime
+
+    if last_401_ts >= 0.0 and last_401_ts >= last_200_ts:
+        return f"Colab backend HTTP 401 Unauthorized (colab.log: {last_401_line})"
+    return ""
+
+
+def _start_pipe_drainer(stream: Any, max_chars: int = 65536) -> tuple[list[str], threading.Thread]:
+    """Continuously drain a child process stdout pipe in a background thread so large tracebacks
+    never deadlock on the 4KB Windows pipe buffer, retaining both head and tail if oversized."""
+    buf: list[str] = []
+
+    def _reader() -> None:
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                buf.append(chunk)
+                total += len(chunk)
+                if total > max_chars * 2:
+                    joined = "".join(buf)
+                    half = max_chars // 2
+                    kept = joined[:half] + "\n...[truncated]...\n" + joined[-half:]
+                    buf[:] = [kept]
+                    total = len(kept)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reader, name="colab-stdout-drain", daemon=True)
+    t.start()
+    return buf, t
 
 
 def _load_json_config(path: Optional[Path]) -> dict[str, Any]:
@@ -317,12 +418,17 @@ def check_target_session(
     session_prefix: str,
 ) -> tuple[Optional[dict[str, str]], list[dict[str, str]], Optional[str], str]:
     """Return (matched_session, all_sessions, block_reason, raw_output)."""
+    check_ts = time.time()
     rc, out = _run_quick_colab(colab_exe, auth, ["sessions"], timeout_s=35.0)
     if AUTH_BLOCK_RE.search(out):
         return None, [], "blocked_auth", out
     if VERIFY_BLOCK_RE.search(out):
         return None, [], "blocked_verification", out
     if rc != 0:
+        log_401 = _colab_log_recent_401(check_ts)
+        if log_401:
+            combined = f"{out} | {log_401}".strip(" |")
+            return None, [], "blocked_auth", combined
         return None, [], None, out
 
     all_sessions = parse_sessions_output(out)
@@ -399,9 +505,11 @@ def verify_auth_recovered(
 ) -> tuple[bool, str]:
     """Confirm whether an apparent auth error is transient (e.g. token refresh network blip).
 
-    `colab-cli` falls back to interactive `input()` on *any* `creds.refresh()` exception,
-    which raises `EOFError` under stdin=DEVNULL even when the refresh token is still valid.
-    Returns (recovered, last_whoami_output).
+    IMPORTANT: `colab whoami` only calls Google OAuth `/userinfo`, which still succeeds even when
+    Colab rejects `/tun/m/*` with HTTP 401 (e.g., token missing `colaboratory` scope or revoked).
+    Therefore recovery requires BOTH `colab whoami` AND a real Colab API call (`colab sessions`)
+    to succeed without HTTP 401.
+    Returns (recovered, last_diagnostic_output).
     """
     last_out = ""
     for idx, wait_s in enumerate(delays, 1):
@@ -411,15 +519,26 @@ def verify_auth_recovered(
         last_out = out
         if rc == 0 and "Email:" in out:
             email_line = next((l.strip() for l in out.splitlines() if "Email:" in l), "ok")
+            sess_ts = time.time()
+            s_rc, s_out = _run_quick_colab(colab_exe, auth, ["sessions"], timeout_s=35.0)
+            log_401 = _colab_log_recent_401(sess_ts)
+            if s_rc == 0 and not AUTH_BLOCK_RE.search(s_out) and not log_401:
+                _append_log(
+                    log_path,
+                    f"Transient auth refresh blip recovered on check #{idx} ({email_line}, sessions OK); continuing.",
+                )
+                return True, out
+            reason = log_401 or " | ".join(l.strip() for l in s_out.splitlines() if l.strip())[-280:] or f"sessions rc={s_rc}"
+            last_out = f"{email_line} | Colab backend unauthorized: {reason}"
             _append_log(
                 log_path,
-                f"Transient auth refresh blip recovered on whoami check #{idx} ({email_line}); continuing.",
+                f"Auth check #{idx}/{len(delays)}: whoami OK ({email_line}) but Colab API rejected (rc={s_rc}): {reason[:260]}",
             )
-            return True, out
+            continue
         _append_log(
             log_path,
             f"Auth check #{idx}/{len(delays)} failed (rc={rc}): "
-            + " | ".join(l.strip() for l in out.splitlines() if l.strip())[:300],
+            + " | ".join(l.strip() for l in out.splitlines() if l.strip())[-300:],
         )
     return False, last_out
 
@@ -543,6 +662,7 @@ def main() -> int:
     rejected_gpus: list[str] = []
     attempt = _count_prior_attempts(jsonl_path)
     run_attempts = 0
+    consecutive_timeouts = 0
     gpu_cursor = attempt % len(target_gpu_list)
 
     def save_status(**updates: Any) -> None:
@@ -557,6 +677,7 @@ def main() -> int:
             "timeout_range_s": [args.min_timeout, args.max_timeout],
             "max_attempts": args.max_attempts,
             "attempt": attempt,
+            "consecutive_timeouts": consecutive_timeouts,
             "auth": args.auth,
         }
         payload.update(updates)
@@ -646,6 +767,7 @@ def main() -> int:
             timeout_s = random.randint(args.min_timeout, args.max_timeout)
             session_name = f"{args.session_prefix}-{gpu.lower()}"
             attempt_started_iso = _now_iso()
+            attempt_wall_ts = time.time()
             t0 = time.monotonic()
 
             cmd = [
@@ -692,6 +814,11 @@ def main() -> int:
                 **_no_window_kwargs(),
             )
 
+            out_chunks: list[str] = []
+            drain_thread: Optional[threading.Thread] = None
+            if proc.stdout is not None:
+                out_chunks, drain_thread = _start_pipe_drainer(proc.stdout)
+
             timed_out = False
             interrupted = False
             while proc.poll() is None:
@@ -707,12 +834,9 @@ def main() -> int:
                 time.sleep(0.5)
 
             elapsed_s = round(time.monotonic() - t0, 2)
-            out = ""
-            if proc.stdout is not None:
-                try:
-                    out = (proc.stdout.read() or "").strip()
-                except Exception:
-                    out = ""
+            if drain_thread is not None:
+                drain_thread.join(timeout=5.0)
+            out = "".join(out_chunks).strip()
             rc = proc.returncode if proc.returncode is not None else -1
 
             if interrupted:
@@ -726,9 +850,13 @@ def main() -> int:
 
             compact_out = " | ".join(line.strip() for line in out.splitlines() if line.strip())
             if len(compact_out) > 800:
-                compact_out = compact_out[:800] + "..."
+                compact_out = compact_out[:360] + " ... " + compact_out[-420:]
 
             outcome = "success" if rc == 0 else ("cancelled_timeout" if timed_out else "failed")
+            if outcome == "cancelled_timeout":
+                consecutive_timeouts += 1
+            else:
+                consecutive_timeouts = 0
             _append_log(
                 log_path,
                 f"Attempt #{attempt} [{gpu}] -> {outcome} (rc={rc}, elapsed={elapsed_s}s/{timeout_s}s) | {compact_out}",
@@ -763,21 +891,23 @@ def main() -> int:
                     f"Warning: `colab new` exited 0 but `colab sessions` did not list target GPU yet: {raw_sess}",
                 )
 
-            if block == "blocked_auth" or (block is None and AUTH_BLOCK_RE.search(out)):
-                auth_detail = raw_sess if block == "blocked_auth" else compact_out
-                compact_detail = " | ".join(l.strip() for l in auth_detail.splitlines() if l.strip())[:500]
+            log_401 = _colab_log_recent_401(attempt_wall_ts) if (rc != 0 or timed_out) else ""
+            if block == "blocked_auth" or (block is None and (AUTH_BLOCK_RE.search(out) or bool(log_401))):
+                auth_detail = raw_sess if block == "blocked_auth" else (log_401 or compact_out)
+                compact_detail = " | ".join(l.strip() for l in auth_detail.splitlines() if l.strip())[-500:]
                 _append_log(
                     log_path,
-                    f"Possible auth refresh hiccup after Attempt #{attempt}: {compact_detail}",
+                    f"Possible auth/401 error after Attempt #{attempt}: {compact_detail}",
                 )
                 recovered, whoami_out = verify_auth_recovered(
                     colab_exe, args.auth, log_path, stop_file
                 )
                 if not recovered:
-                    _append_log(log_path, f"STOPPED (blocked_auth): {compact_detail} || whoami: {whoami_out[:300]}")
+                    _append_log(log_path, f"STOPPED (blocked_auth): {compact_detail} || verify: {whoami_out[:300]}")
                     save_status(
                         state="blocked_auth",
-                        last_event=f"Attempt #{attempt}: blocked_auth (confirmed after 3 checks)",
+                        last_outcome=outcome,
+                        last_event=f"Attempt #{attempt}: blocked_auth (HTTP 401/鉴权失效，已自动停止抢占)",
                         last_error=f"{compact_detail} || {whoami_out[:300]}",
                     )
                     return 2

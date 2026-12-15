@@ -638,6 +638,8 @@ class OpsController:
         """Push local Colab account's live CU balance to the gateway (account-scoped)."""
         if not bool(cfg.get("gateway_enabled", True)):
             return False
+        if acct_info.get("balance_stale") or acct_info.get("auth_status") == "unauthorized":
+            return False
         email = str(acct_info.get("email") or "").strip()
         bal = acct_info.get("balance_cu")
         if not email or bal is None:
@@ -731,7 +733,7 @@ class OpsController:
                     gateway_reachable=gw_reachable,
                 )
                 for ev in tick_actions:
-                    if ev.get("action") in ("deploy_now", "keepalive_cleanup"):
+                    if ev.get("action") in ("deploy_now", "keepalive_cleanup", "provision_stop"):
                         self._record_event(f"anomaly_{ev['action']}", bool(ev.get("ok")), str(ev.get("reason") or ""))
             except Exception:
                 pass
@@ -1069,6 +1071,12 @@ class OpsController:
             "active_sessions": sum(len(a.get("sessions") or []) for a in accounts_list),
             "keepalive_running": sum(1 for a in accounts_list if (a.get("keepalive") or {}).get("running")),
             "gateway_online": sum(1 for a in accounts_list if a.get("gateway_healthy")),
+            "auth_error": sum(
+                1
+                for a in accounts_list
+                if (a.get("account") or {}).get("auth_status") == "unauthorized"
+                or (a.get("provision") or {}).get("state") == "blocked_auth"
+            ),
             "total_balance_cu": round(acct_total_cu, 2) if acct_has_cu else None,
             "default_focus_id": default_focus_id,
         }
@@ -1566,15 +1574,18 @@ class OpsController:
         bal = acct.get("balance_cu")
         bal_str = f" · 剩余 {float(bal):.2f} CU" if bal is not None else ""
         mode_lbl = "跨设备同步令牌导入" if res.get("mode") == "portable_token" else "Google 授权码绑定"
+        warning = str(res.get("warning") or "").strip()
         msg = f"{mode_lbl}成功：{masked}{bal_str}"
+        if warning:
+            msg = f"{msg}（{warning}）"
         try:
-            if email and bal is not None:
+            if email and bal is not None and not acct.get("balance_stale"):
                 self._push_local_account_balance(ka.load_config(), acct, force=True)
         except Exception:
             pass
         self._record_event("accounts_bind", True, msg)
         self.trigger_remote_refresh()
-        return {**res, "message": msg}
+        return {**res, "message": msg, "warning": warning}
 
     def accounts_export_token(self, account_id: str) -> dict[str, Any]:
         return self.accounts.export_portable_token(account_id)

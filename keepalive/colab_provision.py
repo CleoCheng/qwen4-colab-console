@@ -979,9 +979,27 @@ def _run_pipeline(cfg, extra_args=None):
         stop_f = sd / "STOP"
         success_f = sd / "success.json"
         if rc != 0 or stop_f.exists() or not success_f.exists():
-            phase = "stopped" if stop_f.exists() else ("failed" if rc != 0 else "stopped")
+            prov_state = ""
+            prov_err = ""
+            try:
+                st_f = sd / "status.json"
+                if st_f.exists():
+                    st_data = json.loads(st_f.read_text(encoding="utf-8-sig"))
+                    if isinstance(st_data, dict):
+                        prov_state = str(st_data.get("state") or "")
+                        prov_err = str(st_data.get("last_error") or "")[:300]
+            except (OSError, ValueError):
+                pass
+            if stop_f.exists():
+                phase = "stopped"
+            elif prov_state == "blocked_auth":
+                phase = "blocked_auth"
+            elif rc != 0:
+                phase = "failed"
+            else:
+                phase = "stopped"
             wlog("流水线在抢占阶段结束 (rc=%s, phase=%s)，不触发自动部署" % (rc, phase))
-            _write_pipeline_status(cfg, phase, provision_rc=rc)
+            _write_pipeline_status(cfg, phase, provision_rc=rc, error=prov_err)
             return
 
         # 重读最新配置（允许用户在抢占等待期间随时修改 auto_deploy / auto_keepalive）

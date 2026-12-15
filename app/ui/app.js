@@ -922,6 +922,7 @@
     const fHasSess = Boolean((focused?.sessions || []).length > 0);
     const fIsDep = Boolean(focused?.deploy?.deploying || activePhase === "deploying");
     const fIsProv = Boolean(focused?.provision?.provisioning);
+    const fIsAuthErr = Boolean(focused && isAccountAuthErr(focused));
     const fIsDeployed = Boolean(focused?.deploy?.deployed || focused?.gateway_healthy);
     const fNeedsDeploy = fHasSess && !fIsDep && (!fIsDeployed || (!isStandalone && !focused?.gateway_healthy));
     const fKaRun = Boolean(focused?.keepalive?.running);
@@ -955,6 +956,11 @@
         btnProvStart.className = "btn btn-online-done btn-xs";
         btnProvStart.textContent = "✓ 已有实例";
         btnProvStart.title = "当前账号已持有在线 GPU 实例，无需重复抢占；如需换机请使用「停旧抢新」";
+      } else if (fIsAuthErr) {
+        btnProvStart.disabled = true;
+        btnProvStart.className = "btn btn-danger-outline btn-xs";
+        btnProvStart.textContent = "🔒 鉴权失效 (401)";
+        btnProvStart.title = "该账号 Colab 鉴权已失效 (HTTP 401)，请在左侧账号卡片点击「🔑 重授权」重新绑定";
       } else {
         btnProvStart.disabled = fLocked;
         btnProvStart.className = "btn btn-primary btn-xs";
@@ -1080,6 +1086,18 @@
     renderAccountsPool(snap);
   }
 
+  function isAccountAuthErr(a) {
+    if (!a) return false;
+    const acct = a.account || {};
+    const pvInfo = a.provision || {};
+    const anom = a.rolling?.anomaly || null;
+    if (acct.auth_status === "unauthorized" || acct.http_status === 401 || acct.http_status === 403) return true;
+    if (pvInfo.state === "blocked_auth" || pvInfo.phase === "blocked_auth") return true;
+    if (anom && anom.code === "auth_unauthorized") return true;
+    const errTxt = `${acct.error || ""} ${pvInfo.last_error || ""}`.toLowerCase();
+    return /http\s*401|401\s+unauthorized|invalid_grant|unauthorized_client/.test(errTxt);
+  }
+
   function renderAccountsPool(snap) {
     const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
     const summary = snap.accounts_summary || {};
@@ -1113,7 +1131,12 @@
 
     // Update top batch toolbar buttons cleanly based on actual account pool states
     const idleCount = accounts.filter(
-      (a) => a.enabled !== false && !(a.sessions || []).length && !a.provision?.provisioning && !(a.deploy?.deploying || a.provision?.phase === "deploying")
+      (a) =>
+        a.enabled !== false &&
+        !isAccountAuthErr(a) &&
+        !(a.sessions || []).length &&
+        !a.provision?.provisioning &&
+        !(a.deploy?.deploying || a.provision?.phase === "deploying")
     ).length;
     const provCount = accounts.filter((a) => Boolean(a.provision?.provisioning)).length;
     const onlineCount = accounts.filter((a) => (a.sessions || []).length > 0).length;
@@ -1207,6 +1230,15 @@
         const revealed = !state.privacyMode || state.revealedAccounts.has(revKey);
         const shownEmail = revealed ? (a.email || aid) : maskAccount(a.email || aid);
 
+        const acctSyncing = isAccountSyncing(a, snap);
+        const acctLocked = isAccountActionLocked(a, snap);
+        const lockAttr = acctLocked ? "disabled" : "";
+        const anom = acctSyncing ? null : (a.rolling?.anomaly || null);
+        const isAuthErr = !acctSyncing && isAccountAuthErr(a);
+        const missingScopes = Array.isArray(acct.missing_scopes) ? acct.missing_scopes : [];
+        const consecTimeouts = Number(pvInfo.consecutive_timeouts || 0);
+        const isTimeoutLoop = !acctSyncing && !isAuthErr && isProvisioning && (consecTimeouts >= 3 || anom?.code === "provision_timeout_loop");
+
         const hasBal = acct.balance_cu != null && Number.isFinite(Number(acct.balance_cu));
         const balNum = hasBal ? Number(acct.balance_cu) : null;
         const rateNum = acct.consumption_rate_hourly != null ? Number(acct.consumption_rate_hourly) : null;
@@ -1215,20 +1247,28 @@
         const rateHtml = rateNum && rateNum > 0
           ? `<span class="cu-rate"><span class="cu-sep">·</span><span class="cu-rate-num">${rateNum.toFixed(1)}</span><span class="cu-rate-unit">/h</span></span>`
           : "";
-        const cuPill = hasBal
-          ? `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>`
-          : (acct.error
-              ? `<span class="rt-tag rt-tag-err" title="${escHtml(acct.error)}">⚠ 积分查询失败</span>`
-              : `<span class="rt-tag">积分查询中</span>`);
+        let cuPill = "";
+        if (isAuthErr) {
+          const errHint = acct.error || pvInfo.last_error || "Colab 接口返回 HTTP 401 未授权";
+          const staleCu = hasBal
+            ? `<span class="cu-pill cu-stale" title="上次缓存积分（当前 401 未授权，余额已停止更新）"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span></span>`
+            : "";
+          cuPill = `${staleCu}<span class="rt-tag rt-tag-err" title="${escHtml(errHint)}">⚠ 401 未授权</span>`;
+        } else if (hasBal) {
+          const scopeWarn = missingScopes.length > 0
+            ? `<span class="rt-tag rt-tag-warn" title="当前 OAuth 令牌缺少 ${escHtml(missingScopes.join(", "))} 权限，可能随时触发 401；建议点击「重授权」并勾选全部权限复选框">⚠ 缺权限</span>`
+            : "";
+          cuPill = `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>${scopeWarn}`;
+        } else {
+          cuPill = acct.error
+            ? `<span class="rt-tag rt-tag-err" title="${escHtml(acct.error)}">⚠ 积分查询失败</span>`
+            : `<span class="rt-tag">积分查询中</span>`;
+        }
 
         const gpusElig = Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length
           ? `<span class="rt-tag">${escHtml(acct.eligible_gpus.join("/"))}</span>`
           : "";
 
-        const acctSyncing = isAccountSyncing(a, snap);
-        const acctLocked = isAccountActionLocked(a, snap);
-        const lockAttr = acctLocked ? "disabled" : "";
-        const anom = acctSyncing ? null : (a.rolling?.anomaly || null);
         let statusBadge = `<span class="cluster-pill pill-idle">待命</span>`;
         if (acctSyncing) {
           const hintTxt = isDeploying
@@ -1239,13 +1279,18 @@
             ? "抢占中"
             : "";
           statusBadge = `<span class="cluster-pill pill-syncing" title="${escHtml(SYNC_LOCK_TIP)}">↻ 同步中${hintTxt ? ` · ${escHtml(hintTxt)}` : "..."}</span>`;
+        } else if (isAuthErr && !hasSess) {
+          const authTip = anom?.message || acct.error || pvInfo.last_error || "Colab 鉴权失效 (HTTP 401)，请重新授权并勾选全部权限";
+          statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(authTip)}">🔒 鉴权失效 (401)</span>`;
         } else if (isDeploying) {
           const pctTxt = dp?.percent != null ? ` ${dp.percent}%` : "";
           statusBadge = `<span class="cluster-pill pill-deploying">⚙ 部署中${escHtml(pctTxt)}</span>`;
         } else if (hasSess) {
           const s0 = sess[0];
           const hwTxt = s0.hardware || "GPU";
-          if (anom && anom.code === "deploy_failed_online") {
+          if (isAuthErr) {
+            statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(anom?.message || "Colab 鉴权失效 (401)")}">⚠ 在线 · 鉴权异常 (401)</span>`;
+          } else if (anom && anom.code === "deploy_failed_online") {
             statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(anom.message)}">⚠ 部署失败 (空机)</span>`;
           } else if (!isStandalone && !a.gateway_healthy) {
             const cls = anom && anom.exhausted ? "pill-err" : "pill-warn";
@@ -1256,7 +1301,11 @@
         } else if (isProvisioning) {
           const att = pvInfo.attempt ? `#${pvInfo.attempt}` : "";
           const cg = pvInfo.current_gpu ? ` ${pvInfo.current_gpu}` : "";
-          statusBadge = `<span class="cluster-pill pill-warn">抢占中 ${escHtml(att)}${escHtml(cg)}</span>`;
+          if (isTimeoutLoop) {
+            statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(anom?.message || `连续 ${consecTimeouts} 次抢占超时`)}">⚠ 抢占超时 (${consecTimeouts}次)</span>`;
+          } else {
+            statusBadge = `<span class="cluster-pill pill-warn">抢占中 ${escHtml(att)}${escHtml(cg)}</span>`;
+          }
         } else if (pvInfo.phase === "deploy_failed") {
           statusBadge = `<span class="cluster-pill pill-err">部署失败</span>`;
         } else if (a.error) {
@@ -1307,9 +1356,15 @@
           btnSlot1 = `<button type="button" class="btn btn-online-done btn-xs" disabled title="实例已分配，模型正在自动部署中">✓ 已抢到</button>`;
         } else if (hasSess) {
           btnSlot1 = `<button type="button" class="btn btn-warn-outline btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="release_reprovision" data-acct-confirm="确认立即释放 ${escHtml(shownEmail)} 当前的 ${escHtml(s0Hw)} 实例 (${escHtml(s0Name)}) 并立刻重新抢占？（会先停保活、释放旧实例并马上启动新一轮抢占与部署）" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "快到期时一键释放当前实例并立即重启抢占")}">↻ 释放重抢</button>`;
+        } else if (isAuthErr) {
+          btnSlot1 = `<button type="button" class="btn btn-danger btn-xs" data-reauth-acct="${escHtml(a.email || aid)}" title="Colab 鉴权失效 (401)：点击重新生成 Google 授权链接并绑定，请勾选全部权限复选框">🔑 重授权</button>`;
         } else {
           btnSlot1 = `<button type="button" class="btn btn-primary btn-xs" ${lockAttr} data-acct-id="${escHtml(aid)}" data-acct-act="provision_start" title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "启动抢占")}">▶ 抢占</button>`;
         }
+        const btnReauthExtra =
+          !acctSyncing && !isDeploying && ((isAuthErr && (isProvisioning || hasSess)) || (!isAuthErr && missingScopes.length > 0))
+            ? `<button type="button" class="btn ${isAuthErr ? "btn-danger" : "btn-warn-outline"} btn-xs" data-reauth-acct="${escHtml(a.email || aid)}" title="重新生成 Google 授权链接并勾选全部权限复选框（包含 Google Colaboratory）">🔑 重授权</button>`
+            : "";
 
         let btnSlot2 = "";
         if (isDeploying) {
@@ -1362,8 +1417,13 @@
           a.proxy ? `代理:${a.proxy}` : "",
           kaTxt,
         ].filter(Boolean);
+        const cardStateCls = [
+          isFocused ? "focused" : "",
+          acctSyncing || state.resumingSync ? "is-syncing" : "",
+          isAuthErr ? "is-auth-err" : (isTimeoutLoop ? "is-timeout-warn" : ""),
+        ].filter(Boolean).join(" ");
         return `
-          <div class="acct-card ${isFocused ? "focused" : ""} ${acctSyncing || state.resumingSync ? "is-syncing" : ""}" data-select-acct-card="${escHtml(aid)}">
+          <div class="acct-card ${cardStateCls}" data-select-acct-card="${escHtml(aid)}">
             <div class="acct-card-top">
               <div class="acct-id-wrap">
                 <input type="checkbox" class="acct-roll-chk" data-roll-chk="${escHtml(aid)}" ${inRoll ? "checked" : ""} ${lockAttr} title="${escHtml(acctLocked ? SYNC_LOCK_TIP : "勾选加入滚动抢占队列")}" />
@@ -1382,6 +1442,7 @@
             <div class="acct-foot-row">
               <div class="acct-actions">
                 ${btnSlot1}
+                ${btnReauthExtra}
                 ${btnSlot2}
                 ${btnSlot3}
                 ${btnRelease}
@@ -1633,6 +1694,11 @@
     if (batchBtn) {
       if (batchBtn.disabled || isPoolBatchLocked(state.lastSnapshot)) return;
       executeAccountAction("all", batchBtn.dataset.acctBatch);
+      return;
+    }
+    const reauthBtn = e.target.closest("[data-reauth-acct]");
+    if (reauthBtn) {
+      openColabAuthModal(reauthBtn.dataset.reauthAcct || "");
       return;
     }
     const expBtn = e.target.closest("[data-acct-export]");
@@ -2003,7 +2069,7 @@
     }
   }
 
-  async function openColabAuthModal() {
+  async function openColabAuthModal(reauthEmail = "") {
     const modal = document.getElementById("colab-auth-modal");
     const codeInp = document.getElementById("auth-code-input");
     codeInp.value = "";
@@ -2016,11 +2082,27 @@
     const expBox = document.getElementById("auth-portable-result");
     if (expBox) expBox.style.display = "none";
     state.lastBoundPortableToken = "";
-    setAuthFeedback("");
+    const targetEmail = typeof reauthEmail === "string" ? reauthEmail.trim() : "";
+    if (targetEmail) {
+      const shownTarget = state.privacyMode ? maskAccount(targetEmail) : targetEmail;
+      setAuthFeedback(
+        `正在为 ${shownTarget} 重新授权：请在浏览器登录该 Google 账号后，务必勾选「全部权限复选框」（包含 Google Colaboratory）再复制授权码回来绑定。`,
+        "ok"
+      );
+    } else {
+      setAuthFeedback("");
+    }
     refreshAuthModalAccountBox();
     modal.style.display = "flex";
-    if (!document.getElementById("auth-url-box").value.startsWith("https://")) {
+    if (targetEmail || !document.getElementById("auth-url-box").value.startsWith("https://")) {
       await generateColabAuthUrl();
+      if (targetEmail) {
+        const shownTarget = state.privacyMode ? maskAccount(targetEmail) : targetEmail;
+        setAuthFeedback(
+          `正在为 ${shownTarget} 重新授权：请在浏览器登录该 Google 账号后，务必勾选「全部权限复选框」（包含 Google Colaboratory）再复制授权码回来绑定。`,
+          "ok"
+        );
+      }
     }
   }
 
@@ -2029,7 +2111,7 @@
   }
 
   document.querySelectorAll("[data-open-auth-modal]").forEach((btn) => {
-    btn.addEventListener("click", openColabAuthModal);
+    btn.addEventListener("click", () => openColabAuthModal(""));
   });
   document.getElementById("btn-auth-close")?.addEventListener("click", closeColabAuthModal);
   document.getElementById("colab-auth-modal")?.addEventListener("click", (e) => {
@@ -2094,7 +2176,7 @@
         state.focusedAccountId = res.profile.id;
       }
       closeColabAuthModal();
-      showToast(res.message || "账号绑定成功！", "ok");
+      showToast(res.message || "账号绑定成功！", res.warning ? "err" : "ok");
       await pollSnapshot();
       refreshAuthModalAccountBox();
     } catch (err) {

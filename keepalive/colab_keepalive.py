@@ -444,6 +444,74 @@ def run_colab(args, cfg, stdin_text=None, timeout=STATUS_TIMEOUT):
 COLAB_SESSIONS_JSON = Path.home() / ".config" / "colab-cli" / "sessions.json"
 
 
+REQUIRED_COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory"
+
+_AUTH_ERR_HINT_RE = re.compile(
+    r"(?:http\s*(?:error\s*)?401\b|\b401\s+(?:unauthorized|client\s+error)\b|"
+    r"ccu-info\s+http\s+40[13]\b|invalid_grant|unauthorized_client|"
+    r"token\s+has\s+been\s+expired\s+or\s+revoked|refresherror)",
+    re.IGNORECASE,
+)
+
+
+def inspect_credentials_scopes(raw_creds):
+    """Return list of missing required Colab OAuth scope short names when scopes metadata is present."""
+    if not isinstance(raw_creds, dict):
+        return []
+    scopes = raw_creds.get("scopes")
+    if not isinstance(scopes, list) or not scopes:
+        return []
+    clean = {str(s).strip() for s in scopes if str(s).strip()}
+    if not clean:
+        return []
+    missing = []
+    if REQUIRED_COLAB_SCOPE not in clean:
+        missing.append("colaboratory")
+    return missing
+
+
+def inspect_credentials_file_scopes(cred_path):
+    """Safely inspect scopes stored in an authorized_user credentials JSON file."""
+    p_str = str(cred_path or "").strip()
+    if not p_str:
+        return []
+    try:
+        p = Path(p_str)
+        if not p.exists():
+            return []
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        return inspect_credentials_scopes(raw)
+    except (OSError, ValueError):
+        return []
+
+
+def _classify_auth_status(http_status, error_text):
+    if http_status == 200:
+        return "ok"
+    if http_status in (401, 403):
+        return "unauthorized"
+    if error_text and _AUTH_ERR_HINT_RE.search(str(error_text)):
+        return "unauthorized"
+    return "error" if error_text else ""
+
+
+def _build_scope_or_auth_warning(missing_scopes, acct_info):
+    missing = list(missing_scopes or [])
+    auth_st = str((acct_info or {}).get("auth_status") or "").strip().lower()
+    http_st = (acct_info or {}).get("http_status")
+    if missing:
+        return (
+            "警告：该授权令牌缺少 Google Colab (colaboratory) 权限，可能触发 HTTP 401 导致无法抢占或查询余额。"
+            "请重新生成授权链接并在 Google 授权页勾选全部权限复选框。"
+        )
+    if auth_st == "unauthorized" or http_st in (401, 403):
+        return (
+            f"警告：Colab 后端返回 HTTP {http_st or 401} 未授权，当前账号可能无法正常抢占。"
+            "请确认已在 Google 授权页勾选全部权限，并在浏览器打开 colab.research.google.com 检查账号状态。"
+        )
+    return ""
+
+
 _REFRESH_AUTH_USER_SNIPPET = (
     "def _refresh_authorized_user(raw_c):\n"
     "    raw_clean = dict(raw_c)\n"
@@ -469,6 +537,8 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
     default OS keyring OAuth2 credentials."""
     now = time.time()
     override_acct = str(cfg.get("colab_account") or "").strip()
+    cred_file = str(cfg.get("colab_credentials_file") or "").strip()
+    missing_scopes = inspect_credentials_file_scopes(cred_file)
     cpath = Path(cache_path) if cache_path else ACCOUNT_CACHE
     prev_cached = None
     if cpath.exists():
@@ -476,11 +546,32 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
             cached = json.loads(cpath.read_text(encoding="utf-8-sig"))
             if isinstance(cached, dict):
                 prev_cached = cached
-                eff_ttl = ttl_s if cached.get("balance_cu") is not None else min(ttl_s, 30)
-                if not force_refresh and (now - float(cached.get("fetched_at") or 0.0)) < eff_ttl:
-                    if override_acct and not cached.get("email"):
-                        cached["email"] = override_acct
-                    return cached
+                cached_auth_err = (
+                    cached.get("auth_status") == "unauthorized"
+                    or cached.get("http_status") in (401, 403)
+                    or bool(_AUTH_ERR_HINT_RE.search(str(cached.get("error") or "")))
+                )
+                eff_ttl = (
+                    min(ttl_s, 30)
+                    if (cached.get("balance_cu") is None or cached_auth_err or cached.get("balance_stale"))
+                    else ttl_s
+                )
+                last_check = float(cached.get("checked_at") or cached.get("fetched_at") or 0.0)
+                if not force_refresh and (now - last_check) < eff_ttl:
+                    out_cached = dict(cached)
+                    if override_acct and not out_cached.get("email"):
+                        out_cached["email"] = override_acct
+                    if missing_scopes and not out_cached.get("missing_scopes"):
+                        out_cached["missing_scopes"] = list(missing_scopes)
+                    elif not out_cached.get("missing_scopes"):
+                        out_cached["missing_scopes"] = []
+                    if not out_cached.get("auth_status"):
+                        out_cached["auth_status"] = (
+                            "unauthorized"
+                            if cached_auth_err
+                            else ("ok" if out_cached.get("balance_cu") is not None else "")
+                        )
+                    return out_cached
         except (OSError, ValueError):
             pass
 
@@ -492,7 +583,12 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
         "eligible_gpus": [],
         "ineligible_gpus": [],
         "fetched_at": round(now, 1),
+        "checked_at": round(now, 1),
         "error": "",
+        "http_status": None,
+        "auth_status": "",
+        "missing_scopes": list(missing_scopes),
+        "balance_stale": False,
     }
     if not py_exe:
         return result
@@ -510,7 +606,7 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
         "    sess = AuthorizedSession(creds)\n"
         "else:\n"
         "    sess = ca.get_credentials()\n"
-        "out = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': [], 'error': ''}\n"
+        "out = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': [], 'http_status': None, 'error': ''}\n"
         "try:\n"
         "    u = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=10).json()\n"
         "    out['email'] = str(u.get('email') or '').strip()\n"
@@ -519,6 +615,7 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
         "try:\n"
         "    r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
         "                 headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=10)\n"
+        "    out['http_status'] = int(r.status_code)\n"
         "    if r.status_code != 200:\n"
         "        out['error'] = f'ccu-info HTTP {r.status_code}'\n"
         "    else:\n"
@@ -554,25 +651,39 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
                 result.update(parsed)
                 if override_acct and not result.get("email"):
                     result["email"] = override_acct
-                if result.get("balance_cu") is not None or not (prev_cached and prev_cached.get("balance_cu") is not None):
-                    try:
-                        cpath.parent.mkdir(parents=True, exist_ok=True)
-                        cpath.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    except OSError:
-                        pass
         else:
             err_lines = [ln.strip() for ln in ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines() if ln.strip()]
             result["error"] = (err_lines[-1] if err_lines else f"exit code {p.returncode}")[:240]
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
+
+    result["missing_scopes"] = list(missing_scopes)
+    result["auth_status"] = _classify_auth_status(result.get("http_status"), result.get("error"))
+    if result.get("balance_cu") is not None and not result.get("auth_status"):
+        result["auth_status"] = "ok"
+
+    final_out = result
     if result.get("balance_cu") is None and prev_cached and prev_cached.get("balance_cu") is not None:
         fallback = dict(prev_cached)
         if override_acct and not fallback.get("email"):
             fallback["email"] = override_acct
-        if result.get("error"):
-            fallback["error"] = result["error"]
-        return fallback
-    return result
+        fallback["error"] = result.get("error") or ""
+        fallback["http_status"] = result.get("http_status")
+        fallback["auth_status"] = result.get("auth_status") or ""
+        fallback["missing_scopes"] = list(missing_scopes)
+        fallback["checked_at"] = round(now, 1)
+        fallback["balance_stale"] = True
+        final_out = fallback
+
+    if final_out.get("balance_cu") is not None or final_out.get("auth_status") == "unauthorized" or not (
+        prev_cached and prev_cached.get("balance_cu") is not None
+    ):
+        try:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            cpath.write_text(json.dumps(final_out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return final_out
 
 
 PORTABLE_TOKEN_PREFIX = "qwen4-auth-v1:"
@@ -761,7 +872,7 @@ def oauth_exchange_code_to_creds(cfg, raw_code, code_verifier="", save_keyring=F
         "    ca._save_token_to_keyring(creds_json_str)\n"
         "    ca._remove_legacy_token()\n"
         "sess = AuthorizedSession(creds)\n"
-        "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
+        "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': [], 'http_status': None, 'error': ''}\n"
         "try:\n"
         "    u = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=12).json()\n"
         "    acct['email'] = str(u.get('email') or '').strip()\n"
@@ -770,18 +881,22 @@ def oauth_exchange_code_to_creds(cfg, raw_code, code_verifier="", save_keyring=F
         "try:\n"
         "    r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
         "                 headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)\n"
-        "    txt = r.text\n"
-        "    if txt.startswith(\")]}'\"):\n"
-        "        txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
-        "    d = json.loads(txt)\n"
-        "    if 'currentBalance' in d:\n"
-        "        acct['balance_cu'] = round(float(d['currentBalance']), 2)\n"
-        "    if 'consumptionRateHourly' in d:\n"
-        "        acct['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
-        "    acct['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
-        "    acct['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
-        "except Exception:\n"
-        "    pass\n"
+        "    acct['http_status'] = int(r.status_code)\n"
+        "    if r.status_code != 200:\n"
+        "        acct['error'] = f'ccu-info HTTP {r.status_code}'\n"
+        "    else:\n"
+        "        txt = r.text\n"
+        "        if txt.startswith(\")]}'\"):\n"
+        "            txt = txt.split('\\n', 1)[1] if '\\n' in txt else txt[4:]\n"
+        "        d = json.loads(txt)\n"
+        "        if 'currentBalance' in d:\n"
+        "            acct['balance_cu'] = round(float(d['currentBalance']), 2)\n"
+        "        if 'consumptionRateHourly' in d:\n"
+        "            acct['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
+        "        acct['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
+        "        acct['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
+        "except Exception as exc:\n"
+        "    acct['error'] = f'ccu-info: {type(exc).__name__}: {exc}'\n"
         "print(json.dumps({'credentials': json.loads(creds_json_str), 'account': acct}, ensure_ascii=False))\n"
     )
     ok, data = _run_venv_json_helper(
@@ -795,13 +910,22 @@ def oauth_exchange_code_to_creds(cfg, raw_code, code_verifier="", save_keyring=F
     norm = normalize_authorized_user_creds(data.get("credentials"))
     if not norm:
         return {"ok": False, "error": "Google 未返回 refresh_token，请重新生成链接并确认同意全部权限。"}
+    now_ts = round(time.time(), 1)
+    missing_scopes = inspect_credentials_scopes(norm)
     acct = data.get("account") if isinstance(data.get("account"), dict) else {}
-    acct["fetched_at"] = round(time.time(), 1)
+    acct["fetched_at"] = now_ts
+    acct["checked_at"] = now_ts
+    acct["missing_scopes"] = missing_scopes
+    acct["auth_status"] = _classify_auth_status(acct.get("http_status"), acct.get("error"))
+    acct["balance_stale"] = False
+    warning = _build_scope_or_auth_warning(missing_scopes, acct)
     return {
         "ok": True,
         "credentials": norm,
         "account": acct,
         "portable_token": encode_portable_token(norm),
+        "missing_scopes": missing_scopes,
+        "warning": warning,
     }
 
 
@@ -818,12 +942,13 @@ def oauth_validate_credentials(cfg, creds_dict):
         "raw_c = json.loads(sys.stdin.read())\n"
         "creds = _refresh_authorized_user(raw_c)\n"
         "sess = AuthorizedSession(creds)\n"
-        "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': []}\n"
+        "acct = {'email': '', 'balance_cu': None, 'consumption_rate_hourly': None, 'eligible_gpus': [], 'ineligible_gpus': [], 'http_status': None, 'error': ''}\n"
         "u_resp = sess.get('https://www.googleapis.com/oauth2/v2/userinfo', timeout=12)\n"
         "if u_resp.status_code == 200:\n"
         "    acct['email'] = str(u_resp.json().get('email') or '').strip()\n"
         "r = sess.get('https://colab.research.google.com/tun/m/ccu-info?authuser=0',\n"
         "             headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)\n"
+        "acct['http_status'] = int(r.status_code)\n"
         "if r.status_code == 200:\n"
         "    txt = r.text\n"
         "    if txt.startswith(\")]}'\"):\n"
@@ -835,18 +960,29 @@ def oauth_validate_credentials(cfg, creds_dict):
         "        acct['consumption_rate_hourly'] = round(float(d['consumptionRateHourly']), 2)\n"
         "    acct['eligible_gpus'] = list(d.get('eligibleGpus') or [])\n"
         "    acct['ineligible_gpus'] = list(d.get('ineligibleGpus') or [])\n"
+        "else:\n"
+        "    acct['error'] = f'ccu-info HTTP {r.status_code}'\n"
         "print(json.dumps({'account': acct}, ensure_ascii=False))\n"
     )
     ok, data = _run_venv_json_helper(cfg, snippet, stdin_obj=norm, timeout=30)
     if not ok:
         return {"ok": False, "error": f"同步令牌验证失败（可能已被 Google 撤销或代理不可达）: {data}"}
+    now_ts = round(time.time(), 1)
+    missing_scopes = inspect_credentials_scopes(norm)
     acct = data.get("account") if isinstance(data.get("account"), dict) else {}
-    acct["fetched_at"] = round(time.time(), 1)
+    acct["fetched_at"] = now_ts
+    acct["checked_at"] = now_ts
+    acct["missing_scopes"] = missing_scopes
+    acct["auth_status"] = _classify_auth_status(acct.get("http_status"), acct.get("error"))
+    acct["balance_stale"] = False
+    warning = _build_scope_or_auth_warning(missing_scopes, acct)
     return {
         "ok": True,
         "credentials": norm,
         "account": acct,
         "portable_token": encode_portable_token(norm),
+        "missing_scopes": missing_scopes,
+        "warning": warning,
     }
 
 

@@ -33,14 +33,12 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🚀 新增 NVIDIA Blackwell 原生推理引擎 `Basalt`（NVFP4 / MXFP8 + DFlash 2 极速加速）**：
-  - 支持在配置页「推理引擎」一键切换 **`智能加速 (auto)` / `Basalt 原生` / `llama.cpp 通用`**：在 **Colab G4（RTX PRO 6000 Blackwell, `sm_120`）** 上自动部署官方预编译 `Basalt v0.7.3`（免编译 ~2 秒装完），非 Blackwell 显卡（如 H100 `sm_90`）自动无感回退 `llama.cpp`；
-  - 实测同机同题（`OpenUncensored` 破甲版 Qwen4-35B-A3B）生成速度从 `239 tok/s` 跃升至 **`606 tok/s`（~2.54x）**，显存占用从 `75.4 GiB` 骤降至 **`21.7 GiB`**，支持开出 **512K × 2 槽（1M 总上下文）**、原生 OpenAI / Anthropic `/v1/messages` 工具调用、Vision 视觉与 RAM 对话前缀缓存；
-  - 内置 4 套 Basalt 模型包预设（`OpenUncensored 校准 NVFP4 + Q8Dense + DFlash2`、`SC117 Abliterated NVFP4`、`SC117 Abliterated MXFP8 近无损`、官方原版）及 `dflash2 / dmtp / mtp / off` 投机解码与 `nvfp4` KV 选项；
-  - 新增直连 HTTPS `curl -C -` 断点续传下载回退，彻底规避 Colab 共享 IP 下载 HF 权重触发 Xet CDN 429 限流问题。
-- **🌐 多节点网关全面兼容 Basalt**（`dreammeet_gateway.py`）：
-  - 兼容 Basalt `/slots` 字符串状态（`"idle"` / `"decoding"` / `"prefill"`，修复旧版把 `"idle"` 误计为忙碌槽位问题）、`/health` 的 `loaded` 校验与 `/props` 引擎/NVFP4/MXFP8 识别；控制台节点卡片新增 **`⚡ Basalt`** 与 **`DFLASH2 / DMTP 加速`** 徽章。
-- **⚡ 继承 v1.2.7 加载提速与防误触锁定**：重启热缓存 + 并发轮询（~15s → ~2.4–3.4s）以及启动/切回应用期间写操作按钮全链路锁定。
+- **🔒 新增 Colab 401 鉴权失效 & 缺权限全链路检测与自动止损（彻底杜绝超时死循环）**：
+  - **抢占引擎修复管道阻塞与 401 识别**（`colab_provisioner.py`）：修复 Windows 下 `colab-cli` 大段异常堆栈填满 4KB stdout 管道导致每轮卡死 150 秒超时（`cancelled_timeout`）的问题；新增后台非阻塞管道读取线程、`colab.log` 实时 401 回扫以及真接口复检（不再仅靠 `colab whoami` 误判恢复），确认 HTTP 401 后立即以 `blocked_auth` 优雅停抢，不再彻夜空转；
+  - **积分查询与绑定阶段权限校验**（`colab_keepalive.py`）：识别缺失 `https://www.googleapis.com/auth/colaboratory` 权限的 OAuth 令牌与 `ccu-info HTTP 401` 状态，即使命中旧积分缓存也绝不掩盖 401 报错（同时保留上次缓存余额并标示已过期）；新绑定令牌若缺权限将立即弹窗提醒；
+  - **调度器自动停抢与跳过**（`app/scheduler.py`）：新增 **`auth_unauthorized`（鉴权失效 401）** 与 **`provision_timeout_loop`（连续 3 次抢占超时）** 异常监测，自动停止仍在空转的 401 抢占进程，并将失效账号自动移出滚动抢占 / 断线重抢 / 批量「抢占空闲」调度队列；
+  - **控制台醒目红标与一键「🔑 重授权」**（`app/ui/`）：401 失效账号卡片高亮红色边框，顶部显示 **`🔒 鉴权失效 (401)`** 与 **`⚠ 401 未授权`** 徽章（缺权限显示 **`⚠ 缺权限`**），并提供一键 **`🔑 重授权`** 按钮直接拉起重新授权流程，重新绑定后自动清除阻断状态。
+- **🚀 继承 v1.3.0 Basalt Blackwell 原生加速（NVFP4 / MXFP8 + DFlash 2）与全平台无损自动升级**。
 """
 
 

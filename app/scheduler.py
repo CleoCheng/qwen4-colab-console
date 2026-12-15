@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -66,6 +67,14 @@ OFFLINE_KA_DEBOUNCE_S = 120.0
 HEAL_DEPLOY_FAILED_COOLDOWN_S = 180.0
 HEAL_UNPOOLED_COOLDOWN_S = 300.0
 MAX_HEAL_ATTEMPTS = 3
+TIMEOUT_LOOP_THRESHOLD = 3
+
+_AUTH_ERR_RE = re.compile(
+    r"(?:http\s*(?:error\s*)?401\b|\b401\s+(?:unauthorized|client\s+error)\b|"
+    r"ccu-info\s+http\s+40[13]\b|invalid_grant|unauthorized_client|"
+    r"token\s+has\s+been\s+expired\s+or\s+revoked|blocked_auth)",
+    re.IGNORECASE,
+)
 
 
 def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -295,6 +304,21 @@ class RollingScheduler:
         self._heal_attempts[aid] = {"endpoint": ep, "count": cnt, "last_at": ts}
         return cnt
 
+    @staticmethod
+    def _is_auth_unauthorized(acct: dict[str, Any]) -> bool:
+        acct_info = acct.get("account") if isinstance(acct.get("account"), dict) else {}
+        pv_info = acct.get("provision") if isinstance(acct.get("provision"), dict) else {}
+        if acct_info.get("auth_status") == "unauthorized":
+            return True
+        if acct_info.get("http_status") in (401, 403):
+            return True
+        if pv_info.get("state") == "blocked_auth" or pv_info.get("phase") == "blocked_auth":
+            return True
+        for txt in (acct_info.get("error"), acct.get("error"), pv_info.get("last_error")):
+            if txt and _AUTH_ERR_RE.search(str(txt)):
+                return True
+        return False
+
     def _evaluate_account_anomaly(
         self,
         acct: dict[str, Any],
@@ -309,6 +333,7 @@ class RollingScheduler:
         sess = acct.get("sessions") or []
         has_sess = len(sess) > 0
         ep = str(sess[0].get("endpoint") or sess[0].get("name") or "active") if has_sess else ""
+        acct_info = acct.get("account") if isinstance(acct.get("account"), dict) else {}
         pv_info = acct.get("provision") or {}
         dep_info = acct.get("deploy") or {}
         ka_info = acct.get("keepalive") or {}
@@ -316,6 +341,34 @@ class RollingScheduler:
         is_dep = bool(dep_info.get("deploying") or self._extract_deploy_phase(acct) == "deploying")
         dep_phase = self._extract_deploy_phase(acct)
         dep_err = str(dep_info.get("error") or "").strip()
+
+        # 0. Colab HTTP 401 / OAuth authorization revoked or missing required colaboratory scope
+        if self._is_auth_unauthorized(acct):
+            missing = acct_info.get("missing_scopes") if isinstance(acct_info.get("missing_scopes"), list) else []
+            if "colaboratory" in missing:
+                msg = (
+                    "Google 授权令牌缺少 colaboratory 权限（Colab 返回 401），无法抢占或查询余额；"
+                    "请点击「🔑 重授权」并在 Google 授权页勾选全部权限复选框"
+                )
+            else:
+                msg = (
+                    "Colab 接口返回 401 未授权（授权过期/被撤销或账号受限），"
+                    "已阻止无效抢占空转；请点击「🔑 重授权」重新绑定或检查 Colab 网页端"
+                )
+            return {
+                "account_id": aid,
+                "email": email,
+                "code": "auth_unauthorized",
+                "severity": "critical",
+                "title": "鉴权失效 (401)",
+                "message": msg,
+                "since_s": 0,
+                "attempts": 0,
+                "max_attempts": 0,
+                "exhausted": True,
+                "burning_cu": False,
+                "endpoint": ep,
+            }
 
         # 1. Online GPU stuck in deploy_failed -> burning CU with no model serving
         if has_sess and not is_dep and not is_prov and dep_phase == "deploy_failed":
@@ -392,6 +445,31 @@ class RollingScheduler:
                     "since_s": off_s,
                     "attempts": 0,
                     "max_attempts": 1,
+                    "exhausted": False,
+                    "burning_cu": False,
+                    "endpoint": "",
+                }
+
+        # 4. Provisioner stuck in consecutive timeout loop (abnormal compared to fast ~35s 503 polling)
+        if is_prov and not has_sess and not is_dep:
+            try:
+                consec_to = int(pv_info.get("consecutive_timeouts") or 0)
+            except (TypeError, ValueError):
+                consec_to = 0
+            if consec_to >= TIMEOUT_LOOP_THRESHOLD:
+                return {
+                    "account_id": aid,
+                    "email": email,
+                    "code": "provision_timeout_loop",
+                    "severity": "warn",
+                    "title": f"抢占持续超时 ({consec_to}次)",
+                    "message": (
+                        f"已连续 {consec_to} 轮抢占均超时（正常无卡应约 35s 返回 503），"
+                        "请检查代理连通性、账号鉴权状态或点击「日志」排查"
+                    ),
+                    "since_s": 0,
+                    "attempts": consec_to,
+                    "max_attempts": TIMEOUT_LOOP_THRESHOLD,
                     "exhausted": False,
                     "burning_cu": False,
                     "endpoint": "",
@@ -647,8 +725,9 @@ class RollingScheduler:
                         if max_h > 0.0 and age_h >= max_h:
                             hard_expired_list.append((age_s, aid))
                     elif is_in_flight:
-                        in_flight_pool.append(aid)
-                    else:
+                        if not self._is_auth_unauthorized(a):
+                            in_flight_pool.append(aid)
+                    elif not self._is_auth_unauthorized(a):
                         idle_pool.append(aid)
 
                 # 3a. Retire hard-expired accounts ONLY while maintaining >= target_concurrent online!
@@ -720,7 +799,7 @@ class RollingScheduler:
                     if cfg["enabled"] and aid in pool_set:
                         continue
                     a = acct_map.get(aid)
-                    if not a or not a.get("enabled", True):
+                    if not a or not a.get("enabled", True) or self._is_auth_unauthorized(a):
                         continue
                     if self._can_fire(aid, "provision_start", ts, cooldown_s=60.0):
                         em = a.get("email") or aid
@@ -746,7 +825,18 @@ class RollingScheduler:
                     ep = anom.get("endpoint") or ""
                     ka_running = bool((a.get("keepalive") or {}).get("running"))
 
-                    if code == "deploy_failed_online":
+                    if code == "auth_unauthorized":
+                        if bool((a.get("provision") or {}).get("provisioning")) and self._can_fire(
+                            aid, "provision_stop", ts, cooldown_s=90.0
+                        ):
+                            actions_to_run.append(
+                                (
+                                    aid,
+                                    "provision_stop",
+                                    f"异常止损: {em} Colab 鉴权失效 (401)，已自动停止无效抢占轮询，请点击「重授权」重新绑定",
+                                )
+                            )
+                    elif code == "deploy_failed_online":
                         if not anom["exhausted"]:
                             if self._can_fire(aid, "heal_deploy", ts, cooldown_s=HEAL_DEPLOY_FAILED_COOLDOWN_S):
                                 cnt = self._bump_heal_count(aid, ep, ts)

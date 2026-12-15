@@ -352,15 +352,52 @@ class AccountPoolManager:
             (pdir / sub).mkdir(parents=True, exist_ok=True)
         _write_json(pdir / "credentials.json", norm, private=True)
         _write_json(pdir / "profile.json", meta)
-        if isinstance(account_info, dict) and (account_info.get("email") or account_info.get("balance_cu") is not None):
+        missing_scopes = (
+            self._ka.inspect_credentials_scopes(norm)
+            if hasattr(self._ka, "inspect_credentials_scopes")
+            else []
+        )
+        if isinstance(account_info, dict) and (
+            account_info.get("email")
+            or account_info.get("balance_cu") is not None
+            or account_info.get("auth_status")
+            or missing_scopes
+        ):
             acct_cache = dict(account_info)
             acct_cache.setdefault("fetched_at", round(time.time(), 1))
+            acct_cache.setdefault("checked_at", round(time.time(), 1))
+            acct_cache["missing_scopes"] = list(missing_scopes)
+            acct_cache.setdefault("balance_stale", False)
             _write_json(pdir / "keepalive" / "colab_account_cache.json", acct_cache)
             with self._lock:
                 cur = dict(self._runtime_cache.get(acct_id) or {})
                 cur["account"] = acct_cache
                 cur["updated_at"] = now
                 self._runtime_cache[acct_id] = cur
+
+        # Clear stale blocked_auth status when user re-authorizes with a valid token
+        if (account_info or {}).get("auth_status") != "unauthorized":
+            pstate = pdir / "provisioner_state"
+            st_p = pstate / "status.json"
+            old_st = _read_json(st_p)
+            if isinstance(old_st, dict) and old_st.get("state") == "blocked_auth":
+                old_st["state"] = "reauthorized"
+                old_st["last_error"] = ""
+                old_st["last_event"] = "已重新授权，可重新启动抢占"
+                old_st["consecutive_timeouts"] = 0
+                try:
+                    _write_json(st_p, old_st)
+                except OSError:
+                    pass
+            pipe_p = pstate / "pipeline_status.json"
+            old_pipe = _read_json(pipe_p)
+            if isinstance(old_pipe, dict) and old_pipe.get("phase") == "blocked_auth":
+                old_pipe["phase"] = "idle"
+                old_pipe["error"] = ""
+                try:
+                    _write_json(pipe_p, old_pipe)
+                except OSError:
+                    pass
 
         self.sync_profile_config(acct_id)
         return meta
@@ -430,6 +467,8 @@ class AccountPoolManager:
                 "profile": meta,
                 "account": res.get("account") or {},
                 "portable_token": res.get("portable_token") or "",
+                "missing_scopes": list(res.get("missing_scopes") or []),
+                "warning": str(res.get("warning") or ""),
             }
 
         # 2. Otherwise exchange one-time Google authorization code via PKCE
@@ -454,6 +493,8 @@ class AccountPoolManager:
             "profile": meta,
             "account": res.get("account") or {},
             "portable_token": res.get("portable_token") or "",
+            "missing_scopes": list(res.get("missing_scopes") or []),
+            "warning": str(res.get("warning") or ""),
         }
 
     def export_portable_token(self, account_id: str) -> dict[str, Any]:
@@ -651,11 +692,18 @@ class AccountPoolManager:
         for prof in profiles:
             st = snap_by_id.get(prof["id"]) or {}
             has_sess = len(st.get("sessions") or []) > 0
-            is_prov = bool((st.get("provision") or {}).get("provisioning"))
+            pv_info = st.get("provision") or {}
+            acct_i = st.get("account") or {}
+            is_prov = bool(pv_info.get("provisioning"))
             is_dep = bool((st.get("deploy") or {}).get("deploying"))
             ka_on = bool((st.get("keepalive") or {}).get("running"))
+            is_auth_err = (
+                acct_i.get("auth_status") == "unauthorized"
+                or pv_info.get("state") == "blocked_auth"
+                or pv_info.get("phase") == "blocked_auth"
+            )
 
-            if action == "provision_start_all" and (has_sess or is_prov or is_dep):
+            if action == "provision_start_all" and (has_sess or is_prov or is_dep or is_auth_err):
                 skipped += 1
                 continue
             if action == "provision_stop_all" and not is_prov:
@@ -1019,6 +1067,8 @@ class AccountPoolManager:
         kernel_state: str,
         pstate: Path,
         ka_dir: Path,
+        prov_state: str = "",
+        auth_unauthorized: bool = False,
     ) -> dict[str, Any]:
         has_sess = len(sessions) > 0
         # Stage 1: Provision GPU (once instance is online or deploying, Stage 1 is DONE!)
@@ -1027,6 +1077,8 @@ class AccountPoolManager:
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": f"在线: {s0.get('hardware') or 'GPU'} ({s0.get('name') or 'session'})"}
         elif is_deploying:
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "done", "detail": "已分配 GPU，正在自动部署"}
+        elif auth_unauthorized or prov_state == "blocked_auth" or phase == "blocked_auth":
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": "鉴权失效 (HTTP 401)，请点击「重授权」重新绑定并勾选全部权限"}
         elif is_provisioning:
             att_s = f"第 #{attempt} 轮" if attempt else "轮询中"
             gpu_s = f" ({current_gpu})" if current_gpu else ""
@@ -1160,11 +1212,16 @@ class AccountPoolManager:
             dep_res = _read_json(pstate / "deploy_result.json") or {}
 
             rt_cache = cache_copy.get(aid) or {}
-            acct_info = rt_cache.get("account") if isinstance(rt_cache.get("account"), dict) else None
+            acct_info = copy.deepcopy(rt_cache.get("account")) if isinstance(rt_cache.get("account"), dict) else None
             if not acct_info:
                 acct_info = _read_json(ka_dir / "colab_account_cache.json") or {"email": meta.get("email", "")}
             if meta.get("email") and not acct_info.get("email"):
                 acct_info["email"] = meta["email"]
+            # Always keep missing_scopes synced with actual on-disk credentials.json
+            if hasattr(self._ka, "inspect_credentials_file_scopes"):
+                disk_missing = self._ka.inspect_credentials_file_scopes(pdir / "credentials.json")
+                if disk_missing or "missing_scopes" not in acct_info:
+                    acct_info["missing_scopes"] = list(disk_missing)
 
             email = str(meta.get("email") or acct_info.get("email") or aid).strip()
             sessions = rt_cache.get("sessions") or []
@@ -1189,6 +1246,19 @@ class AccountPoolManager:
             deploy_progress = self._parse_deploy_progress(pstate, ka_dir, pipe_st) if is_deploying else None
             attempt_n = int(prov_st.get("attempt") or 0)
             cur_gpu = str(prov_st.get("current_gpu") or "")
+            prov_state_str = str(prov_st.get("state") or "")
+            prov_last_err = str(prov_st.get("last_error") or "")
+            prov_last_outcome = str(prov_st.get("last_outcome") or "")
+            try:
+                consec_timeouts = int(prov_st.get("consecutive_timeouts") or 0)
+            except (TypeError, ValueError):
+                consec_timeouts = 0
+            auth_unauth = bool(
+                acct_info.get("auth_status") == "unauthorized"
+                or acct_info.get("http_status") in (401, 403)
+                or prov_state_str == "blocked_auth"
+                or phase == "blocked_auth"
+            )
 
             gw_node = gw_by_email.get(email.lower())
             in_gw = bool(gw_node and gw_node.get("healthy"))
@@ -1211,6 +1281,8 @@ class AccountPoolManager:
                 kernel_state=k_state,
                 pstate=pstate,
                 ka_dir=ka_dir,
+                prov_state=prov_state_str,
+                auth_unauthorized=auth_unauth,
             )
 
             items.append(
@@ -1243,7 +1315,10 @@ class AccountPoolManager:
                         "phase": wf["phase"],
                         "attempt": attempt_n,
                         "current_gpu": cur_gpu,
-                        "state": prov_st.get("state", ""),
+                        "state": prov_state_str,
+                        "last_outcome": prov_last_outcome,
+                        "consecutive_timeouts": consec_timeouts,
+                        "last_error": prov_last_err[:320],
                         "last_event": self._pv._format_log_line(str(prov_st.get("last_event") or "")),
                     },
                     "keepalive": {
