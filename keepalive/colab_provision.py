@@ -36,10 +36,12 @@ provisioner_dir\state\provisioner.log 与 provisioner.out.log。
 import difflib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -481,6 +483,7 @@ def _is_instance_already_serving(cfg, session):
 TRANSIENT_DEPLOY_ERR_PATTERNS = (
     "websocketconnectionclosedexception",
     "socket is already closed",
+    "connection was lost",
     "connectionreseterror",
     "connection reset by peer",
     "brokenpipeerror",
@@ -495,6 +498,16 @@ TRANSIENT_DEPLOY_ERR_PATTERNS = (
     "504 gateway timeout",
     "connection closed",
     "timed out",
+    "[watchdog]",
+    "[stall]",
+)
+
+_DEPLOY_FATAL_LINE_RE = re.compile(
+    r"(?:runtimeerror:\s*connection\s+was\s+lost|"
+    r"websocketconnectionclosedexception|connectionreseterror|connectionabortederror|"
+    r"remotedisconnected|brokenpipeerror|proxyerror|sslerror|"
+    r"readtimeout|connecttimeout|socket\s+is\s+already\s+closed)",
+    re.IGNORECASE,
 )
 
 
@@ -511,12 +524,33 @@ def _session_still_alive(cfg, sess):
     return any(str(s[0]) == str(sess) for s in active)
 
 
-def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True, timeout=1200):
-    """执行 deploy_qwen4.py，支持实时流式打印并写入 state/deploy.log。"""
+def _exec_deploy_script(
+    cfg,
+    session,
+    deploy_script,
+    deploy_log_path,
+    echo=True,
+    timeout=1200,
+    *,
+    zombie_grace_s=10.0,
+    startup_stall_s=180.0,
+):
+    """执行 deploy_qwen4.py，非阻塞读取输出并写入 state/deploy.log。
+
+    关键防护：
+    1. 使用独立读线程 + queue.Queue 轮询，彻底避免 `for line in proc.stdout:` 在子进程静默时
+       永远卡死导致总超时失效；
+    2. `colab-cli` 在 WS 握手超 10s 抛出 `RuntimeError: Connection was lost.` 后，其后台
+       `jupyter_kernel_client` 非 daemon WS 线程可能泄漏使 `colab.exe` 僵死不退；检测到致命断连
+       报错且持续 `zombie_grace_s` 秒无新输出时立即树杀，让外层重试逻辑秒级接管；
+    3. 若超过 `startup_stall_s` 秒未见部署脚本启动横幅 (`=== [`)，判定为内核阻塞/握手卡死并树杀重试。
+    """
     cmd = ([cfg["colab_exe"]] + ka.base_args(cfg)
            + ["exec", "-s", session, "--timeout", "900", "-f", str(deploy_script)])
     env = ka.colab_subprocess_env(cfg)
     env["PYTHONUNBUFFERED"] = "1"
+    env["_TYPER_STANDARD_TRACEBACK"] = "1"
+    env["RICH_DISABLE"] = "1"
     deploy_log_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     with open(deploy_log_path, "w", encoding="utf-8") as lf:
@@ -536,24 +570,95 @@ def _exec_deploy_script(cfg, session, deploy_script, deploy_log_path, echo=True,
             **hide_kw,
         )
         assert proc.stdout is not None
+        line_q = queue.Queue()
+
+        def _pump():
+            try:
+                for raw_ln in proc.stdout:
+                    line_q.put(raw_ln)
+            except Exception:
+                pass
+            finally:
+                line_q.put(None)
+
+        reader = threading.Thread(target=_pump, name="deploy-stdout-pump", daemon=True)
+        reader.start()
+
+        last_line_ts = t0
+        fatal_err_ts = None
+        saw_deploy_banner = False
+        eof = False
         try:
-            for line in proc.stdout:
-                lf.write(line)
-                lf.flush()
-                if echo:
-                    try:
-                        print(line, end="", flush=True)
-                    except Exception:
-                        pass
-                if time.monotonic() - t0 > timeout:
+            while not eof:
+                try:
+                    item = line_q.get(timeout=1.0)
+                except queue.Empty:
+                    item = False
+
+                now_m = time.monotonic()
+                if item is None:
+                    eof = True
+                    break
+                if item is not False:
+                    last_line_ts = now_m
+                    lf.write(item)
+                    lf.flush()
+                    if echo:
+                        try:
+                            print(item, end="", flush=True)
+                        except Exception:
+                            pass
+                    if "=== [" in item or "=== DEPLOY_RESULT_JSON" in item:
+                        saw_deploy_banner = True
+                        fatal_err_ts = None
+                    elif _DEPLOY_FATAL_LINE_RE.search(item):
+                        if fatal_err_ts is None:
+                            fatal_err_ts = now_m
+
+                if (now_m - t0) > timeout:
                     ka.kill_pid(proc.pid, tree=True)
                     lf.write("\n[TIMEOUT] deploy_qwen4.py exceeded %ds\n" % timeout)
+                    lf.flush()
                     return -1
-            proc.wait(timeout=30)
+
+                if fatal_err_ts is not None and (now_m - last_line_ts) >= zombie_grace_s:
+                    if proc.poll() is None:
+                        ka.kill_pid(proc.pid, tree=True)
+                        lf.write(
+                            "\n[WATCHDOG] colab.exe printed fatal connection error and remained silent "
+                            "for %.1fs (leaked WS thread); force-killed PID %d for auto-retry\n"
+                            % (now_m - last_line_ts, proc.pid)
+                        )
+                        lf.flush()
+                        return -3
+
+                if (
+                    startup_stall_s > 0
+                    and not saw_deploy_banner
+                    and (now_m - t0) >= startup_stall_s
+                    and (now_m - last_line_ts) >= min(90.0, startup_stall_s * 0.5)
+                ):
+                    ka.kill_pid(proc.pid, tree=True)
+                    lf.write(
+                        "\n[STALL] deploy_qwen4.py produced no startup banner after %.0fs "
+                        "(kernel busy or WS stalled); force-killed PID %d for auto-retry\n"
+                        % (now_m - t0, proc.pid)
+                    )
+                    lf.flush()
+                    return -4
+
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                ka.kill_pid(proc.pid, tree=True)
+                lf.write("\n[WATCHDOG] colab.exe failed to exit after stdout EOF; force-killed PID %d\n" % proc.pid)
+                lf.flush()
+                return -3
             return proc.returncode
         except Exception as e:
             ka.kill_pid(proc.pid, tree=True)
             lf.write("\n[ERROR] %s: %s\n" % (type(e).__name__, e))
+            lf.flush()
             return -2
 
 
@@ -738,6 +843,21 @@ def run_deploy(
     max_exec_tries = 3
     rc = 1
     for exec_try in range(1, max_exec_tries + 1):
+        # 二次确认内核空闲：防止 [1/4] 上传期间保活流或旧 cell 抢占内核导致 deploy 无限排队
+        late_sid = ka.stream_pid()
+        if late_sid:
+            ka.kill_stream()
+            paused_stream = True
+            _emit("检测到上传期间保活流 (PID %d) 重新挂起，已再次暂停以释放内核" % late_sid)
+            time.sleep(2)
+        tmp_cfg = dict(cfg)
+        tmp_cfg["session"] = sess
+        rst_pre, _ = ka.get_remote_kernel_status(tmp_cfg)
+        if rst_pre == "BUSY":
+            if ka.interrupt_remote_kernel(tmp_cfg):
+                paused_stream = True
+                _emit("执行前检测到远端内核 BUSY，已中断占用 cell 释放内核")
+                time.sleep(2)
         rc = _exec_deploy_script(cfg, sess, deploy_script, deploy_log, echo=echo, timeout=1200)
         if rc == 0:
             break

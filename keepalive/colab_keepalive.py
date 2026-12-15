@@ -1513,12 +1513,16 @@ def kill_stream():
 def kernel_keepalive(cfg, state=None):
     """第 1 层（v2.10 远端实核 + 防误杀自流 + 幽灵 conns 自愈 + IDLE 自愈）：
     - 每轮直接核验远端 /api/kernels/<id> 的真实 execution_state / conns / last_activity；
+    - 正在部署模型 (phase=deploying) 时直接跳过，绝不与 deploy_qwen4.py 抢占 Jupyter 内核；
     - 本地保活流 sid 存活且远端 BUSY 且 conns != 0 -> 绝不因本地 sessions.json 标记清除而误杀；
     - 远端 BUSY 但 conns == 0 -> 孤儿 cell（无 WS 客户端），立即中断并重挂；
     - 本地流不在 (sid is None) 且远端 BUSY + last_activity 停滞超 15 分钟连续 2 轮
       -> 判定为半开幽灵连接 (ghost conns=1)，中断旧 cell 并重挂新保活流。"""
     if state is None:
         state = {"idle_streak": 0, "ghost_busy_streak": 0}
+    if _is_deploying_active(HERE, cfg):
+        say("跳过本轮内核保活：当前实例正在部署模型 (phase=deploying)，避免抢占 Jupyter 内核")
+        return
     sid = stream_pid()
     st, detail = get_status_follow(cfg, force_remote=True)
     if st == "ERR":
@@ -2051,18 +2055,60 @@ def ensure_watchdog_task(quiet=False):
                 pass
 
 
+def _is_deploying_active(ka_dir=None, cfg=None):
+    """检查当前账号是否正处于部署阶段 (pipeline_status.json phase=='deploying' 且部署进程存活)。"""
+    d = Path(ka_dir) if ka_dir is not None else HERE
+    expected = ("python", "qwen4console") if os.name == "nt" else None
+    candidates = []
+    if isinstance(cfg, dict) and cfg.get("provisioner_state_dir"):
+        candidates.append(Path(str(cfg["provisioner_state_dir"])) / "pipeline_status.json")
+    candidates.append(d.parent / "provisioner_state" / "pipeline_status.json")
+    candidates.append(PROVISIONER_DIR / "state" / "pipeline_status.json")
+    seen = set()
+    for p in candidates:
+        key = str(p)
+        if key in seen or not p.exists():
+            continue
+        seen.add(key)
+        try:
+            st = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(st, dict) or st.get("phase") != "deploying":
+            continue
+        for pid_key in ("deploy_pid", "pid"):
+            raw_pid = st.get(pid_key)
+            try:
+                pid_i = int(raw_pid)
+            except (TypeError, ValueError):
+                pid_i = 0
+            if pid_i > 0 and pid_running(pid_i, expected_names=expected):
+                return True
+        # Also honor a live colab_provision.pid wrapper in the same ka_dir
+        wp = d / "colab_provision.pid"
+        if wp.exists():
+            try:
+                wpid = int(wp.read_text(encoding="utf-8-sig").strip())
+                if wpid > 0 and pid_running(wpid, expected_names=expected):
+                    return True
+            except (OSError, ValueError):
+                pass
+    return False
+
+
 def _is_provisioning_active(ka_dir=None):
-    """检查指定保活工作目录是否正处于抢占/部署流水线中，避免守护任务在抢占期间拉起空转保活。"""
+    """检查指定保活工作目录是否正处于抢占/部署流水线中，避免守护任务在抢占或部署期间拉起空转保活。"""
     d = Path(ka_dir) if ka_dir is not None else HERE
     pf = d / "colab_provision.pid"
-    if not pf.exists():
-        return False
-    try:
-        pid = int(pf.read_text(encoding="utf-8-sig").strip())
-    except (OSError, ValueError):
-        return False
     expected = ("python", "qwen4console") if os.name == "nt" else None
-    return bool(pid_running(pid, expected_names=expected))
+    if pf.exists():
+        try:
+            pid = int(pf.read_text(encoding="utf-8-sig").strip())
+            if pid_running(pid, expected_names=expected):
+                return True
+        except (OSError, ValueError):
+            pass
+    return _is_deploying_active(d)
 
 
 def cmd_ensure():

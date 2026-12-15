@@ -1095,6 +1095,7 @@ def test_sync_ccswitch_syncs_claude_desktop_and_preserves_current(tmp_path, monk
 def test_provision_start_cleans_idle_keepalive_and_watchdog_skips(tmp_path, monkeypatch):
     """Ensure starting provisioning cleans stale keepalive + ENABLED marker without writing STOP,
     and watchdog cmd_ensure skips respawning keepalive while colab_provision.pid is alive."""
+    import os
     from keepalive import colab_provision as pv
 
     ka = pv.ka
@@ -1277,6 +1278,7 @@ def test_anomaly_monitor_deploy_failed_unpooled_and_exhausted_stop_keepalive(tmp
 
 def test_deploy_transient_websocket_retry(tmp_path: Path, monkeypatch):
     """Ensure run_deploy automatically retries when deploy_qwen4.py hits a transient WebSocket close."""
+    import os
     from keepalive import colab_provision as pv
 
     ka = pv.ka
@@ -1962,5 +1964,100 @@ def test_account_reauth_clears_blocked_auth_and_batch_skips_401(tmp_path: Path, 
     snaps = {x["id"]: x for x in ctl.accounts.get_accounts_snapshot()}
     assert snaps[m1["id"]]["account"]["missing_scopes"] == []
     assert snaps[m1["id"]]["account"]["auth_status"] == "ok"
+
+
+def test_keepalive_skips_during_active_deploy_and_exec_kills_zombie_ws_thread(tmp_path: Path, monkeypatch):
+    """Verify:
+    1. keepalive skips kernel_keepalive & watchdog cmd_ensure while pipeline_status.json phase=='deploying'.
+    2. _exec_deploy_script uses non-blocking stdout pumping, detects a child that prints
+       'RuntimeError: Connection was lost.' and leaks a thread without exiting, force-kills it
+       within zombie_grace_s, and returns rc=-3 (classified as transient for auto-retry).
+    3. _exec_deploy_script also catches total silent startup stall (rc=-4).
+    """
+    import os
+    from keepalive import colab_provision as pv
+
+    ka = pv.ka
+    ka_dir = tmp_path / "keepalive"
+    pstate = tmp_path / "provisioner_state"
+    ka_dir.mkdir(parents=True)
+    pstate.mkdir(parents=True)
+
+    # 1. Active deploy blocks kernel_keepalive and _is_provisioning_active
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "deploying", "deploy_pid": os.getpid()}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ka, "HERE", ka_dir)
+    monkeypatch.setattr(ka, "LOG_FILE", ka_dir / "colab_keepalive.log")
+    monkeypatch.setattr(ka, "STREAM_PID", ka_dir / "colab_stream.pid")
+    monkeypatch.setattr(ka, "pid_running", lambda pid, expected_names=None: pid == os.getpid())
+
+    attached: list[bool] = []
+    monkeypatch.setattr(ka, "attach_stream", lambda _cfg: attached.append(True) or (123, "ok"))
+    monkeypatch.setattr(ka, "get_status_follow", lambda _cfg, force_remote=True: ("IDLE", "idle"))
+
+    cfg_ka = {"provisioner_state_dir": str(pstate), "session": "auto-g4"}
+    assert ka._is_deploying_active(ka_dir, cfg_ka) is True
+    assert ka._is_provisioning_active(ka_dir) is True
+    ka.kernel_keepalive(cfg_ka)
+    assert attached == []
+
+    # 2. _is_transient_deploy_error covers "Connection was lost" & watchdog/stall markers
+    assert pv._is_transient_deploy_error("RuntimeError: Connection was lost.") is True
+    assert pv._is_transient_deploy_error("[WATCHDOG] force-killed PID 123") is True
+    assert pv._is_transient_deploy_error("[STALL] no startup banner") is True
+
+    # 3. _exec_deploy_script kills zombie child that prints fatal error then hangs silently
+    zombie_script = tmp_path / "zombie_cli.py"
+    zombie_script.write_text(
+        "import sys, time\n"
+        "print('RuntimeError: Connection was lost.', flush=True)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    silent_script = tmp_path / "silent_cli.py"
+    silent_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    # Monkeypatch ka.base_args so _exec_deploy_script launches `sys.executable <helper_script>` directly
+    monkeypatch.setattr(ka, "base_args", lambda _cfg: [str(zombie_script)])
+    dep_log = pstate / "deploy_zombie.log"
+    t0 = time.monotonic()
+    rc_z = pv._exec_deploy_script(
+        {"colab_exe": sys.executable, "proxy_env": {}},
+        "auto-g4",
+        zombie_script,
+        dep_log,
+        echo=False,
+        timeout=20,
+        zombie_grace_s=0.6,
+        startup_stall_s=20.0,
+    )
+    elapsed_z = time.monotonic() - t0
+    assert rc_z == -3
+    assert elapsed_z < 8.0
+    log_txt = dep_log.read_text(encoding="utf-8")
+    assert "Connection was lost." in log_txt
+    assert "[WATCHDOG]" in log_txt
+
+    # 4. _exec_deploy_script kills totally silent hung child via startup_stall_s
+    monkeypatch.setattr(ka, "base_args", lambda _cfg: [str(silent_script)])
+    dep_log2 = pstate / "deploy_stall.log"
+    t1 = time.monotonic()
+    rc_s = pv._exec_deploy_script(
+        {"colab_exe": sys.executable, "proxy_env": {}},
+        "auto-g4",
+        silent_script,
+        dep_log2,
+        echo=False,
+        timeout=20,
+        zombie_grace_s=5.0,
+        startup_stall_s=1.0,
+    )
+    elapsed_s = time.monotonic() - t1
+    assert rc_s == -4
+    assert elapsed_s < 8.0
+    assert "[STALL]" in dep_log2.read_text(encoding="utf-8")
+
 
 

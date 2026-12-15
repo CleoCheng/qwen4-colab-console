@@ -33,12 +33,10 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🔒 新增 Colab 401 鉴权失效 & 缺权限全链路检测与自动止损（彻底杜绝超时死循环）**：
-  - **抢占引擎修复管道阻塞与 401 识别**（`colab_provisioner.py`）：修复 Windows 下 `colab-cli` 大段异常堆栈填满 4KB stdout 管道导致每轮卡死 150 秒超时（`cancelled_timeout`）的问题；新增后台非阻塞管道读取线程、`colab.log` 实时 401 回扫以及真接口复检（不再仅靠 `colab whoami` 误判恢复），确认 HTTP 401 后立即以 `blocked_auth` 优雅停抢，不再彻夜空转；
-  - **积分查询与绑定阶段权限校验**（`colab_keepalive.py`）：识别缺失 `https://www.googleapis.com/auth/colaboratory` 权限的 OAuth 令牌与 `ccu-info HTTP 401` 状态，即使命中旧积分缓存也绝不掩盖 401 报错（同时保留上次缓存余额并标示已过期）；新绑定令牌若缺权限将立即弹窗提醒；
-  - **调度器自动停抢与跳过**（`app/scheduler.py`）：新增 **`auth_unauthorized`（鉴权失效 401）** 与 **`provision_timeout_loop`（连续 3 次抢占超时）** 异常监测，自动停止仍在空转的 401 抢占进程，并将失效账号自动移出滚动抢占 / 断线重抢 / 批量「抢占空闲」调度队列；
-  - **控制台醒目红标与一键「🔑 重授权」**（`app/ui/`）：401 失效账号卡片高亮红色边框，顶部显示 **`🔒 鉴权失效 (401)`** 与 **`⚠ 401 未授权`** 徽章（缺权限显示 **`⚠ 缺权限`**），并提供一键 **`🔑 重授权`** 按钮直接拉起重新授权流程，重新绑定后自动清除阻断状态。
-- **🚀 继承 v1.3.0 Basalt Blackwell 原生加速（NVFP4 / MXFP8 + DFlash 2）与全平台无损自动升级**。
+- **🛠️ 彻底修复部署永久卡死 & 保活与部署抢占 Jupyter 内核两个根因问题**：
+  - **非阻塞部署监视器与僵尸进程自动强杀**（`keepalive/colab_provision.py`）：将 `_exec_deploy_script` 从阻塞式 `for line in proc.stdout:` 重构为独立读线程 + `queue.Queue` 轮询；彻底修复 `colab-cli` 在 WebSocket 握手超 10 秒抛出 `RuntimeError: Connection was lost.` 后因后台非 daemon WS 线程泄漏导致子进程僵死不退、父部署进程永久卡死的问题（静默 >10 秒立即树杀并自动触发重试），同时增加启动阶段 180 秒无输出卡死保护与 `connection was lost` 瞬断自动重试；
+  - **保活与部署内核互斥防护**（`keepalive/colab_keepalive.py` + `colab_provision.py`）：保活循环与系统守护任务检测到 `pipeline_status.json` 处于 `phase=deploying`（且部署进程存活）时自动跳过挂流，杜绝刚抢到卡在 `[1/4]` 上传阶段被保活流抢占内核导致部署排队卡死；`run_deploy` 在 `[2/4]` 执行前也会二次确认释放内核。
+- **🔒 继承 v1.3.1 Colab 401 鉴权失效 / 缺权限红标提醒与超时死循环止损**，以及 **v1.3.0 Basalt Blackwell 原生加速（NVFP4 / MXFP8 + DFlash 2）**。
 """
 
 
