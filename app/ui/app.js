@@ -1094,6 +1094,7 @@
     if (acct.auth_status === "unauthorized" || acct.http_status === 401 || acct.http_status === 403) return true;
     if (pvInfo.state === "blocked_auth" || pvInfo.phase === "blocked_auth") return true;
     if (anom && anom.code === "auth_unauthorized") return true;
+    if (acct.auth_status === "ok" || acct.auth_status === "network_error" || acct.http_status === 200) return false;
     const errTxt = `${acct.error || ""} ${pvInfo.last_error || ""}`.toLowerCase();
     return /http\s*401|401\s+unauthorized|invalid_grant|unauthorized_client/.test(errTxt);
   }
@@ -1248,6 +1249,7 @@
           ? `<span class="cu-rate"><span class="cu-sep">·</span><span class="cu-rate-num">${rateNum.toFixed(1)}</span><span class="cu-rate-unit">/h</span></span>`
           : "";
         let cuPill = "";
+        const isNetErr = !acctSyncing && !isAuthErr && acct.auth_status === "network_error";
         if (isAuthErr) {
           const errHint = acct.error || pvInfo.last_error || "Colab 接口返回 HTTP 401 未授权";
           const staleCu = hasBal
@@ -1255,14 +1257,19 @@
             : "";
           cuPill = `${staleCu}<span class="rt-tag rt-tag-err" title="${escHtml(errHint)}">⚠ 401 未授权</span>`;
         } else if (hasBal) {
+          const netWarn = isNetErr
+            ? `<span class="rt-tag rt-tag-warn" title="代理/网络暂时波动，令牌仍有效，恢复后自动刷新: ${escHtml(acct.error || "")}">⚠ 网络波动</span>`
+            : "";
           const scopeWarn = missingScopes.length > 0
             ? `<span class="rt-tag rt-tag-warn" title="当前 OAuth 令牌缺少 ${escHtml(missingScopes.join(", "))} 权限，可能随时触发 401；建议点击「重授权」并勾选全部权限复选框">⚠ 缺权限</span>`
             : "";
-          cuPill = `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>${scopeWarn}`;
+          cuPill = `<span class="cu-pill ${cuLvl}" title="实时剩余积分: ${formatCu(balNum)} CU${escHtml(rateTxt)}"><span class="cu-bolt">⚡</span><strong class="cu-num">${formatCu(balNum)}</strong><span class="cu-unit">CU</span>${rateHtml}</span>${netWarn}${scopeWarn}`;
         } else {
-          cuPill = acct.error
-            ? `<span class="rt-tag rt-tag-err" title="${escHtml(acct.error)}">⚠ 积分查询失败</span>`
-            : `<span class="rt-tag">积分查询中</span>`;
+          cuPill = isNetErr
+            ? `<span class="rt-tag rt-tag-warn" title="代理/网络暂时中断，令牌正常: ${escHtml(acct.error || "")}">⚠ 网络波动</span>`
+            : (acct.error
+                ? `<span class="rt-tag rt-tag-err" title="${escHtml(acct.error)}">⚠ 积分查询失败</span>`
+                : `<span class="rt-tag">积分查询中</span>`);
         }
 
         const gpusElig = Array.isArray(acct.eligible_gpus) && acct.eligible_gpus.length
@@ -1301,7 +1308,10 @@
         } else if (isProvisioning) {
           const att = pvInfo.attempt ? `#${pvInfo.attempt}` : "";
           const cg = pvInfo.current_gpu ? ` ${pvInfo.current_gpu}` : "";
-          if (isTimeoutLoop) {
+          if (pvInfo.state === "waiting_network") {
+            const netTip = pvInfo.last_error || pvInfo.last_event || "代理/网络暂时中断，等待自动恢复后继续抢占（令牌正常，无需重授权）";
+            statusBadge = `<span class="cluster-pill pill-warn" title="${escHtml(netTip)}">⚠ 网络波动 · 等待重连</span>`;
+          } else if (isTimeoutLoop) {
             statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(anom?.message || `连续 ${consecTimeouts} 次抢占超时`)}">⚠ 抢占超时 (${consecTimeouts}次)</span>`;
           } else {
             statusBadge = `<span class="cluster-pill pill-warn">抢占中 ${escHtml(att)}${escHtml(cg)}</span>`;

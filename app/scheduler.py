@@ -308,12 +308,15 @@ class RollingScheduler:
     def _is_auth_unauthorized(acct: dict[str, Any]) -> bool:
         acct_info = acct.get("account") if isinstance(acct.get("account"), dict) else {}
         pv_info = acct.get("provision") if isinstance(acct.get("provision"), dict) else {}
-        if acct_info.get("auth_status") == "unauthorized":
+        auth_st = str(acct_info.get("auth_status") or "").strip().lower()
+        if auth_st == "unauthorized":
             return True
         if acct_info.get("http_status") in (401, 403):
             return True
         if pv_info.get("state") == "blocked_auth" or pv_info.get("phase") == "blocked_auth":
             return True
+        if auth_st in ("ok", "network_error") or acct_info.get("http_status") == 200:
+            return False
         for txt in (acct_info.get("error"), acct.get("error"), pv_info.get("last_error")):
             if txt and _AUTH_ERR_RE.search(str(txt)):
                 return True

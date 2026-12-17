@@ -33,10 +33,10 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🛠️ 修复升级打断部署无法接续 & 残留 `deploying` 状态屏蔽异常自愈两个根因 bug**：
-  - **升级无缝恢复部署任务**（`app/accounts.py`）：应用内一键升级前将运行中的 `deploy` 与 `provision` 状态分别记录；升级重启后若某账号升级前正在部署模型，自动直接续跑 `deploy_now`（而非误调 `provision_start` 导致看到“已有实例”直接跳过），并且部署期间不再抢先拉起空机保活；
-  - **死部署进程状态纠偏与秒级自愈**（`app/accounts.py` + `app/scheduler.py`）：当 `pipeline_status.json` 残留 `phase="deploying"` 但对应 `deploy_pid` 已退出时，快照自动标为 `deploy_interrupted`；调度器以存活 PID 核验的 `deploy.deploying` 为准，不再被残留字符串误导，并在首轮巡检即自动触发「部署中断 · 自动补部署」入池；同时自动忽略上一台旧实例遗留的过期 `deploy_result.json`。
-- **⚡ 继承 v1.3.2 保活/部署内核互斥与僵尸 WebSocket 强杀重试、v1.3.1 Colab 401 红标提醒与止损、v1.3.0 Basalt Blackwell 原生加速**。
+- **🛡️ 彻底根治代理/网络波动被误判为「掉授权 (401)」并锁死界面的假警报问题**：
+  - **抢占引擎精准区分“断网/代理波动”与“真正 401/令牌撤销”**（`colab-gpu-provisioner/colab_provisioner.py`）：`google-colab-cli` 在 OAuth 刷新遇到 `ConnectionResetError(10054)` / `SSLEOFError` / `ConnectTimeoutError` 等网络错误时会统一输出误导文案 `No valid default credentials found`。新版在判定前会回查 `colab.log` 真实错误，网络/代理异常时**绝不触发 `blocked_auth` 退出**，改为进入 **`waiting_network`（⚠ 网络波动 · 等待重连）** 退避重连，代理恢复后自动无缝继续抢占；仅在确认真正的 `HTTP 401` / `invalid_grant` / `revoked` 时才停抢报鉴权失效；
+  - **令牌自证有效后自动解红标锁死**（`app/accounts.py` + `app/scheduler.py` + `keepalive/colab_keepalive.py` + `app/ui/app.js`）：余额接口将网络/SSL 错误准确归类为 `network_error`（绝不误标 `unauthorized`）；一旦实测 `ccu-info` 返回 `HTTP 200`（`auth_status="ok"`），自动清除磁盘残留的历史 `blocked_auth` 标记并立刻恢复正常状态与「▶ 抢占」按钮，彻底告别网络恢复后仍被迫重新走 Google 授权的烦恼。
+- **⚡ 继承 v1.3.3 升级无缝续跑部署与残留 `deploying` 秒级自愈、v1.3.2 保活/部署内核互斥与僵尸 WebSocket 强杀重试、v1.3.0 Basalt Blackwell 原生加速**。
 """
 
 

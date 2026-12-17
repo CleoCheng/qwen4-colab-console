@@ -39,6 +39,16 @@ def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _parse_iso_ts(val: Any) -> float:
+    s = str(val or "").strip()
+    if not s:
+        return 0.0
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def _read_json(path: Path) -> Optional[dict[str, Any]]:
     if not path.exists():
         return None
@@ -772,11 +782,19 @@ class AccountPoolManager:
                     err = f"{type(exc).__name__}: {exc}"
                 return s_list, err
 
+            pstate = pdir / "provisioner_state"
+            cur_prov_st = _read_json(pstate / "status.json") or {}
+            cur_pipe_st = _read_json(pstate / "pipeline_status.json") or {}
+            had_blocked_auth = (
+                cur_prov_st.get("state") == "blocked_auth"
+                or cur_pipe_st.get("phase") == "blocked_auth"
+            )
+
             def _fetch_account() -> dict[str, Any]:
                 try:
                     return self._ka.detect_colab_account(
                         cfg,
-                        force_refresh=force_account_refresh,
+                        force_refresh=bool(force_account_refresh or had_blocked_auth),
                         ttl_s=60,
                         cache_path=ka_dir / "colab_account_cache.json",
                     )
@@ -817,6 +835,14 @@ class AccountPoolManager:
                     k_detail = sess_err
 
                 acct_info = fut_acct.result()
+
+            # Auto-heal stale blocked_auth markers whenever live Colab ccu-info returns HTTP 200 OK
+            if (
+                isinstance(acct_info, dict)
+                and not acct_info.get("balance_stale")
+                and (acct_info.get("auth_status") == "ok" or acct_info.get("http_status") == 200)
+            ):
+                self._clear_stale_blocked_auth(pstate)
 
             now_ts = round(time.time(), 1)
             snap = {
@@ -1048,6 +1074,34 @@ class AccountPoolManager:
             "last_line": last_line[:140],
         }
 
+    @staticmethod
+    def _clear_stale_blocked_auth(pstate: Path) -> bool:
+        """Clear stale blocked_auth status/pipeline markers on disk once Colab auth is verified OK."""
+        cleared = False
+        st_p = pstate / "status.json"
+        old_st = _read_json(st_p)
+        if isinstance(old_st, dict) and old_st.get("state") == "blocked_auth":
+            old_st["state"] = "idle"
+            old_st["last_error"] = ""
+            old_st["last_event"] = "鉴权已自动验证恢复，可重新启动抢占"
+            old_st["consecutive_timeouts"] = 0
+            try:
+                _write_json(st_p, old_st)
+                cleared = True
+            except OSError:
+                pass
+        pipe_p = pstate / "pipeline_status.json"
+        old_pipe = _read_json(pipe_p)
+        if isinstance(old_pipe, dict) and old_pipe.get("phase") == "blocked_auth":
+            old_pipe["phase"] = "idle"
+            old_pipe["error"] = ""
+            try:
+                _write_json(pipe_p, old_pipe)
+                cleared = True
+            except OSError:
+                pass
+        return cleared
+
     def _compute_account_workflow(
         self,
         *,
@@ -1258,6 +1312,31 @@ class AccountPoolManager:
                 consec_timeouts = int(prov_st.get("consecutive_timeouts") or 0)
             except (TypeError, ValueError):
                 consec_timeouts = 0
+
+            # If live ccu-info confirmed HTTP 200 / auth_status='ok' AFTER a previous blocked_auth
+            # (e.g. a past proxy outage falsely flagged blocked_auth), auto-clear the stale lock!
+            acct_auth_ok = bool(
+                not acct_info.get("balance_stale")
+                and (acct_info.get("auth_status") == "ok" or acct_info.get("http_status") == 200)
+            )
+            if acct_auth_ok and not is_provisioning and (prov_state_str == "blocked_auth" or phase == "blocked_auth"):
+                acct_checked_ts = float(acct_info.get("checked_at") or acct_info.get("fetched_at") or 0.0)
+                prov_updated_ts = _parse_iso_ts(prov_st.get("updated_at"))
+                if prov_updated_ts <= 0.0:
+                    try:
+                        st_path = pstate / "status.json"
+                        if st_path.exists():
+                            prov_updated_ts = st_path.stat().st_mtime
+                    except OSError:
+                        prov_updated_ts = 0.0
+                if acct_checked_ts <= 0.0 or prov_updated_ts <= 0.0 or acct_checked_ts >= (prov_updated_ts - 2.0):
+                    self._clear_stale_blocked_auth(pstate)
+                    if prov_state_str == "blocked_auth":
+                        prov_state_str = "idle"
+                        prov_last_err = ""
+                    if phase == "blocked_auth":
+                        phase = "idle"
+
             auth_unauth = bool(
                 acct_info.get("auth_status") == "unauthorized"
                 or acct_info.get("http_status") in (401, 403)

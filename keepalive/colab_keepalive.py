@@ -453,6 +453,22 @@ _AUTH_ERR_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HARD_AUTH_ERR_RE = re.compile(
+    r"(?:http\s*(?:error\s*)?401\b|\b401\s+(?:unauthorized|client\s+error)\b|"
+    r"ccu-info\s+http\s+40[13]\b|invalid_grant|unauthorized_client|"
+    r"token\s+has\s+been\s+expired\s+or\s+revoked)",
+    re.IGNORECASE,
+)
+
+_NETWORK_ERR_HINT_RE = re.compile(
+    r"(?:connectionreseterror|connectionabortederror|connectionrefusederror|"
+    r"connecttimeouterror|readtimeouterror|newconnectionerror|transporterror|"
+    r"ssleoferror|sslerror|proxyerror|maxretryerror|max\s+retries\s+exceeded|"
+    r"nameresolutionerror|getaddrinfo\s+failed|connection\s+aborted|"
+    r"remotedisconnected|timed\s+out|winerror\s+100(?:5[0-4]|6[01]))",
+    re.IGNORECASE,
+)
+
 
 def inspect_credentials_scopes(raw_creds):
     """Return list of missing required Colab OAuth scope short names when scopes metadata is present."""
@@ -490,9 +506,16 @@ def _classify_auth_status(http_status, error_text):
         return "ok"
     if http_status in (401, 403):
         return "unauthorized"
-    if error_text and _AUTH_ERR_HINT_RE.search(str(error_text)):
-        return "unauthorized"
-    return "error" if error_text else ""
+    err_s = str(error_text or "")
+    if err_s:
+        if _HARD_AUTH_ERR_RE.search(err_s):
+            return "unauthorized"
+        if _NETWORK_ERR_HINT_RE.search(err_s):
+            return "network_error"
+        if _AUTH_ERR_HINT_RE.search(err_s):
+            return "unauthorized"
+        return "error"
+    return ""
 
 
 def _build_scope_or_auth_warning(missing_scopes, acct_info):
@@ -549,7 +572,10 @@ def detect_colab_account(cfg, force_refresh=False, ttl_s=600, cache_path=None):
                 cached_auth_err = (
                     cached.get("auth_status") == "unauthorized"
                     or cached.get("http_status") in (401, 403)
-                    or bool(_AUTH_ERR_HINT_RE.search(str(cached.get("error") or "")))
+                    or (
+                        not _NETWORK_ERR_HINT_RE.search(str(cached.get("error") or ""))
+                        and bool(_AUTH_ERR_HINT_RE.search(str(cached.get("error") or "")))
+                    )
                 )
                 eff_ttl = (
                     min(ttl_s, 30)

@@ -41,6 +41,14 @@ SESSION_LINE_RE = re.compile(
     r"(?:\s+\|\s+Status:\s+(?P<status>.+?))?\s*$"
 )
 
+HARD_AUTH_BLOCK_RE = re.compile(
+    r"(?:http\s*(?:error\s*)?401\b|httperror:\s*401\b|"
+    r"\b401\s+(?:client\s+error|unauthorized)\b|\berror\s+401\b|"
+    r"invalid_grant|unauthorized_client|"
+    r"token has been expired or revoked)",
+    re.IGNORECASE,
+)
+
 AUTH_BLOCK_RE = re.compile(
     r"(?:http\s*(?:error\s*)?401\b|httperror:\s*401\b|"
     r"\b401\s+(?:client\s+error|unauthorized)\b|\berror\s+401\b|"
@@ -50,13 +58,26 @@ AUTH_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+NETWORK_ERR_RE = re.compile(
+    r"(?:connectionreseterror|connectionabortederror|connectionrefusederror|"
+    r"connecttimeouterror|readtimeouterror|newconnectionerror|"
+    r"ssleoferror|sslerror|proxyerror|maxretryerror|max\s+retries\s+exceeded|"
+    r"nameresolutionerror|temporary\s+failure\s+in\s+name\s+resolution|"
+    r"getaddrinfo\s+failed|connection\s+aborted|remotedisconnected|"
+    r"brokenpipeerror|eof\s+occurred\s+in\s+violation\s+of\s+protocol|"
+    r"winerror\s+100(?:5[0-4]|6[01])|timed\s+out\s+after|read\s+timed\s+out|"
+    r"connection\s+timed\s+out|failed\s+to\s+establish\s+a\s+new\s+connection)",
+    re.IGNORECASE,
+)
+
 COLAB_LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(?:,\d+)?\s+-")
 COLAB_LOG_401_RE = re.compile(
     r"(?:Response:\s*401\s+Unauthorized|Error\s+401\s*\(Unauthorized\)|"
-    r'HTTP/1\.[01]"\s+401\b|invalid_grant|unauthorized_client)',
+    r'HTTP/1\.[01]"\s+401\b|invalid_grant|unauthorized_client|'
+    r"token\s+has\s+been\s+expired\s+or\s+revoked)",
     re.IGNORECASE,
 )
-COLAB_LOG_200_RE = re.compile(r"Response:\s*200\s+OK", re.IGNORECASE)
+COLAB_LOG_200_RE = re.compile(r"(?:Response:\s*200\s+OK|\"POST /token HTTP/1\.[01]\"\s+200\b)", re.IGNORECASE)
 
 VERIFY_BLOCK_RE = re.compile(
     r"(?:recaptcha|hcaptcha|captcha|verify you are human|"
@@ -255,6 +276,93 @@ def _colab_log_recent_401(since_ts: float, log_path_override: Optional[Path] = N
     return ""
 
 
+def _colab_log_recent_network_error(since_ts: float, log_path_override: Optional[Path] = None) -> str:
+    """Inspect the isolated profile's colab-cli debug log for recent network/SSL/proxy failures
+    (e.g., ConnectionResetError 10054, SSLEOFError, ConnectTimeoutError during OAuth token refresh).
+    Returns a concise diagnostic string if a network error occurred after `since_ts` without a later
+    hard 401/invalid_grant or 200 OK."""
+    log_p = _resolve_colab_cli_log_path(log_path_override)
+    try:
+        st = log_p.stat()
+    except OSError:
+        return ""
+    if st.st_mtime < (since_ts - 2.0):
+        return ""
+    try:
+        with log_p.open("rb") as fh:
+            size = st.st_size
+            if size > 24576:
+                fh.seek(size - 24576)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    cur_ts: Optional[float] = None
+    saw_ts = False
+    last_net_ts = -1.0
+    last_net_line = ""
+    last_401_ts = -1.0
+    last_200_ts = -1.0
+    cutoff = since_ts - 3.0
+
+    for raw_line in tail.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = COLAB_LOG_TS_RE.match(line)
+        if m:
+            saw_ts = True
+            try:
+                cur_ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+            except ValueError:
+                pass
+        in_window = (cur_ts >= cutoff) if cur_ts is not None else (not saw_ts)
+        if not in_window:
+            continue
+        if COLAB_LOG_401_RE.search(line):
+            last_401_ts = cur_ts if cur_ts is not None else st.st_mtime
+        elif NETWORK_ERR_RE.search(line):
+            last_net_ts = cur_ts if cur_ts is not None else st.st_mtime
+            last_net_line = line[:180]
+        elif COLAB_LOG_200_RE.search(line):
+            last_200_ts = cur_ts if cur_ts is not None else st.st_mtime
+
+    if last_net_ts >= 0.0 and last_net_ts >= last_200_ts and last_net_ts >= last_401_ts:
+        return f"Network/proxy error during OAuth/Colab request ({last_net_line})"
+    return ""
+
+
+def _classify_network_vs_auth(
+    out: str,
+    since_ts: float,
+    log_path_override: Optional[Path] = None,
+) -> tuple[str, str]:
+    """Distinguish a genuine auth revocation/401 from a network/proxy outage disguised by colab-cli
+    as 'No valid default credentials found'.
+
+    Returns (kind, detail) where kind is one of: 'auth', 'network', 'other'.
+    """
+    log_401 = (
+        _colab_log_recent_401(since_ts, log_path_override=log_path_override)
+        if log_path_override is not None
+        else _colab_log_recent_401(since_ts)
+    )
+    if HARD_AUTH_BLOCK_RE.search(out or "") or log_401:
+        return "auth", (log_401 or out)
+    if NETWORK_ERR_RE.search(out or ""):
+        return "network", f"Network/proxy error: {out[:220]}"
+    log_net = (
+        _colab_log_recent_network_error(since_ts, log_path_override=log_path_override)
+        if log_path_override is not None
+        else _colab_log_recent_network_error(since_ts)
+    )
+    if log_net:
+        return "network", log_net
+    if AUTH_BLOCK_RE.search(out or ""):
+        return "auth", out
+    return "other", out
+
+
 def _start_pipe_drainer(stream: Any, max_chars: int = 65536) -> tuple[list[str], threading.Thread]:
     """Continuously drain a child process stdout pipe in a background thread so large tracebacks
     never deadlock on the 4KB Windows pipe buffer, retaining both head and tail if oversized."""
@@ -420,16 +528,16 @@ def check_target_session(
     """Return (matched_session, all_sessions, block_reason, raw_output)."""
     check_ts = time.time()
     rc, out = _run_quick_colab(colab_exe, auth, ["sessions"], timeout_s=35.0)
-    if AUTH_BLOCK_RE.search(out):
-        return None, [], "blocked_auth", out
     if VERIFY_BLOCK_RE.search(out):
         return None, [], "blocked_verification", out
-    if rc != 0:
-        log_401 = _colab_log_recent_401(check_ts)
-        if log_401:
-            combined = f"{out} | {log_401}".strip(" |")
-            return None, [], "blocked_auth", combined
-        return None, [], None, out
+    if rc != 0 or AUTH_BLOCK_RE.search(out):
+        kind, detail = _classify_network_vs_auth(out, check_ts)
+        if kind == "network":
+            return None, [], "transient_network", detail
+        if kind == "auth":
+            return None, [], "blocked_auth", detail
+        if rc != 0:
+            return None, [], None, out
 
     all_sessions = parse_sessions_output(out)
     for sess in all_sessions:
@@ -505,41 +613,73 @@ def verify_auth_recovered(
 ) -> tuple[bool, str]:
     """Confirm whether an apparent auth error is transient (e.g. token refresh network blip).
 
-    IMPORTANT: `colab whoami` only calls Google OAuth `/userinfo`, which still succeeds even when
-    Colab rejects `/tun/m/*` with HTTP 401 (e.g., token missing `colaboratory` scope or revoked).
-    Therefore recovery requires BOTH `colab whoami` AND a real Colab API call (`colab sessions`)
-    to succeed without HTTP 401.
+    IMPORTANT:
+    - `colab whoami` only calls Google OAuth `/userinfo`, which still succeeds even when
+      Colab rejects `/tun/m/*` with HTTP 401 (e.g., token missing `colaboratory` scope or revoked).
+      Therefore recovery requires BOTH `colab whoami` AND a real Colab API call (`colab sessions`)
+      to succeed without HTTP 401.
+    - Conversely, `colab-cli` catches network/SSL/proxy errors during `creds.refresh()` and prints
+      the misleading 'No valid default credentials found' message. If every failed check is caused
+      by a network/proxy error (not a genuine 401/invalid_grant), return `(False, "TRANSIENT_NETWORK: ...")`
+      so the caller enters retry/backoff instead of falsely locking the account as `blocked_auth`.
     Returns (recovered, last_diagnostic_output).
     """
     last_out = ""
+    hard_auth_seen = False
+    network_err_seen = False
     for idx, wait_s in enumerate(delays, 1):
         if _interruptible_sleep(wait_s, stop_file):
             return False, "Interrupted while re-checking auth"
+        check_ts = time.time()
         rc, out = _run_quick_colab(colab_exe, auth, ["whoami"], timeout_s=35.0)
         last_out = out
         if rc == 0 and "Email:" in out:
             email_line = next((l.strip() for l in out.splitlines() if "Email:" in l), "ok")
             sess_ts = time.time()
             s_rc, s_out = _run_quick_colab(colab_exe, auth, ["sessions"], timeout_s=35.0)
-            log_401 = _colab_log_recent_401(sess_ts)
-            if s_rc == 0 and not AUTH_BLOCK_RE.search(s_out) and not log_401:
+            s_kind, s_detail = _classify_network_vs_auth(s_out, sess_ts)
+            if s_rc == 0 and s_kind == "other":
                 _append_log(
                     log_path,
                     f"Transient auth refresh blip recovered on check #{idx} ({email_line}, sessions OK); continuing.",
                 )
                 return True, out
-            reason = log_401 or " | ".join(l.strip() for l in s_out.splitlines() if l.strip())[-280:] or f"sessions rc={s_rc}"
+            if s_kind == "network":
+                network_err_seen = True
+                last_out = f"TRANSIENT_NETWORK: {email_line} | {s_detail[:260]}"
+                _append_log(
+                    log_path,
+                    f"Auth check #{idx}/{len(delays)}: whoami OK ({email_line}) but network/proxy error on sessions: {s_detail[:240]}",
+                )
+                continue
+            hard_auth_seen = True
+            reason = s_detail if s_detail != s_out else (" | ".join(l.strip() for l in s_out.splitlines() if l.strip())[-280:] or f"sessions rc={s_rc}")
             last_out = f"{email_line} | Colab backend unauthorized: {reason}"
             _append_log(
                 log_path,
                 f"Auth check #{idx}/{len(delays)}: whoami OK ({email_line}) but Colab API rejected (rc={s_rc}): {reason[:260]}",
             )
             continue
+
+        w_kind, w_detail = _classify_network_vs_auth(out, check_ts)
+        if w_kind == "network":
+            network_err_seen = True
+            last_out = f"TRANSIENT_NETWORK: {w_detail[:280]}"
+            _append_log(
+                log_path,
+                f"Auth check #{idx}/{len(delays)} hit network/proxy error (not revoked auth): {w_detail[:260]}",
+            )
+            continue
+        if HARD_AUTH_BLOCK_RE.search(w_detail):
+            hard_auth_seen = True
         _append_log(
             log_path,
             f"Auth check #{idx}/{len(delays)} failed (rc={rc}): "
             + " | ".join(l.strip() for l in out.splitlines() if l.strip())[-300:],
         )
+    if network_err_seen and not hard_auth_seen:
+        if not last_out.startswith("TRANSIENT_NETWORK:"):
+            last_out = f"TRANSIENT_NETWORK: {last_out[:280]}"
     return False, last_out
 
 
@@ -717,19 +857,63 @@ def main() -> int:
         )
 
         # Clear stale success.json only if no target session exists on server.
-        save_status(state="checking_existing", last_event="Checking existing server sessions")
-        matched, existing, block, raw_sess = check_target_session(
-            colab_exe, args.auth, target_gpu_set, args.session_prefix
-        )
-        if block == "blocked_auth":
-            recovered, whoami_out = verify_auth_recovered(colab_exe, args.auth, log_path, stop_file)
-            if not recovered:
-                _append_log(log_path, f"STOPPED (blocked_auth): {raw_sess} || whoami: {whoami_out}")
-                save_status(state="blocked_auth", last_event="blocked_auth", last_error=f"{raw_sess} | {whoami_out}")
-                return 2
+        net_wait_streak = 0
+        while True:
+            if _stop_requested or stop_file.exists():
+                _append_log(log_path, "Stop requested via signal or STOP file. Exiting cleanly.")
+                save_status(state="stopped_by_user", last_event="Stopped by user")
+                return 0
+            save_status(state="checking_existing", last_event="Checking existing server sessions")
             matched, existing, block, raw_sess = check_target_session(
                 colab_exe, args.auth, target_gpu_set, args.session_prefix
             )
+            if block == "transient_network":
+                net_wait_streak += 1
+                wait_s = min(60.0, 15.0 * net_wait_streak)
+                compact_net = " | ".join(l.strip() for l in raw_sess.splitlines() if l.strip())[:300]
+                _append_log(
+                    log_path,
+                    f"Network/proxy unavailable during startup check #{net_wait_streak} (not an auth revoke); "
+                    f"retrying in {wait_s:.0f}s: {compact_net}",
+                )
+                save_status(
+                    state="waiting_network",
+                    last_event=f"代理/网络暂时中断（第 {net_wait_streak} 次），{wait_s:.0f}s 后自动重连",
+                    last_error=compact_net,
+                )
+                if _interruptible_sleep(wait_s, stop_file):
+                    _append_log(log_path, "Stop requested while waiting for network. Exiting cleanly.")
+                    save_status(state="stopped_by_user", last_event="Stopped by user")
+                    return 0
+                continue
+            if block == "blocked_auth":
+                recovered, whoami_out = verify_auth_recovered(colab_exe, args.auth, log_path, stop_file)
+                if whoami_out.startswith("TRANSIENT_NETWORK:"):
+                    net_wait_streak += 1
+                    wait_s = min(60.0, 15.0 * net_wait_streak)
+                    _append_log(
+                        log_path,
+                        f"Startup auth check confirmed network/proxy outage (not revoked auth); retrying in {wait_s:.0f}s: {whoami_out[:260]}",
+                    )
+                    save_status(
+                        state="waiting_network",
+                        last_event=f"代理/网络暂时中断，{wait_s:.0f}s 后自动重连",
+                        last_error=whoami_out[:300],
+                    )
+                    if _interruptible_sleep(wait_s, stop_file):
+                        save_status(state="stopped_by_user", last_event="Stopped by user")
+                        return 0
+                    continue
+                if not recovered:
+                    _append_log(log_path, f"STOPPED (blocked_auth): {raw_sess} || whoami: {whoami_out}")
+                    save_status(state="blocked_auth", last_event="blocked_auth", last_error=f"{raw_sess} | {whoami_out}")
+                    return 2
+                matched, existing, block, raw_sess = check_target_session(
+                    colab_exe, args.auth, target_gpu_set, args.session_prefix
+                )
+                if block == "transient_network":
+                    continue
+            break
         if block:
             _append_log(log_path, f"STOPPED ({block}): {raw_sess}")
             save_status(state=block, last_event=block, last_error=raw_sess)
@@ -891,9 +1075,53 @@ def main() -> int:
                     f"Warning: `colab new` exited 0 but `colab sessions` did not list target GPU yet: {raw_sess}",
                 )
 
-            log_401 = _colab_log_recent_401(attempt_wall_ts) if (rc != 0 or timed_out) else ""
-            if block == "blocked_auth" or (block is None and (AUTH_BLOCK_RE.search(out) or bool(log_401))):
-                auth_detail = raw_sess if block == "blocked_auth" else (log_401 or compact_out)
+            if block == "transient_network":
+                compact_net = " | ".join(l.strip() for l in raw_sess.splitlines() if l.strip())[:300]
+                wait_s = 30.0
+                _append_log(
+                    log_path,
+                    f"Network/proxy error after Attempt #{attempt} (not revoked auth); waiting {wait_s:.0f}s before retry: {compact_net}",
+                )
+                save_status(
+                    state="waiting_network",
+                    last_gpu=gpu,
+                    last_outcome=outcome,
+                    last_elapsed_s=elapsed_s,
+                    last_timeout_s=timeout_s,
+                    last_event=f"Attempt #{attempt}: 代理/网络暂时中断，{wait_s:.0f}s 后自动重连",
+                    last_error=compact_net,
+                )
+                if _interruptible_sleep(wait_s, stop_file):
+                    _append_log(log_path, "Stop requested during network backoff. Exiting cleanly.")
+                    save_status(state="stopped_by_user", last_event="Stopped by user")
+                    return 0
+                continue
+
+            out_kind, out_detail = _classify_network_vs_auth(out, attempt_wall_ts) if (rc != 0 or timed_out) else ("other", "")
+            if out_kind == "network":
+                compact_net = " | ".join(l.strip() for l in out_detail.splitlines() if l.strip())[:300]
+                wait_s = 30.0
+                _append_log(
+                    log_path,
+                    f"Network/proxy error on Attempt #{attempt} (not revoked auth); waiting {wait_s:.0f}s before retry: {compact_net}",
+                )
+                save_status(
+                    state="waiting_network",
+                    last_gpu=gpu,
+                    last_outcome=outcome,
+                    last_elapsed_s=elapsed_s,
+                    last_timeout_s=timeout_s,
+                    last_event=f"Attempt #{attempt}: 代理/网络暂时中断，{wait_s:.0f}s 后自动重连",
+                    last_error=compact_net,
+                )
+                if _interruptible_sleep(wait_s, stop_file):
+                    _append_log(log_path, "Stop requested during network backoff. Exiting cleanly.")
+                    save_status(state="stopped_by_user", last_event="Stopped by user")
+                    return 0
+                continue
+
+            if block == "blocked_auth" or (block is None and out_kind == "auth"):
+                auth_detail = raw_sess if block == "blocked_auth" else (out_detail or compact_out)
                 compact_detail = " | ".join(l.strip() for l in auth_detail.splitlines() if l.strip())[-500:]
                 _append_log(
                     log_path,
@@ -902,6 +1130,25 @@ def main() -> int:
                 recovered, whoami_out = verify_auth_recovered(
                     colab_exe, args.auth, log_path, stop_file
                 )
+                if whoami_out.startswith("TRANSIENT_NETWORK:"):
+                    wait_s = 30.0
+                    _append_log(
+                        log_path,
+                        f"Auth re-check confirmed network/proxy outage (not revoked auth); waiting {wait_s:.0f}s before retry: {whoami_out[:260]}",
+                    )
+                    save_status(
+                        state="waiting_network",
+                        last_gpu=gpu,
+                        last_outcome=outcome,
+                        last_elapsed_s=elapsed_s,
+                        last_timeout_s=timeout_s,
+                        last_event=f"Attempt #{attempt}: 代理/网络暂时中断，{wait_s:.0f}s 后自动重连",
+                        last_error=whoami_out[:300],
+                    )
+                    if _interruptible_sleep(wait_s, stop_file):
+                        save_status(state="stopped_by_user", last_event="Stopped by user")
+                        return 0
+                    continue
                 if not recovered:
                     _append_log(log_path, f"STOPPED (blocked_auth): {compact_detail} || verify: {whoami_out[:300]}")
                     save_status(
@@ -917,6 +1164,8 @@ def main() -> int:
                 )
                 if matched:
                     return finalize_success(matched, f"reconciled_after_auth_recovery")
+                if block == "transient_network":
+                    continue
 
             if block and block != "blocked_auth":
                 compact_sess = " | ".join(l.strip() for l in raw_sess.splitlines() if l.strip())[:500]

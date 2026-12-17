@@ -2159,5 +2159,127 @@ def test_upgrade_resumes_deploy_and_dead_deploy_pid_heals_immediately(tmp_path: 
     assert RollingScheduler._is_actively_deploying(stale_raw) is False
 
 
+def test_network_outage_never_misclassified_as_blocked_auth_and_stale_block_autoclears(tmp_path: Path, monkeypatch):
+    """Verify:
+    1. colab_provisioner classifies 'No valid default credentials' + colab.log ConnectionResetError/SSLEOFError
+       as transient_network (NOT blocked_auth), while genuine invalid_grant / 401 stays blocked_auth.
+    2. keepalive._classify_auth_status returns 'network_error' (not 'unauthorized') on SSL/proxy/timeout errors.
+    3. AccountPoolManager forces live refresh when status.json has blocked_auth and automatically clears
+       stale blocked_auth on disk once HTTP 200 / auth_status='ok' is confirmed.
+    """
+    import importlib.util
+    from datetime import datetime
+    from app.backend import OpsController
+    from app.scheduler import RollingScheduler
+    from keepalive import colab_keepalive as ka
+
+    script_path = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "colab_provisioner.py"
+    spec = importlib.util.spec_from_file_location("colab_provisioner_net_mod", script_path)
+    assert spec and spec.loader
+    cp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp)
+
+    now_ts = time.time()
+    cur_str = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S")
+    clog = tmp_path / "colab.log"
+    misleading_cli = "No valid default credentials found. To authenticate, run:\n  gcloud auth application-default login"
+
+    # 1a. Proxy/SSL reset during refresh -> classified as network, NOT auth!
+    clog.write_text(
+        f"{cur_str},114 - colab_cli.auth - WARNING - Failed to refresh token: "
+        "('Connection aborted.', ConnectionResetError(10054, 'reset', None, 10054, None))\n",
+        encoding="utf-8",
+    )
+    kind_net, detail_net = cp._classify_network_vs_auth(misleading_cli, now_ts - 5, log_path_override=clog)
+    assert kind_net == "network"
+    assert "ConnectionResetError" in detail_net
+
+    # check_target_session returns transient_network instead of blocked_auth
+    monkeypatch.setattr(cp, "_run_quick_colab", lambda *a, **kw: (1, misleading_cli))
+    monkeypatch.setattr(cp, "_resolve_colab_cli_log_path", lambda override=None: override or clog)
+    _m, _all, blk, _raw = cp.check_target_session("colab", "adc", {"G4"}, "auto")
+    assert blk == "transient_network"
+
+    # verify_auth_recovered flags TRANSIENT_NETWORK so caller retries instead of exiting with blocked_auth
+    rec_n, diag_n = cp.verify_auth_recovered("colab", "adc", tmp_path / "pv.log", tmp_path / "STOP", delays=(0.0,))
+    assert rec_n is False
+    assert diag_n.startswith("TRANSIENT_NETWORK:")
+
+    # 1b. Genuine invalid_grant in colab.log -> still classified as auth (blocked_auth)
+    clog.write_text(
+        f"{cur_str},200 - colab_cli.auth - WARNING - Failed to refresh token: "
+        "('invalid_grant: Bad Request', {'error': 'invalid_grant'})\n",
+        encoding="utf-8",
+    )
+    kind_auth, detail_auth = cp._classify_network_vs_auth(misleading_cli, now_ts - 5, log_path_override=clog)
+    assert kind_auth == "auth"
+    assert "invalid_grant" in detail_auth
+    _m2, _all2, blk2, _raw2 = cp.check_target_session("colab", "adc", {"G4"}, "auto")
+    assert blk2 == "blocked_auth"
+
+    # 2. keepalive & scheduler never mark network errors as unauthorized
+    assert ka._classify_auth_status(None, "SSLError: Max retries exceeded with url: /token") == "network_error"
+    assert ka._classify_auth_status(None, "RefreshError: ('Connection aborted.', ConnectionResetError(10054))") == "network_error"
+    assert ka._classify_auth_status(None, "RefreshError: ('invalid_grant: Token has been expired or revoked.')") == "unauthorized"
+    assert RollingScheduler._is_auth_unauthorized(
+        {"account": {"auth_status": "network_error", "error": "ConnectionResetError"}, "provision": {}}
+    ) is False
+
+    # 3. AccountPoolManager auto-clears stale blocked_auth once live poll returns HTTP 200
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-valid",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    meta = ctl.accounts.save_profile_credentials(
+        creds,
+        {"email": "net@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 1500.0},
+    )
+    aid = meta["id"]
+    pstate = ctl.accounts.profile_dir(aid) / "provisioner_state"
+    (pstate / "status.json").write_text(
+        json.dumps({"state": "blocked_auth", "updated_at": "2026-12-17T07:50:35+08:00", "last_error": "No valid default credentials"}),
+        encoding="utf-8",
+    )
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "blocked_auth", "error": "No valid default credentials"}),
+        encoding="utf-8",
+    )
+
+    force_flags: list[bool] = []
+    monkeypatch.setattr(ctl.accounts._ka, "list_sessions", lambda _cfg: [])
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "detect_colab_account",
+        lambda _cfg, force_refresh=False, ttl_s=60, cache_path=None: (
+            force_flags.append(bool(force_refresh))
+            or {
+                "email": "net@example.com",
+                "balance_cu": 1500.0,
+                "auth_status": "ok",
+                "http_status": 200,
+                "balance_stale": False,
+                "checked_at": round(time.time(), 1),
+                "error": "",
+            }
+        ),
+    )
+
+    ctl.accounts.poll_account_once(aid, force_account_refresh=False)
+    assert force_flags == [True]
+    st_after = json.loads((pstate / "status.json").read_text(encoding="utf-8"))
+    pipe_after = json.loads((pstate / "pipeline_status.json").read_text(encoding="utf-8"))
+    assert st_after["state"] == "idle"
+    assert pipe_after["phase"] == "idle"
+
+    snaps = ctl.accounts.get_accounts_snapshot(gateway_enabled=True, gateway_nodes=[])
+    assert snaps[0]["provision"]["state"] == "idle"
+    assert RollingScheduler._is_auth_unauthorized(snaps[0]) is False
+
+
+
 
 
