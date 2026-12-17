@@ -95,6 +95,8 @@ BALANCE_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+CLI_EXEC_ERR_RE = re.compile(r"^OSError launching colab CLI\b", re.IGNORECASE)
+
 _stop_requested = False
 
 
@@ -107,19 +109,79 @@ def _handle_signal(signum: int, _frame: Any) -> None:
     _stop_requested = True
 
 
+def _normalize_colab_exe_candidate(raw: Optional[str]) -> Optional[str]:
+    """Validate & normalize a `colab` CLI executable path (never returns a directory or missing path)."""
+    s = str(raw or "").strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if not s:
+        return None
+    p = Path(s).expanduser()
+    if p.is_dir():
+        sub_cands = (
+            [p / "colab.exe", p / "Scripts" / "colab.exe", p / "bin" / "colab.exe"]
+            if os.name == "nt"
+            else [p / "colab", p / "bin" / "colab"]
+        )
+        for cand in sub_cands:
+            if cand.is_file():
+                return str(cand)
+        return None
+    if p.is_file():
+        if os.name == "nt" and not p.suffix:
+            exe_cand = p.with_suffix(".exe")
+            if exe_cand.is_file():
+                return str(exe_cand)
+        return str(p)
+    if os.name == "nt" and not p.suffix:
+        exe_cand = p.with_suffix(".exe")
+        if exe_cand.is_file():
+            return str(exe_cand)
+    if "/" not in s and "\\" not in s:
+        found = shutil.which(s)
+        if found:
+            fp = Path(found)
+            if os.name == "nt" and not fp.suffix and fp.with_suffix(".exe").is_file():
+                return str(fp.with_suffix(".exe"))
+            if fp.is_file():
+                return str(fp)
+    return None
+
+
 def _find_colab_exe(explicit: Optional[str]) -> str:
     if explicit:
-        return explicit
-    found = shutil.which("colab")
+        norm = _normalize_colab_exe_candidate(explicit)
+        if norm:
+            return norm
+    found = _normalize_colab_exe_candidate(shutil.which("colab"))
     if found:
         return found
     sibling = Path(sys.executable).resolve().parent / ("colab.exe" if os.name == "nt" else "colab")
-    if sibling.exists():
+    if sibling.is_file():
         return str(sibling)
-    if DEFAULT_COLAB_EXE.exists():
-        return str(DEFAULT_COLAB_EXE)
+    cands = [DEFAULT_COLAB_EXE]
+    if os.name == "nt":
+        uv_dir = (os.environ.get("UV_TOOL_DIR") or "").strip()
+        if uv_dir:
+            cands.append(Path(uv_dir).expanduser() / "google-colab-cli" / "Scripts" / "colab.exe")
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            base = (os.environ.get(env_key) or "").strip()
+            if base:
+                cands.append(Path(base) / "uv" / "tools" / "google-colab-cli" / "Scripts" / "colab.exe")
+        cands.append(Path.home() / "pipx" / "venvs" / "google-colab-cli" / "Scripts" / "colab.exe")
+    else:
+        cands.extend([
+            Path("/opt/homebrew/bin/colab"),
+            Path("/usr/local/bin/colab"),
+            Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "bin" / "colab",
+            Path.home() / ".local" / "pipx" / "venvs" / "google-colab-cli" / "bin" / "colab",
+        ])
+    for cand in cands:
+        if cand.is_file():
+            return str(cand)
+    hint = f" (configured: {explicit!r})" if explicit else ""
     raise FileNotFoundError(
-        "Could not locate `colab` CLI executable. Install via: uv tool install google-colab-cli"
+        f"Could not locate executable `colab` CLI{hint}. Install via: pip install google-colab-cli"
     )
 
 
@@ -476,6 +538,8 @@ def _run_quick_colab(
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout if isinstance(exc.stdout, str) else ""
         return 124, f"Timed out after {timeout_s}s. {out}".strip()
+    except OSError as exc:
+        return 127, f"OSError launching colab CLI ({colab_exe}): {type(exc).__name__}: {exc}"
 
 
 def parse_sessions_output(output: str) -> list[dict[str, str]]:
@@ -528,6 +592,8 @@ def check_target_session(
     """Return (matched_session, all_sessions, block_reason, raw_output)."""
     check_ts = time.time()
     rc, out = _run_quick_colab(colab_exe, auth, ["sessions"], timeout_s=35.0)
+    if rc == 127 and CLI_EXEC_ERR_RE.search(out):
+        return None, [], "blocked_cli_error", out
     if VERIFY_BLOCK_RE.search(out):
         return None, [], "blocked_verification", out
     if rc != 0 or AUTH_BLOCK_RE.search(out):
@@ -778,7 +844,6 @@ def main() -> int:
         parser.error("--gpus must contain at least one GPU type")
     target_gpu_set = set(unique_gpu_list)
 
-    colab_exe = _find_colab_exe(args.colab_exe)
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     log_path = state_dir / "provisioner.log"
@@ -848,7 +913,16 @@ def main() -> int:
             _append_log(log_path, f"GPU Probe: {details['nvidia_smi']}")
         return 0
 
+    colab_exe = ""
     try:
+        try:
+            colab_exe = _find_colab_exe(args.colab_exe)
+        except FileNotFoundError as exc:
+            msg = str(exc)
+            _append_log(log_path, f"STOPPED (blocked_cli_error): {msg}")
+            save_status(state="blocked_cli_error", last_event="Colab CLI 不可用", last_error=msg)
+            return 2
+
         _append_log(
             log_path,
             f"Starting Colab GPU provisioner | PID={os.getpid()} | GPUs={target_gpu_list} | "
@@ -980,23 +1054,29 @@ def main() -> int:
                 last_event=f"Attempt #{attempt}: requesting {gpu} (timeout {timeout_s}s)",
             )
 
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=_base_env(
-                    {
-                        "COLAB_CLI_REQUEST_TIMEOUT": str(timeout_s),
-                        "COLAB_CLI_ASSIGN_RETRIES": "0",
-                        "COLAB_CLI_RETRY_BACKOFF": "0",
-                    }
-                ),
-                **_no_window_kwargs(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=_base_env(
+                        {
+                            "COLAB_CLI_REQUEST_TIMEOUT": str(timeout_s),
+                            "COLAB_CLI_ASSIGN_RETRIES": "0",
+                            "COLAB_CLI_RETRY_BACKOFF": "0",
+                        }
+                    ),
+                    **_no_window_kwargs(),
+                )
+            except OSError as exc:
+                msg = f"OSError launching colab CLI ({colab_exe}): {type(exc).__name__}: {exc}"
+                _append_log(log_path, f"STOPPED (blocked_cli_error): {msg}")
+                save_status(state="blocked_cli_error", last_event="Colab CLI 无法启动", last_error=msg)
+                return 2
 
             out_chunks: list[str] = []
             drain_thread: Optional[threading.Thread] = None
@@ -1231,6 +1311,27 @@ def main() -> int:
                 _append_log(log_path, "Stop requested during retry cooldown. Exiting cleanly.")
                 save_status(state="stopped_by_user", last_event="Stopped by user")
                 return 0
+    except Exception as exc:
+        import traceback
+
+        err_summary = f"{type(exc).__name__}: {exc}"
+        tb_tail = " | ".join(
+            line.strip() for line in traceback.format_exc().splitlines()[-4:] if line.strip()
+        )
+        try:
+            _append_log(log_path, f"CRASH (unhandled exception): {err_summary} || {tb_tail[:360]}")
+        except OSError:
+            pass
+        try:
+            save_status(
+                state="crashed",
+                last_event=f"抢占进程异常崩溃: {err_summary[:140]}",
+                last_error=err_summary[:320],
+            )
+        except OSError:
+            pass
+        traceback.print_exc(file=sys.stderr)
+        return 1
     finally:
         try:
             if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):

@@ -233,6 +233,78 @@ def resolve_proxy_env(mode, vps_proxy):
     return {}, "直连(配置强制)"
 
 
+def _common_colab_exe_candidates():
+    """Return platform-specific default candidate paths for the `colab` CLI executable."""
+    cands = [DEFAULT_COLAB_EXE]
+    if os.name == "nt":
+        uv_tool_dir = (os.environ.get("UV_TOOL_DIR") or "").strip()
+        if uv_tool_dir:
+            cands.append(Path(uv_tool_dir).expanduser() / "google-colab-cli" / "Scripts" / "colab.exe")
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            base = (os.environ.get(env_key) or "").strip()
+            if base:
+                cands.append(Path(base) / "uv" / "tools" / "google-colab-cli" / "Scripts" / "colab.exe")
+        cands.append(Path.home() / "pipx" / "venvs" / "google-colab-cli" / "Scripts" / "colab.exe")
+    else:
+        cands.extend([
+            Path("/opt/homebrew/bin/colab"),
+            Path("/usr/local/bin/colab"),
+            Path.home() / ".pyenv" / "shims" / "colab",
+            Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "bin" / "colab",
+            Path.home() / ".local" / "pipx" / "venvs" / "google-colab-cli" / "bin" / "colab",
+        ])
+    return cands
+
+
+def normalize_colab_exe_path(raw):
+    """Normalize a user-configured `colab_exe` value to an actual executable file path.
+
+    Handles common Windows/macOS/Linux pitfalls:
+    - Strips accidental surrounding single/double quotes (e.g. Explorer 'Copy as path').
+    - Expands `~`.
+    - If pointed at a directory (e.g. `...\\Scripts` or `...\\.local\\bin`), resolves
+      `colab.exe` / `colab` inside it (or `Scripts/colab.exe`, `bin/colab`); never returns a directory!
+    - On Windows, prefers sibling `colab.exe` when pointed at extensionless `colab` script.
+    - Resolves bare command names (like `colab`) via `shutil.which`.
+    Returns empty string if no valid executable file can be resolved.
+    """
+    s = str(raw or "").strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if not s:
+        return ""
+    p = Path(s).expanduser()
+    if p.is_dir():
+        sub_cands = (
+            [p / "colab.exe", p / "Scripts" / "colab.exe", p / "bin" / "colab.exe"]
+            if os.name == "nt"
+            else [p / "colab", p / "bin" / "colab"]
+        )
+        for cand in sub_cands:
+            if cand.is_file():
+                return str(cand)
+        return ""
+    if p.is_file():
+        if os.name == "nt" and not p.suffix:
+            exe_cand = p.with_suffix(".exe")
+            if exe_cand.is_file():
+                return str(exe_cand)
+        return str(p)
+    if os.name == "nt" and not p.suffix:
+        exe_cand = p.with_suffix(".exe")
+        if exe_cand.is_file():
+            return str(exe_cand)
+    if "/" not in s and "\\" not in s:
+        found = shutil.which(s)
+        if found:
+            fp = Path(found)
+            if os.name == "nt" and not fp.suffix and fp.with_suffix(".exe").is_file():
+                return str(fp.with_suffix(".exe"))
+            if fp.is_file():
+                return str(fp)
+    return ""
+
+
 def load_config():
     cfg = {}
     try:
@@ -301,21 +373,12 @@ def load_config():
     model = str(cfg.get("model") or deploy_data.get("model_alias") or DEF_MODEL).strip()
     base = (base or DEF_BASE_URL).rstrip("/")
 
-    # v2.5: 配置里的 colab_exe 若在本机不存在（换设备拷来的旧路径），
-    # 自动回退：内置默认路径 -> PATH 里的 colab -> 裸 "colab"（运行时报错可见）
-    colab_cfg = str(cfg.get("colab_exe") or "").strip()
-    if colab_cfg and not Path(colab_cfg).exists():
-        colab_cfg = ""
+    # v2.5/v2.11: 配置里的 colab_exe 去除引号/校验为真实可执行文件（若误填目录自动补全 colab.exe），
+    # 失效时自动回退：内置/常见工具路径 -> PATH 里的 colab -> 裸 "colab"（运行时报错可见）
+    colab_cfg = normalize_colab_exe_path(cfg.get("colab_exe"))
     if not colab_cfg:
-        cand_list = [DEFAULT_COLAB_EXE]
-        if os.name != "nt":
-            cand_list.extend([
-                Path("/opt/homebrew/bin/colab"),
-                Path("/usr/local/bin/colab"),
-                Path.home() / ".pyenv" / "shims" / "colab",
-            ])
-        found_colab = next((str(p) for p in cand_list if p.exists()), "")
-        colab_exe = found_colab or shutil.which("colab") or "colab"
+        found_colab = next((str(p) for p in _common_colab_exe_candidates() if p.is_file()), "")
+        colab_exe = found_colab or normalize_colab_exe_path(shutil.which("colab")) or "colab"
     else:
         colab_exe = colab_cfg
     try:
@@ -1058,11 +1121,19 @@ def oauth_logout(cfg):
 
 
 def _sibling_venv_python(cfg):
-    """返回 colab_exe 所属虚拟环境的 python 路径（含 colab_cli 依赖，跨 Windows/Linux）。"""
-    exe = str(cfg.get("colab_exe") or "").strip()
-    if not exe:
+    """返回 colab_exe 所属虚拟环境/解释器的 python 路径（含 colab_cli 依赖，跨 Windows/Linux）。
+
+    兼容：
+    1. Linux/macOS 脚本首行 shebang（uv / pipx / venv）；
+    2. venv/conda 同目录 python(.exe)（`...\\Scripts\\colab.exe` 同级）；
+    3. Windows 标准 Python / Conda 上一级 python.exe（`...\\Python312\\Scripts\\colab.exe` -> `...\\Python312\\python.exe`）；
+    4. Windows `uv tool` / `pipx` 跳板可执行文件（`~/.local/bin/colab.exe` -> `%APPDATA%\\uv\\tools\\google-colab-cli\\Scripts\\python.exe`）。
+    """
+    raw_exe = str(cfg.get("colab_exe") or "").strip()
+    if not raw_exe:
         return None
-    p = Path(exe)
+    exe = normalize_colab_exe_path(raw_exe) or raw_exe
+    p = Path(exe).expanduser()
     if not p.exists():
         resolved = shutil.which(exe)
         if resolved:
@@ -1080,15 +1151,51 @@ def _sibling_venv_python(cfg):
                         w = shutil.which(parts[1])
                         if w:
                             return w
-                    elif cand.exists():
+                    elif cand.is_file():
                         return str(cand)
         except OSError:
             pass
-    # 2. 同目录查找 python.exe / python3 / python
-    for name in ("python.exe", "python3", "python"):
-        cand = p.with_name(name)
-        if cand.exists():
-            return str(cand)
+    # 2. 同目录及符号链接目标同目录查找 python.exe / python3 / python
+    search_bases = [p]
+    try:
+        rp = p.resolve()
+        if rp != p:
+            search_bases.append(rp)
+    except OSError:
+        pass
+    for base_p in search_bases:
+        for name in ("python.exe", "python3", "python"):
+            cand = base_p.with_name(name)
+            if cand.is_file():
+                return str(cand)
+    # 3. Windows 标准 Python / Conda：`Python312\Scripts\colab.exe` -> `Python312\python.exe`
+    for base_p in search_bases:
+        if base_p.is_file() and base_p.parent.name.lower() in ("scripts", "bin"):
+            for name in ("python.exe", "python3", "python"):
+                cand = base_p.parent.parent / name
+                if cand.is_file():
+                    return str(cand)
+    # 4. uv tool / pipx 跳板（例如 ~/.local/bin/colab.exe 同级无 python.exe）
+    if p.is_file() and p.parent.name.lower() == "bin":
+        tool_py_cands = []
+        uv_tool_dir = (os.environ.get("UV_TOOL_DIR") or "").strip()
+        if uv_tool_dir:
+            ut = Path(uv_tool_dir).expanduser() / "google-colab-cli"
+            tool_py_cands.extend([ut / "Scripts" / "python.exe", ut / "bin" / "python", ut / "bin" / "python3"])
+        if os.name == "nt":
+            for env_key in ("APPDATA", "LOCALAPPDATA"):
+                base = (os.environ.get(env_key) or "").strip()
+                if base:
+                    tool_py_cands.append(Path(base) / "uv" / "tools" / "google-colab-cli" / "Scripts" / "python.exe")
+            tool_py_cands.append(Path.home() / "pipx" / "venvs" / "google-colab-cli" / "Scripts" / "python.exe")
+        else:
+            tool_py_cands.extend([
+                Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "bin" / "python",
+                Path.home() / ".local" / "pipx" / "venvs" / "google-colab-cli" / "bin" / "python",
+            ])
+        for cand in tool_py_cands:
+            if cand.is_file():
+                return str(cand)
     return None
 
 
@@ -1355,12 +1462,42 @@ def gpu_targets(cfg):
     return tg
 
 
+def _format_colab_cli_error(rc, out, colab_exe=""):
+    """将 run_colab 失败原因转成界面可直接展示的简明中文诊断文案。"""
+    raw = str(out or "").strip()
+    exe_disp = str(colab_exe or "").strip() or "未配置"
+    if rc == -2:
+        low = raw.lower()
+        if "filenotfounderror" in low or "winerror 2" in low or "no such file" in low:
+            return f"找不到 colab CLI（请在设置中检查 Colab CLI 路径，当前: {exe_disp}）"
+        if "permissionerror" in low or "winerror 5" in low or "winerror 225" in low or "access is denied" in low:
+            return f"无法启动 colab CLI（路径填成了文件夹、无权限或被杀毒软件拦截，当前: {exe_disp}）"
+        if "winerror 193" in low or "not a valid win32" in low or "exec format error" in low:
+            return f"colab CLI 不是有效可执行文件（Windows 请指向具体的 colab.exe，当前: {exe_disp}）"
+        return f"启动 colab CLI 失败（{raw[:140]}）" if raw else f"启动 colab CLI 失败（当前: {exe_disp}）"
+    if rc == -1:
+        return "查询会话超时（请检查系统代理或网络连通性）"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    snippet = " | ".join(lines[-2:])[:160] if lines else ""
+    if _NETWORK_ERR_HINT_RE.search(raw):
+        return f"查询会话网络/代理异常（请检查代理）: {snippet}" if snippet else "查询会话网络/代理异常（请检查代理）"
+    if _HARD_AUTH_ERR_RE.search(raw):
+        return f"查询会话鉴权失败（HTTP 401，请重授权）: {snippet}" if snippet else "查询会话鉴权失败（HTTP 401，请重授权）"
+    if snippet:
+        return f"查询会话失败（检查代理或凭证）: {snippet}"
+    return "查询会话失败（检查代理或凭证）"
+
+
 def list_sessions(cfg):
     """colab sessions（只列活跃会话）-> [(name, hardware, endpoint), ...]；
-    查询失败返回 None（fail-open，由调用方决定）。"""
+    查询失败返回 None（fail-open，由调用方决定），并将可读失败原因写入 cfg['_last_list_sessions_error']。"""
     rc, out = run_colab(["sessions"], cfg, timeout=45)
     if rc != 0:
+        if isinstance(cfg, dict):
+            cfg["_last_list_sessions_error"] = _format_colab_cli_error(rc, out, cfg.get("colab_exe", ""))
         return None
+    if isinstance(cfg, dict):
+        cfg["_last_list_sessions_error"] = ""
     res = []
     for line in out.splitlines():
         m = SESSION_RE.match(line.strip())

@@ -2280,6 +2280,179 @@ def test_network_outage_never_misclassified_as_blocked_auth_and_stale_block_auto
     assert RollingScheduler._is_auth_unauthorized(snaps[0]) is False
 
 
+def test_colab_exe_hardening_venv_lookup_provisioner_oserror_and_error_surfacing(tmp_path: Path, monkeypatch):
+    """Verify v1.3.5 hardening against misconfigured/blocked colab_exe and silent provisioner crashes:
+    1. normalize_colab_exe_path strips quotes, auto-resolves directory -> colab.exe, never accepts bare dirs.
+    2. _sibling_venv_python supports standard Windows Python (Scripts/colab.exe -> ../python.exe) & uv tool dir.
+    3. colab_provisioner._run_quick_colab catches OSError -> blocked_cli_error; main() logs crashes & CLI errors
+       into provisioner.log and status.json instead of dying silently after 'Starting Colab GPU provisioner'.
+    4. list_sessions & poll_account_once surface exact CLI OSError causes instead of generic proxy/creds text,
+       and save_config auto-heals quoted/dir paths while rejecting nonexistent paths.
+    """
+    import importlib.util
+    import os
+    from app.backend import OpsController
+    from keepalive import colab_keepalive as ka
+
+    script_path = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "colab_provisioner.py"
+    spec = importlib.util.spec_from_file_location("colab_provisioner_cli_mod", script_path)
+    assert spec and spec.loader
+    cp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp)
+
+    exe_name = "colab.exe" if os.name == "nt" else "colab"
+    py_name = "python.exe" if os.name == "nt" else "python"
+
+    # 1. Standard Python layout: PyDir/python(.exe) + PyDir/Scripts/colab(.exe)
+    py_root = tmp_path / "Python312"
+    scripts_dir = py_root / ("Scripts" if os.name == "nt" else "bin")
+    scripts_dir.mkdir(parents=True)
+    fake_py = py_root / py_name
+    fake_py.write_text("", encoding="utf-8")
+    fake_colab = scripts_dir / exe_name
+    fake_colab.write_text("", encoding="utf-8")
+    empty_dir = tmp_path / "empty_folder"
+    empty_dir.mkdir()
+
+    # Quoted path, directory path, and Python root directory all auto-resolve to the real executable file
+    assert Path(ka.normalize_colab_exe_path(f'"{fake_colab}"')) == fake_colab
+    assert Path(ka.normalize_colab_exe_path(str(scripts_dir))) == fake_colab
+    assert Path(ka.normalize_colab_exe_path(str(py_root))) == fake_colab
+    assert ka.normalize_colab_exe_path(str(empty_dir)) == ""
+    assert ka.normalize_colab_exe_path(str(tmp_path / "nope" / exe_name)) == ""
+
+    if os.name == "nt":
+        # Extensionless `colab` next to `colab.exe` prefers `colab.exe`
+        extless = scripts_dir / "colab"
+        extless.write_text("", encoding="utf-8")
+        assert Path(ka.normalize_colab_exe_path(str(extless))) == fake_colab
+
+    # 2. _sibling_venv_python resolves parent python(.exe) for Scripts/colab(.exe)
+    found_py = ka._sibling_venv_python({"colab_exe": str(fake_colab)})
+    assert found_py is not None and Path(found_py) == fake_py
+
+    # Also resolves uv tool venv python when colab executable is in a trampoline `bin/` directory
+    local_bin = tmp_path / "local" / "bin"
+    local_bin.mkdir(parents=True)
+    trampoline = local_bin / exe_name
+    trampoline.write_text("", encoding="utf-8")
+    uv_root = tmp_path / "uv_tools"
+    uv_py_dir = uv_root / "google-colab-cli" / ("Scripts" if os.name == "nt" else "bin")
+    uv_py_dir.mkdir(parents=True)
+    uv_py = uv_py_dir / py_name
+    uv_py.write_text("", encoding="utf-8")
+    monkeypatch.setenv("UV_TOOL_DIR", str(uv_root))
+    found_uv_py = ka._sibling_venv_python({"colab_exe": str(trampoline)})
+    assert found_uv_py is not None and Path(found_uv_py) == uv_py
+
+    # 3a. provisioner _find_colab_exe resolves directory & strips quotes
+    assert Path(cp._find_colab_exe(f'"{scripts_dir}"')) == fake_colab
+
+    # 3b. provisioner _run_quick_colab catches OSError -> check_target_session returns blocked_cli_error
+    def _raise_perm(*_a, **_kw):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(cp.subprocess, "run", _raise_perm)
+    rc_q, out_q = cp._run_quick_colab(str(fake_colab), "adc", ["sessions"])
+    assert rc_q == 127
+    assert "PermissionError" in out_q
+    _m, _all, blk, raw_b = cp.check_target_session(str(fake_colab), "adc", {"G4"}, "auto")
+    assert blk == "blocked_cli_error"
+    assert "PermissionError" in raw_b
+
+    # 3c. provisioner main() logs STOPPED (blocked_cli_error) to provisioner.log & status.json (no silent exit!)
+    st_dir_cli = tmp_path / "prov_cli_err"
+    monkeypatch.setattr(
+        cp.sys,
+        "argv",
+        ["colab_provisioner.py", "--gpus", "G4", "--auth", "adc", "--state-dir", str(st_dir_cli), "--colab-exe", str(fake_colab)],
+    )
+    rc_main_cli = cp.main()
+    assert rc_main_cli == 2
+    pv_log_cli = (st_dir_cli / "provisioner.log").read_text(encoding="utf-8")
+    pv_st_cli = json.loads((st_dir_cli / "status.json").read_text(encoding="utf-8"))
+    assert "STOPPED (blocked_cli_error):" in pv_log_cli
+    assert "PermissionError" in pv_log_cli
+    assert pv_st_cli["state"] == "blocked_cli_error"
+
+    # 3d. provisioner main() catches unexpected runtime exceptions into provisioner.log & status.json
+    st_dir_crash = tmp_path / "prov_crash"
+    monkeypatch.setattr(cp, "check_target_session", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom-unexpected")))
+    monkeypatch.setattr(
+        cp.sys,
+        "argv",
+        ["colab_provisioner.py", "--gpus", "G4", "--auth", "adc", "--state-dir", str(st_dir_crash), "--colab-exe", str(fake_colab)],
+    )
+    rc_main_crash = cp.main()
+    assert rc_main_crash == 1
+    pv_log_crash = (st_dir_crash / "provisioner.log").read_text(encoding="utf-8")
+    pv_st_crash = json.loads((st_dir_crash / "status.json").read_text(encoding="utf-8"))
+    assert "CRASH (unhandled exception): RuntimeError: boom-unexpected" in pv_log_crash
+    assert pv_st_crash["state"] == "crashed"
+
+    # 4. list_sessions + poll_account_once + save_config surface real CLI errors cleanly
+    monkeypatch.setattr(ka, "run_colab", lambda _args, _cfg, timeout=45: (-2, "PermissionError: [WinError 5] Access is denied"))
+    cfg_err = {"colab_exe": str(scripts_dir)}
+    assert ka.list_sessions(cfg_err) is None
+    assert "文件夹" in cfg_err["_last_list_sessions_error"] or "无权限" in cfg_err["_last_list_sessions_error"]
+
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-cli",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    meta = ctl.accounts.save_profile_credentials(
+        creds,
+        {"email": "cli@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 3991.09},
+    )
+    aid = meta["id"]
+    pstate = ctl.accounts.profile_dir(aid) / "provisioner_state"
+    (pstate / "status.json").write_text(
+        json.dumps({"state": "blocked_cli_error", "last_error": "OSError launching colab CLI: PermissionError"}),
+        encoding="utf-8",
+    )
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "failed", "error": "OSError launching colab CLI: PermissionError"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "detect_colab_account",
+        lambda _cfg, force_refresh=False, ttl_s=60, cache_path=None: {
+            "email": "cli@example.com",
+            "balance_cu": 3991.09,
+            "auth_status": "ok",
+            "http_status": 200,
+            "balance_stale": False,
+        },
+    )
+    ctl.accounts.poll_account_once(aid)
+    snaps = ctl.accounts.get_accounts_snapshot(gateway_enabled=False, gateway_nodes=[])
+    assert "无法启动 colab CLI" in snaps[0]["error"]
+    assert "Colab CLI 无法启动" in snaps[0]["workflow"]["stages"][0]["detail"]
+    assert "PermissionError" in snaps[0]["workflow"]["stages"][0]["detail"]
+
+    # save_config normalizes directory -> colab(.exe) and rejects empty dirs
+    from app import backend as bk
+
+    cfg_file = tmp_path / "ka_save" / "colab_config.json"
+    monkeypatch.setattr(ka, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(bk.ka, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(bk.pv, "sync_provisioner_config", lambda quiet=True: [])
+    monkeypatch.setattr(ctl, "_poll_gateway_once", lambda: None)
+    monkeypatch.setattr(ctl, "trigger_remote_refresh", lambda: None)
+    saved = ctl.save_config({"colab_exe": f'"{scripts_dir}"'})
+    assert Path(saved["config"]["colab_exe"]) == fake_colab
+    with pytest.raises(ValueError, match="不能填文件夹"):
+        ctl.save_config({"colab_exe": str(empty_dir)})
+    with pytest.raises(ValueError, match="不存在或无法执行"):
+        ctl.save_config({"colab_exe": str(tmp_path / "does_not_exist" / exe_name)})
+
+
+
 
 
 

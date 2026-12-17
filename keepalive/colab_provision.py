@@ -1078,14 +1078,8 @@ def _run_pipeline(cfg, extra_args=None):
     if getattr(sys, "frozen", False):
         prov_cmd = [sys.executable, "--worker", "provisioner"] + args[1:]
     else:
-        py_exe = sys.executable
-        if cfg.get("colab_exe"):
-            for py_name in ("python.exe", "python3", "python"):
-                cand_py = Path(cfg["colab_exe"]).with_name(py_name)
-                if cand_py.exists():
-                    py_exe = str(cand_py)
-                    break
-        prov_cmd = [py_exe] + args
+        py_exe = ka._sibling_venv_python(cfg) if hasattr(ka, "_sibling_venv_python") else None
+        prov_cmd = [py_exe or sys.executable] + args
 
     try:
         _write_pipeline_status(cfg, "provisioning", gpus=_format_gpu_spec(eff_prov))
@@ -1118,7 +1112,8 @@ def _run_pipeline(cfg, extra_args=None):
                 phase = "failed"
             else:
                 phase = "stopped"
-            wlog("流水线在抢占阶段结束 (rc=%s, phase=%s)，不触发自动部署" % (rc, phase))
+            err_note = (" | " + prov_err[:200]) if prov_err else ""
+            wlog("流水线在抢占阶段结束 (rc=%s, phase=%s)%s，不触发自动部署" % (rc, phase, err_note))
             _write_pipeline_status(cfg, phase, provision_rc=rc, error=prov_err)
             return
 

@@ -1292,6 +1292,32 @@ class OpsController:
             if str_key in payload and payload[str_key] is not None:
                 raw[str_key] = str(payload[str_key]).strip()
 
+        if "colab_exe" in payload and payload["colab_exe"] is not None:
+            cleaned_exe = str(payload["colab_exe"]).strip()
+            while len(cleaned_exe) >= 2 and cleaned_exe[0] == cleaned_exe[-1] and cleaned_exe[0] in ('"', "'"):
+                cleaned_exe = cleaned_exe[1:-1].strip()
+            if not cleaned_exe:
+                raw["colab_exe"] = ""
+            else:
+                norm_exe = (
+                    ka.normalize_colab_exe_path(cleaned_exe)
+                    if hasattr(ka, "normalize_colab_exe_path")
+                    else cleaned_exe
+                )
+                if norm_exe:
+                    raw["colab_exe"] = norm_exe
+                else:
+                    p_chk = Path(cleaned_exe).expanduser()
+                    if p_chk.is_dir():
+                        raise ValueError(
+                            "Colab CLI 路径不能填文件夹（未在该目录下找到 colab.exe），"
+                            "请填写具体的 colab.exe 完整路径，或留空自动探测"
+                        )
+                    raise ValueError(
+                        f"Colab CLI 路径不存在或无法执行: {cleaned_exe}"
+                        "（请填写具体的 colab.exe 完整路径，或留空自动探测）"
+                    )
+
         if raw.get("sg_fixed_url") and not raw.get("sg_openai_base_url"):
             raw["sg_openai_base_url"] = raw["sg_fixed_url"].rstrip("/") + "/v1"
 

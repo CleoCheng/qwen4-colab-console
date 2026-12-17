@@ -33,10 +33,12 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🛡️ 彻底根治代理/网络波动被误判为「掉授权 (401)」并锁死界面的假警报问题**：
-  - **抢占引擎精准区分“断网/代理波动”与“真正 401/令牌撤销”**（`colab-gpu-provisioner/colab_provisioner.py`）：`google-colab-cli` 在 OAuth 刷新遇到 `ConnectionResetError(10054)` / `SSLEOFError` / `ConnectTimeoutError` 等网络错误时会统一输出误导文案 `No valid default credentials found`。新版在判定前会回查 `colab.log` 真实错误，网络/代理异常时**绝不触发 `blocked_auth` 退出**，改为进入 **`waiting_network`（⚠ 网络波动 · 等待重连）** 退避重连，代理恢复后自动无缝继续抢占；仅在确认真正的 `HTTP 401` / `invalid_grant` / `revoked` 时才停抢报鉴权失效；
-  - **令牌自证有效后自动解红标锁死**（`app/accounts.py` + `app/scheduler.py` + `keepalive/colab_keepalive.py` + `app/ui/app.js`）：余额接口将网络/SSL 错误准确归类为 `network_error`（绝不误标 `unauthorized`）；一旦实测 `ccu-info` 返回 `HTTP 200`（`auth_status="ok"`），自动清除磁盘残留的历史 `blocked_auth` 标记并立刻恢复正常状态与「▶ 抢占」按钮，彻底告别网络恢复后仍被迫重新走 Google 授权的烦恼。
-- **⚡ 继承 v1.3.3 升级无缝续跑部署与残留 `deploying` 秒级自愈、v1.3.2 保活/部署内核互斥与僵尸 WebSocket 强杀重试、v1.3.0 Basalt Blackwell 原生加速**。
+- **🛡️ 彻底根治 `colab_exe` 路径误填/拦截导致的“抢占首行即静默崩溃 + 查询会话失败”盲区**：
+  - **抢占引擎全面捕获 `OSError` 与未捕获异常**（`colab-gpu-provisioner/colab_provisioner.py`）：`_run_quick_colab` 与 `subprocess.Popen` 均捕获 `OSError` 并以明确状态 `blocked_cli_error` 停抢，顶层兜底捕获未处理异常并把完整报错写入 `provisioner.log` 与 `status.json`，彻底杜绝“只打印一行 `Starting Colab GPU provisioner` 就静默退出”的排障黑盒；
+  - **智能规范化与防呆校验 `colab_exe` 路径**（`keepalive/colab_keepalive.py` + `app/backend.py` + `app/accounts.py`）：自动去除路径两端英文引号（如资源管理器“复制文件地址”带入的引号）；误填目录（如 `...\\Scripts`、`...\\.local\\bin` 或 Python 根目录）时自动补全其下的 `colab.exe`，Windows 下填了无后缀 `colab` 自动优先 `colab.exe`；保存设置时对空目录或不存在路径直接给出明确中文拦截提示；
+  - **全面兼容 Windows 标准 Python 与 `uv tool` / `pipx` 环境**（`keepalive/colab_keepalive.py`）：`_sibling_venv_python` 支持标准 `pip install google-colab-cli`（`Python312\\Scripts\\colab.exe` → 自动向上定位 `Python312\\python.exe`）及 `uv tool` / `pipx` 跳板目录，告别手动改路径绕过“未找到虚拟环境 Python”；
+  - **精准透出真实失败原因**（`keepalive/colab_keepalive.py` + `app/accounts.py` + `app/ui/app.js`）：会话查询或抢占因 `colab.exe` 缺失/填成文件夹/被杀软拦截失败时，卡片与流水线第 1 步直接显示真实原因与 `⚠ CLI 异常` 标记，不再一律笼统提示“检查代理或凭证”。
+- **⚡ 继承 v1.3.4 代理/断网精准退避与假 401 自动解红标、v1.3.3 升级无缝续跑部署、v1.3.2 保活/部署内核互斥与僵尸 WebSocket 强杀重试、v1.3.0 Basalt Blackwell 原生加速**。
 """
 
 

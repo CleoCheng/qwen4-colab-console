@@ -244,7 +244,13 @@ class AccountPoolManager:
 
         cfg = copy.deepcopy(raw_global)
         cfg["session"] = ""
-        cfg["colab_exe"] = str(raw_global.get("colab_exe") or eff_global.get("colab_exe") or "")
+        raw_exe = str(raw_global.get("colab_exe") or "").strip()
+        norm_exe = (
+            self._ka.normalize_colab_exe_path(raw_exe)
+            if hasattr(self._ka, "normalize_colab_exe_path")
+            else raw_exe
+        )
+        cfg["colab_exe"] = norm_exe or str(eff_global.get("colab_exe") or "")
         cfg["colab_auth"] = "adc"
         cfg["colab_home"] = str(home_dir)
         cfg["colab_credentials_file"] = str(cred_file)
@@ -311,10 +317,16 @@ class AccountPoolManager:
             sj = _read_json(pstate / "success.json") or {}
             session = str((sj.get("session") or {}).get("name") or "auto-g4").strip()
 
+        raw_exe = str(raw.get("colab_exe") or "").strip()
+        norm_exe = (
+            self._ka.normalize_colab_exe_path(raw_exe)
+            if hasattr(self._ka, "normalize_colab_exe_path")
+            else raw_exe
+        )
         base.update(
             {
                 "session": session,
-                "colab_exe": str(raw.get("colab_exe") or base.get("colab_exe") or ""),
+                "colab_exe": norm_exe or str(base.get("colab_exe") or ""),
                 "colab_auth": "adc",
                 "colab_home": str(raw.get("colab_home") or (pdir / "home")),
                 "colab_credentials_file": str(raw.get("colab_credentials_file") or (pdir / "credentials.json")),
@@ -774,7 +786,10 @@ class AccountPoolManager:
                 try:
                     active = self._ka.list_sessions(cfg)
                     if active is None:
-                        err = "查询会话失败（检查代理或凭证）"
+                        err = (
+                            str(cfg.get("_last_list_sessions_error") or "").strip()
+                            or "查询会话失败（检查代理或凭证）"
+                        )
                     else:
                         for name, hw, ep in active:
                             s_list.append({"name": name, "hardware": hw, "endpoint": ep})
@@ -1123,8 +1138,10 @@ class AccountPoolManager:
         ka_dir: Path,
         prov_state: str = "",
         auth_unauthorized: bool = False,
+        prov_error: str = "",
     ) -> dict[str, Any]:
         has_sess = len(sessions) > 0
+        brief_prov_err = " ".join(str(prov_error or "").split())[:140]
         # Stage 1: Provision GPU (once instance is online or deploying, Stage 1 is DONE!)
         if has_sess:
             s0 = sessions[0]
@@ -1137,8 +1154,12 @@ class AccountPoolManager:
             att_s = f"第 #{attempt} 轮" if attempt else "轮询中"
             gpu_s = f" ({current_gpu})" if current_gpu else ""
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": f"正在抢占 {att_s}{gpu_s}..."}
-        elif phase == "failed":
-            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": "上次抢占异常退出"}
+        elif prov_state == "blocked_cli_error":
+            detail_cli = f"Colab CLI 无法启动：{brief_prov_err}" if brief_prov_err else "Colab CLI 无法启动，请检查设置中的 Colab CLI 路径"
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": detail_cli}
+        elif phase == "failed" or prov_state == "crashed":
+            detail_fail = f"上次抢占异常退出：{brief_prov_err}" if brief_prov_err else "上次抢占异常退出"
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": detail_fail}
         else:
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "idle", "detail": "待命（点「▶ 抢占」分配 GPU）"}
 
@@ -1378,6 +1399,7 @@ class AccountPoolManager:
                 ka_dir=ka_dir,
                 prov_state=prov_state_str,
                 auth_unauthorized=auth_unauth,
+                prov_error=prov_last_err or str(pipe_st.get("error") or ""),
             )
 
             items.append(
