@@ -1318,7 +1318,7 @@
           }
         } else if (pvInfo.phase === "deploy_failed") {
           statusBadge = `<span class="cluster-pill pill-err">部署失败</span>`;
-        } else if (pvInfo.state === "blocked_cli_error") {
+        } else if (pvInfo.state === "blocked_cli_error" || pvInfo.phase === "blocked_cli_error") {
           statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(pvInfo.last_error || "Colab CLI 无法启动，请检查设置中的 Colab CLI 路径")}">⚠ CLI 异常</span>`;
         } else if (a.error) {
           statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(a.error)}">异常</span>`;
@@ -1347,7 +1347,7 @@
         } else {
           const gwTag = hasSess && a.gateway_node_id ? ` · 网关 ${a.gateway_node_id}` : "";
           const cacheNote = acctSyncing && a.from_cache ? "（核验中）" : "";
-          const cliErrLine = (pvInfo.state === "blocked_cli_error" || pvInfo.state === "crashed") ? (pvInfo.last_error || pvInfo.last_event || "") : "";
+          const cliErrLine = (pvInfo.state === "blocked_cli_error" || pvInfo.phase === "blocked_cli_error" || pvInfo.state === "crashed") ? (pvInfo.last_error || pvInfo.last_event || "") : "";
           const detailLine = hasSess
             ? `实例: ${sess[0].name} (${sess[0].endpoint})${gwTag}${cacheNote}`
             : (isProvisioning && pvInfo.last_event ? pvInfo.last_event : (acctSyncing ? "正在核验远端 Colab 会话与余额..." : (a.error || cliErrLine || `${gpuPolicy} · ${proxyPolicy}`)));

@@ -2452,6 +2452,135 @@ def test_colab_exe_hardening_venv_lookup_provisioner_oserror_and_error_surfacing
         ctl.save_config({"colab_exe": str(tmp_path / "does_not_exist" / exe_name)})
 
 
+def test_scheduler_pauses_on_blocked_cli_error_and_resumes_after_autoclear(tmp_path: Path, monkeypatch):
+    """Verify v1.3.6:
+    1. RollingScheduler skips `blocked_cli_error` accounts in rolling fill & auto_reprovision_on_drop
+       (preventing infinite ~81s crash loops) and emits a critical `cli_exec_error` anomaly.
+    2. Saving a valid `colab_exe` via save_config OR a live `list_sessions` success automatically
+       clears stale `blocked_cli_error` so RollingScheduler resumes immediately.
+    """
+    import os
+    from app import backend as bk
+    from app.backend import OpsController
+    from app.scheduler import RollingScheduler
+    from keepalive import colab_keepalive as ka
+
+    exe_name = "colab.exe" if os.name == "nt" else "colab"
+    fake_colab = tmp_path / "bin" / exe_name
+    fake_colab.parent.mkdir(parents=True)
+    fake_colab.write_text("", encoding="utf-8")
+
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-sched-cli",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    meta = ctl.accounts.save_profile_credentials(
+        creds,
+        {"email": "cli-loop@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 3991.09},
+    )
+    aid = meta["id"]
+    pstate = ctl.accounts.profile_dir(aid) / "provisioner_state"
+    (pstate / "status.json").write_text(
+        json.dumps({"state": "blocked_cli_error", "last_error": "OSError launching colab CLI: PermissionError: [WinError 5]"}),
+        encoding="utf-8",
+    )
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "blocked_cli_error", "error": "OSError launching colab CLI: PermissionError: [WinError 5]"}),
+        encoding="utf-8",
+    )
+    ctl.accounts._runtime_cache[aid] = {
+        "sessions": [],
+        "kernel_state": "ERR",
+        "kernel_detail": "无法启动 colab CLI（路径填成了文件夹、无权限或被杀毒软件拦截）",
+        "account": {"email": "cli-loop@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 3991.09},
+        "error": "无法启动 colab CLI（路径填成了文件夹、无权限或被杀毒软件拦截）",
+        "synced": True,
+    }
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched",
+        action_runner=lambda a_id, act: dispatched.append((a_id, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": [aid],
+            "target_concurrent": 1,
+            "auto_keepalive_enabled": True,
+            "auto_reprovision_on_drop": True,
+            "auto_heal_anomalies": True,
+        }
+    )
+
+    snaps_blocked = ctl.accounts.get_accounts_snapshot(gateway_enabled=False, gateway_nodes=[])
+    assert RollingScheduler._is_cli_blocked(snaps_blocked[0]) is True
+
+    # RollingScheduler MUST NOT dispatch provision_start while CLI is blocked, and MUST report cli_exec_error anomaly
+    sched.tick(snaps_blocked, now=1_760_000_000.0, gateway_enabled=False, gateway_reachable=True)
+    assert dispatched == []
+    r_snap = sched.get_snapshot(snaps_blocked, gateway_enabled=False, gateway_reachable=True)
+    assert any(a["code"] == "cli_exec_error" and a["account_id"] == aid for a in r_snap["anomalies"])
+
+    # Also verify standalone drop auto-reprovision skips CLI-blocked accounts
+    sched._known_online[aid] = "ep-old"
+    sched.update_config({"enabled": False, "auto_reprovision_on_drop": True})
+    sched.tick(snaps_blocked, now=1_760_000_100.0, gateway_enabled=False, gateway_reachable=True)
+    assert dispatched == []
+
+    # 2a. Fixing colab_exe via save_config immediately clears stale blocked_cli_error on disk & cache
+    cfg_file = tmp_path / "ka_cfg" / "colab_config.json"
+    monkeypatch.setattr(ka, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(bk.ka, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(bk.pv, "sync_provisioner_config", lambda quiet=True: [])
+    monkeypatch.setattr(ctl, "_poll_gateway_once", lambda: None)
+    monkeypatch.setattr(ctl, "trigger_remote_refresh", lambda: None)
+    ctl.save_config({"colab_exe": str(fake_colab)})
+
+    st_cleared = json.loads((pstate / "status.json").read_text(encoding="utf-8"))
+    pipe_cleared = json.loads((pstate / "pipeline_status.json").read_text(encoding="utf-8"))
+    assert st_cleared["state"] == "idle"
+    assert pipe_cleared["phase"] == "idle"
+
+    snaps_ok = ctl.accounts.get_accounts_snapshot(gateway_enabled=False, gateway_nodes=[])
+    assert RollingScheduler._is_cli_blocked(snaps_ok[0]) is False
+
+    # RollingScheduler immediately resumes dispatching provision_start once cleared!
+    sched.update_config({"enabled": True, "account_ids": [aid], "target_concurrent": 1})
+    sched.tick(snaps_ok, now=1_760_000_200.0, gateway_enabled=False, gateway_reachable=True)
+    assert dispatched == [(aid, "provision_start")]
+
+    # 2b. Re-seed blocked_cli_error and confirm live poll_account_once (`list_sessions` == []) also auto-clears it
+    (pstate / "status.json").write_text(
+        json.dumps({"state": "blocked_cli_error", "last_error": "OSError launching colab CLI: WinError 5"}),
+        encoding="utf-8",
+    )
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "blocked_cli_error", "error": "OSError launching colab CLI: WinError 5"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctl.accounts._ka, "list_sessions", lambda _cfg: [])
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "detect_colab_account",
+        lambda _cfg, force_refresh=False, ttl_s=60, cache_path=None: {
+            "email": "cli-loop@example.com",
+            "balance_cu": 3991.09,
+            "auth_status": "ok",
+            "http_status": 200,
+            "balance_stale": False,
+        },
+    )
+    ctl.accounts.poll_account_once(aid)
+    assert json.loads((pstate / "status.json").read_text(encoding="utf-8"))["state"] == "idle"
+    assert json.loads((pstate / "pipeline_status.json").read_text(encoding="utf-8"))["phase"] == "idle"
+
+
+
 
 
 

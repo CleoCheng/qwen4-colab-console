@@ -1108,6 +1108,8 @@ def _run_pipeline(cfg, extra_args=None):
                 phase = "stopped"
             elif prov_state == "blocked_auth":
                 phase = "blocked_auth"
+            elif prov_state == "blocked_cli_error":
+                phase = "blocked_cli_error"
             elif rc != 0:
                 phase = "failed"
             else:

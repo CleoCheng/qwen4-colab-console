@@ -851,6 +851,10 @@ class AccountPoolManager:
 
                 acct_info = fut_acct.result()
 
+            # Auto-heal stale blocked_cli_error markers once `colab sessions` executes cleanly (rc=0)
+            if not sess_err:
+                self._clear_stale_cli_error(pstate)
+
             # Auto-heal stale blocked_auth markers whenever live Colab ccu-info returns HTTP 200 OK
             if (
                 isinstance(acct_info, dict)
@@ -1117,6 +1121,56 @@ class AccountPoolManager:
                 pass
         return cleared
 
+    @staticmethod
+    def _clear_stale_cli_error(pstate: Path) -> bool:
+        """Clear stale blocked_cli_error status/pipeline markers on disk once Colab CLI works or config is fixed."""
+        cleared = False
+        st_p = pstate / "status.json"
+        old_st = _read_json(st_p)
+        if isinstance(old_st, dict) and old_st.get("state") == "blocked_cli_error":
+            old_st["state"] = "idle"
+            old_st["last_error"] = ""
+            old_st["last_event"] = "Colab CLI 已恢复可用，可重新启动抢占"
+            try:
+                _write_json(st_p, old_st)
+                cleared = True
+            except OSError:
+                pass
+        pipe_p = pstate / "pipeline_status.json"
+        old_pipe = _read_json(pipe_p)
+        if isinstance(old_pipe, dict):
+            old_phase = str(old_pipe.get("phase") or "")
+            old_err = str(old_pipe.get("error") or "")
+            if old_phase == "blocked_cli_error" or (
+                old_phase == "failed" and (cleared or "oserror launching colab cli" in old_err.lower())
+            ):
+                old_pipe["phase"] = "idle"
+                old_pipe["error"] = ""
+                try:
+                    _write_json(pipe_p, old_pipe)
+                    cleared = True
+                except OSError:
+                    pass
+        return cleared
+
+    def clear_all_cli_errors(self) -> int:
+        """Clear stale blocked_cli_error markers across all bound accounts (called after fixing colab_exe)."""
+        cleared_cnt = 0
+        for prof in self.list_profiles():
+            aid = prof.get("id")
+            if not aid:
+                continue
+            pdir = self.profile_dir(aid)
+            if self._clear_stale_cli_error(pdir / "provisioner_state"):
+                cleared_cnt += 1
+            with self._lock:
+                cur = self._runtime_cache.get(aid)
+                if isinstance(cur, dict):
+                    err_s = str(cur.get("error") or "")
+                    if "colab cli" in err_s.lower():
+                        cur["error"] = ""
+        return cleared_cnt
+
     def _compute_account_workflow(
         self,
         *,
@@ -1154,7 +1208,7 @@ class AccountPoolManager:
             att_s = f"第 #{attempt} 轮" if attempt else "轮询中"
             gpu_s = f" ({current_gpu})" if current_gpu else ""
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "running", "detail": f"正在抢占 {att_s}{gpu_s}..."}
-        elif prov_state == "blocked_cli_error":
+        elif prov_state == "blocked_cli_error" or phase == "blocked_cli_error":
             detail_cli = f"Colab CLI 无法启动：{brief_prov_err}" if brief_prov_err else "Colab CLI 无法启动，请检查设置中的 Colab CLI 路径"
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": detail_cli}
         elif phase == "failed" or prov_state == "crashed":

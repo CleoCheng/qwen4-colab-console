@@ -1397,6 +1397,8 @@ class OpsController:
         ka.CONFIG_FILE.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         synced = pv.sync_provisioner_config(quiet=True)
         self.accounts.sync_all_configs(raw)
+        if "colab_exe" in payload and hasattr(self.accounts, "clear_all_cli_errors"):
+            self.accounts.clear_all_cli_errors()
         if raw.get("api_key"):
             key_file = pv.state_dir(ka.load_config()) / "fixed_api_key.txt"
             key_file.parent.mkdir(parents=True, exist_ok=True)

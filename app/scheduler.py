@@ -76,6 +76,14 @@ _AUTH_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CLI_EXEC_ERR_RE = re.compile(
+    r"(?:blocked_cli_error|oserror\s+launching\s+colab\s+cli|"
+    r"找不到\s*colab\s*cli|无法启动\s*colab\s*cli|"
+    r"colab\s*cli\s*不是有效可执行文件|启动\s*colab\s*cli\s*失败|"
+    r"could\s+not\s+locate\s+executable\s+`?colab`?\s+cli)",
+    re.IGNORECASE,
+)
+
 
 def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
@@ -323,6 +331,18 @@ class RollingScheduler:
         return False
 
     @staticmethod
+    def _is_cli_blocked(acct: dict[str, Any]) -> bool:
+        """Return True when the local `colab` CLI executable cannot be launched
+        (e.g. missing, pointed at a folder, or blocked by antivirus WinError 5/225)."""
+        pv_info = acct.get("provision") if isinstance(acct.get("provision"), dict) else {}
+        if pv_info.get("state") == "blocked_cli_error" or pv_info.get("phase") == "blocked_cli_error":
+            return True
+        for txt in (acct.get("error"), pv_info.get("last_error")):
+            if txt and _CLI_EXEC_ERR_RE.search(str(txt)):
+                return True
+        return False
+
+    @staticmethod
     def _is_actively_deploying(acct: dict[str, Any]) -> bool:
         """Trust live-PID-verified `deploy.deploying` boolean when present so a stale
         `phase='deploying'` left on disk after a killed/crashed upgrade never blocks auto-heal."""
@@ -374,6 +394,28 @@ class RollingScheduler:
                 "severity": "critical",
                 "title": "鉴权失效 (401)",
                 "message": msg,
+                "since_s": 0,
+                "attempts": 0,
+                "max_attempts": 0,
+                "exhausted": True,
+                "burning_cu": False,
+                "endpoint": ep,
+            }
+
+        # 0b. Local `colab` CLI cannot be executed (missing / directory / AV WinError 5/225)
+        if self._is_cli_blocked(acct) and not has_sess:
+            err_raw = str(acct.get("error") or pv_info.get("last_error") or "").strip()
+            err_hint = f"（{err_raw[:120]}）" if err_raw else ""
+            return {
+                "account_id": aid,
+                "email": email,
+                "code": "cli_exec_error",
+                "severity": "critical",
+                "title": "Colab CLI 无法启动",
+                "message": (
+                    f"本地 colab CLI 启动失败{err_hint}，已暂停自动轮询避免空转刷日志；"
+                    "请在「参数与调优配置」中将「Colab CLI 路径」留空或指向具体的 colab.exe，并检查杀毒软件拦截"
+                ),
                 "since_s": 0,
                 "attempts": 0,
                 "max_attempts": 0,
@@ -745,9 +787,9 @@ class RollingScheduler:
                         if max_h > 0.0 and age_h >= max_h:
                             hard_expired_list.append((age_s, aid))
                     elif is_in_flight:
-                        if not self._is_auth_unauthorized(a):
+                        if not self._is_auth_unauthorized(a) and not self._is_cli_blocked(a):
                             in_flight_pool.append(aid)
-                    elif not self._is_auth_unauthorized(a):
+                    elif not self._is_auth_unauthorized(a) and not self._is_cli_blocked(a):
                         idle_pool.append(aid)
 
                 # 3a. Retire hard-expired accounts ONLY while maintaining >= target_concurrent online!
@@ -756,7 +798,12 @@ class RollingScheduler:
                 remaining_online = len(online_pool)
                 for age_s, aid in hard_expired_list:
                     can_retire_safely = (remaining_online - 1) >= target
-                    solo_self_rotate = (len(pool_ids) <= target) and (len(idle_pool) == 0) and (len(in_flight_pool) == 0)
+                    solo_self_rotate = (
+                        (len(pool_ids) <= target)
+                        and (len(idle_pool) == 0)
+                        and (len(in_flight_pool) == 0)
+                        and not self._is_cli_blocked(acct_map[aid])
+                    )
                     if can_retire_safely or solo_self_rotate:
                         if self._can_fire(aid, "stop_instance", ts, cooldown_s=120.0):
                             em = acct_map[aid].get("email") or aid
@@ -819,7 +866,12 @@ class RollingScheduler:
                     if cfg["enabled"] and aid in pool_set:
                         continue
                     a = acct_map.get(aid)
-                    if not a or not a.get("enabled", True) or self._is_auth_unauthorized(a):
+                    if (
+                        not a
+                        or not a.get("enabled", True)
+                        or self._is_auth_unauthorized(a)
+                        or self._is_cli_blocked(a)
+                    ):
                         continue
                     if self._can_fire(aid, "provision_start", ts, cooldown_s=60.0):
                         em = a.get("email") or aid
@@ -854,6 +906,17 @@ class RollingScheduler:
                                     aid,
                                     "provision_stop",
                                     f"异常止损: {em} Colab 鉴权失效 (401)，已自动停止无效抢占轮询，请点击「重授权」重新绑定",
+                                )
+                            )
+                    elif code == "cli_exec_error":
+                        if bool((a.get("provision") or {}).get("provisioning")) and self._can_fire(
+                            aid, "provision_stop", ts, cooldown_s=90.0
+                        ):
+                            actions_to_run.append(
+                                (
+                                    aid,
+                                    "provision_stop",
+                                    f"异常止损: {em} 本地 Colab CLI 无法启动，已停止无效抢占空转，请检查 Colab CLI 路径或杀毒软件拦截",
                                 )
                             )
                     elif code == "deploy_failed_online":
