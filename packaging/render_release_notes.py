@@ -33,10 +33,11 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🛑 滚动调度器遇到 `Colab CLI 无法启动` 自动暂停空转，恢复后秒级自动续跑**：
-  - **调度器止损防刷日志**（`app/scheduler.py`）：当本地 `colab.exe` 缺失、路径填成目录或被杀毒软件拦截（`blocked_cli_error` / `WinError 5` 等）时，滚动补位与断线重抢会自动跳过该账号并标出严重异常 **`Colab CLI 无法启动`**，彻底杜绝每 ~80 秒循环崩溃并刷出数千行 `provisioner.out.log`；
-  - **路径修复或放行后全自动解除锁定**（`app/accounts.py` + `app/backend.py` + `keepalive/colab_provision.py`）：一旦在设置页保存有效的 `Colab CLI 路径`，或下一次后台轮询实测 `colab sessions` 正常执行，系统自动清除磁盘残留的 `blocked_cli_error` 标记并立即恢复自动抢占调度。
-- **🛡️ 继承 v1.3.5 `colab_exe` 路径智能防呆（去引号/目录自动补全/兼容标准 Python 与 `uv`/`pipx`）及抢占引擎 `OSError` 与未捕获异常落盘、v1.3.4 代理波动退避与假 401 自动解红标、v1.3.3 升级续跑部署、v1.3.0 Basalt Blackwell 原生加速**。
+- **🎯 彻底修复「单机直连模式（免 VPS）」多账号部署成功后界面仍误显示「待部署 / DOWN / 0台」的问题**：
+  - **多账号隔离目录单机节点聚合**（`app/backend.py` + `app/ui/app.js`）：修复单机模式下只读取旧全局 `provisioner/state/deploy_result.json` 导致读空的问题，改为直接扫描所有在线绑定账号各自的 `accounts/<id>/provisioner_state/deploy_result.json`，准确渲染直连节点（含 **Basalt NVFP4 / DFlash2** 信息）、顶部「单机直连模式运行中」状态胶囊、KPI 卡片「直连在线 / 单机直连就绪 N 台」以及「节点与 API 接入」页的公网地址与 API Key；
+  - **优化 Cloudflare 临时域名 DNS 传播自检**（`colab-gpu-provisioner/deploy_qwen4.py`）：`cloudflared` 启动后先静置 4 秒避免触发 Colab 内部解析器负缓存，并将公网 `/v1/models` 探测窗口从 ~20 秒延长至最多 ~58 秒（18 次 × 3 秒），若 Colab VM 内部仍未解析完成则标注清晰的 DNS 传播说明而非原始报错；
+  - **清理单机模式残留的网关状态字段与日志**（`keepalive/colab_provision.py`）：单机部署完成后 `pipeline_status.json` 明确记录 `mode="standalone"`、`cloudflare_url`、`standalone_ready`，不再写入误导性的 `node_registered: false`、`healthy_nodes: 0` 或 `port=?` 网关日志。
+- **🛡️ 继承 v1.3.6 滚动调度器 `Colab CLI` 异常自动暂停与恢复续跑、v1.3.5 `colab_exe` 路径智能防呆与异常落盘、v1.3.4 代理波动退避与假 401 自动解红标、v1.3.0 Basalt Blackwell 原生加速**。
 """
 
 

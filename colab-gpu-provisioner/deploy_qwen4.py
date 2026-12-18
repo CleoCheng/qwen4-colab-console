@@ -1149,8 +1149,10 @@ def verify_endpoints(public_url: str | None, api_key: str) -> dict:
 
     # 4. Public Cloudflare Tunnel /v1/models check (retry for DNS propagation)
     if public_url:
+        # Brief initial settle so Colab VM's GCE DNS resolver doesn't negatively cache brand-new *.trycloudflare.com
+        time.sleep(4)
         pub_status, pub_body = 0, ""
-        for _ in range(10):
+        for attempt_idx in range(18):
             pub_status, pub_body = _http_json(
                 f"{public_url}/v1/models",
                 None,
@@ -1159,8 +1161,19 @@ def verify_endpoints(public_url: str | None, api_key: str) -> dict:
             )
             if pub_status == 200:
                 break
-            time.sleep(2)
-        results["public_tunnel_models"] = {"status": pub_status, "preview": str(pub_body)[:300]}
+            if attempt_idx < 17:
+                time.sleep(3)
+        pub_preview = str(pub_body)[:300]
+        pub_entry: dict = {"status": pub_status, "preview": pub_preview}
+        if pub_status == 0 and any(
+            k in pub_preview.lower()
+            for k in ("name or service not known", "temporary failure in name resolution", "nodename nor servname")
+        ):
+            pub_entry["note"] = (
+                "Cloudflare 临时域名 DNS 仍在传播中（Colab 内部解析延迟），"
+                "公网隧道已正常运行，通常 30-60 秒内即可外部正常访问"
+            )
+        results["public_tunnel_models"] = pub_entry
 
     return results
 

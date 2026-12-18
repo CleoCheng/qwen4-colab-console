@@ -2580,6 +2580,182 @@ def test_scheduler_pauses_on_blocked_cli_error_and_resumes_after_autoclear(tmp_p
     assert json.loads((pstate / "pipeline_status.json").read_text(encoding="utf-8"))["phase"] == "idle"
 
 
+def test_standalone_multi_account_deploy_result_dns_retry_and_pipeline_status(tmp_path: Path, monkeypatch):
+    """Verify v1.3.7 fixes for Standalone Mode (gateway_enabled=False):
+    1. OpsController.get_snapshot reads per-account `accounts/<id>/provisioner_state/deploy_result.json`
+       instead of empty legacy global state dir, populates healthy standalone node(s), Cloudflare URLs,
+       API key, Basalt backend_kind, and ignores stale deploy_result.json older than success.json.
+    2. deploy_qwen4.verify_endpoints retries Cloudflare DNS propagation (>10 attempts) and records a clear
+       DNS propagation note if still resolving inside Colab VM.
+    3. colab_provision.cmd_deploy writes standalone-specific pipeline_status.json fields without
+       misleading gateway `node_registered=False, healthy_nodes=0` or `port=?`.
+    """
+    import importlib.util
+    import os
+    from app import backend as bk
+    from app.backend import OpsController
+    from keepalive import colab_provision as pv
+
+    # 1. Multi-account standalone snapshot reads account-isolated deploy_result.json (NOT empty global dir!)
+    global_ka = tmp_path / "global_ka"
+    global_pv = tmp_path / "global_pv"
+    global_ka.mkdir(parents=True)
+    (global_pv / "state").mkdir(parents=True)
+    global_cfg_file = global_ka / "colab_config.json"
+    global_cfg_file.write_text(
+        json.dumps(
+            {
+                "gateway_enabled": False,
+                "provisioner_dir": str(global_pv),
+                "api_key": "",
+                "model": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bk.ka, "CONFIG_FILE", global_cfg_file)
+    monkeypatch.setattr(bk.ka, "PROVISIONER_DIR", global_pv)
+    monkeypatch.setattr(bk.ka, "HERE", global_ka)
+    monkeypatch.setattr(bk.ka, "GPU_CACHE", global_ka / "gpu_types_cache.json")
+
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-standalone",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    meta = ctl.accounts.save_profile_credentials(
+        creds,
+        {"email": "solo@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 3991.09},
+    )
+    aid = meta["id"]
+    pstate = ctl.accounts.profile_dir(aid) / "provisioner_state"
+    dep_path = pstate / "deploy_result.json"
+    dep_path.write_text(
+        json.dumps(
+            {
+                "engine": "basalt",
+                "drafter": "dflash2",
+                "quant": "NVFP4",
+                "ctx_size": 786432,
+                "ctx_per_slot": 262144,
+                "parallel": 3,
+                "kv_type": "nvfp4",
+                "model_alias": "Qwen4-35B-A3B-Uncensored",
+                "cloudflare_url": "https://test-node.trycloudflare.com",
+                "openai_base_url": "https://test-node.trycloudflare.com/v1",
+                "anthropic_base_url": "https://test-node.trycloudflare.com",
+                "api_key": "sk-standalone-secret",
+                "account": "solo@example.com",
+                "hardware": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell", "vram_total_gib": 95.6},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctl.accounts._runtime_cache[aid] = {
+        "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": "gpu-g4-solo"}],
+        "kernel_state": "BUSY",
+        "kernel_detail": "远端内核真实 BUSY (conns=1)",
+        "account": {"email": "solo@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 3991.09},
+        "error": "",
+        "synced": True,
+    }
+    # Legacy global state dir has NO deploy_result.json!
+    assert not (global_pv / "state" / "deploy_result.json").exists()
+
+    snap = ctl.get_snapshot()
+    assert snap["mode"] == "standalone"
+    assert snap["gateway"]["healthy_nodes"] == 1
+    assert snap["gateway"]["total_discovered_nodes"] == 1
+    assert snap["gateway"]["openai_base_url"] == "https://test-node.trycloudflare.com/v1"
+    assert snap["gateway"]["anthropic_base_url"] == "https://test-node.trycloudflare.com"
+    assert snap["gateway"]["api_key"] == "sk-standalone-secret"
+    assert snap["gateway"]["total_slots"] == 3
+    node0 = snap["gateway"]["nodes"][0]
+    assert node0["healthy"] is True
+    assert node0["backend_kind"] == "basalt"
+    assert node0["runtime"]["drafter"] == "dflash2"
+    assert node0["access"]["api_key"] == "sk-standalone-secret"
+    assert snap["accounts"][0]["gateway_healthy"] is True
+
+    # Stale deploy_result.json older than fresh success.json (>10s) must be ignored
+    succ_p = pstate / "success.json"
+    succ_p.write_text(json.dumps({"succeeded_at": "2026-12-18T10:00:00+08:00"}), encoding="utf-8")
+    os.utime(dep_path, (1_700_000_000, 1_700_000_000))
+    os.utime(succ_p, (1_700_005_000, 1_700_005_000))
+    snap_stale = ctl.get_snapshot()
+    assert snap_stale["gateway"]["healthy_nodes"] == 0
+    assert snap_stale["gateway"]["nodes"][0]["healthy"] is False
+
+    # 2. deploy_qwen4.verify_endpoints waits past 10 DNS retries & adds clear note on persistent DNS delay
+    dep_script = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "deploy_qwen4.py"
+    spec = importlib.util.spec_from_file_location("deploy_qwen4_dns_mod", dep_script)
+    assert spec and spec.loader
+    dq = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dq)
+    monkeypatch.setattr(dq.time, "sleep", lambda _s: None)
+
+    pub_calls = {"n": 0}
+
+    def _fake_http_succeed_late(url, payload=None, headers=None, timeout=60):
+        if "trycloudflare.com" in url:
+            pub_calls["n"] += 1
+            if pub_calls["n"] < 12:
+                return 0, "<urlopen error [Errno -2] Name or service not known>"
+            return 200, {"data": [{"id": "Qwen4-35B-A3B-Uncensored"}]}
+        return 200, {"choices": [{"message": {"content": "OK"}}], "content": [{"text": "OK"}]}
+
+    monkeypatch.setattr(dq, "_http_json", _fake_http_succeed_late)
+    res_ok = dq.verify_endpoints("https://late-dns.trycloudflare.com", "sk-key")
+    assert res_ok["public_tunnel_models"]["status"] == 200
+    assert pub_calls["n"] == 12
+
+    monkeypatch.setattr(
+        dq,
+        "_http_json",
+        lambda url, payload=None, headers=None, timeout=60: (
+            (0, "<urlopen error [Errno -2] Name or service not known>")
+            if "trycloudflare.com" in url
+            else (200, {"ok": True})
+        ),
+    )
+    res_dns = dq.verify_endpoints("https://slow-dns.trycloudflare.com", "sk-key")
+    assert res_dns["public_tunnel_models"]["status"] == 0
+    assert "DNS 仍在传播" in res_dns["public_tunnel_models"].get("note", "")
+
+    # 3. Standalone cmd_deploy writes mode='standalone' & cloudflare_url without misleading gateway fields
+    st_out = tmp_path / "pipe_standalone"
+    st_out.mkdir()
+    monkeypatch.setattr(
+        pv,
+        "run_deploy",
+        lambda *a, **kw: (
+            True,
+            {
+                "session": "auto-g4",
+                "mode": "standalone",
+                "claimed_port": "",
+                "node_registered": False,
+                "healthy_nodes": 0,
+                "cloudflare_url": "https://test-node.trycloudflare.com",
+                "standalone_ready": True,
+                "cc_synced": False,
+            },
+        ),
+    )
+    pv.cmd_deploy({"provisioner_state_dir": str(st_out), "gateway_enabled": False}, [])
+    pipe_done = json.loads((st_out / "pipeline_status.json").read_text(encoding="utf-8"))
+    assert pipe_done["phase"] == "done"
+    assert pipe_done["mode"] == "standalone"
+    assert pipe_done["cloudflare_url"] == "https://test-node.trycloudflare.com"
+    assert pipe_done["standalone_ready"] is True
+    assert "node_registered" not in pipe_done
+    assert "healthy_nodes" not in pipe_done
+
+
+
 
 
 

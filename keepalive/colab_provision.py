@@ -990,12 +990,18 @@ def run_deploy(
             sid, sdesc = ka.attach_stream(new_cfg)
             _emit("已立即挂接持久保活流: %s" % sdesc)
 
-    _emit("=== 部署并接入 dreammeet 网关完成 (session=%s, port=%s) ===" % (sess, claimed_port or "?"))
+    if gw_enabled:
+        _emit("=== 部署并接入 dreammeet 网关完成 (session=%s, port=%s) ===" % (sess, claimed_port or "?"))
+    else:
+        _emit("=== 单机直连部署完成 (session=%s, url=%s) ===" % (sess, standalone_url or "待刷新"))
     return True, {
         "session": sess,
+        "mode": "gateway" if gw_enabled else "standalone",
         "claimed_port": claimed_port,
         "node_registered": node_registered,
         "healthy_nodes": gw_nodes,
+        "cloudflare_url": standalone_url,
+        "standalone_ready": bool(standalone_url) if not gw_enabled else False,
         "cc_synced": cc_synced,
     }
 
@@ -1033,14 +1039,25 @@ def cmd_deploy(cfg, extra_args=None):
         echo=True,
     )
     if ok:
-        _write_pipeline_status(
-            cfg,
-            "done",
-            session=info.get("session") or sess or "",
-            claimed_port=info.get("claimed_port", ""),
-            node_registered=bool(info.get("node_registered")),
-            healthy_nodes=info.get("healthy_nodes", 0),
-        )
+        if info.get("mode") == "standalone":
+            _write_pipeline_status(
+                cfg,
+                "done",
+                mode="standalone",
+                session=info.get("session") or sess or "",
+                cloudflare_url=info.get("cloudflare_url", ""),
+                standalone_ready=bool(info.get("standalone_ready")),
+            )
+        else:
+            _write_pipeline_status(
+                cfg,
+                "done",
+                mode="gateway",
+                session=info.get("session") or sess or "",
+                claimed_port=info.get("claimed_port", ""),
+                node_registered=bool(info.get("node_registered")),
+                healthy_nodes=info.get("healthy_nodes", 0),
+            )
     else:
         _write_pipeline_status(
             cfg,
@@ -1142,14 +1159,25 @@ def _run_pipeline(cfg, extra_args=None):
                 echo=False,
             )
             if ok:
-                _write_pipeline_status(
-                    cfg,
-                    "done",
-                    session=sess_name,
-                    claimed_port=info.get("claimed_port", ""),
-                    node_registered=bool(info.get("node_registered")),
-                    healthy_nodes=info.get("healthy_nodes", 0),
-                )
+                if info.get("mode") == "standalone":
+                    _write_pipeline_status(
+                        cfg,
+                        "done",
+                        mode="standalone",
+                        session=sess_name,
+                        cloudflare_url=info.get("cloudflare_url", ""),
+                        standalone_ready=bool(info.get("standalone_ready")),
+                    )
+                else:
+                    _write_pipeline_status(
+                        cfg,
+                        "done",
+                        mode="gateway",
+                        session=sess_name,
+                        claimed_port=info.get("claimed_port", ""),
+                        node_registered=bool(info.get("node_registered")),
+                        healthy_nodes=info.get("healthy_nodes", 0),
+                    )
             else:
                 _write_pipeline_status(cfg, "deploy_failed", session=sess_name, error=info.get("error", ""))
         else:

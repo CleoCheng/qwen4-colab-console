@@ -705,7 +705,9 @@
     } else if (isStandalone) {
       if (healthy >= 1) {
         pill.className = "cluster-pill pill-ok";
-        pill.textContent = "● 单机直连模式运行中（免 VPS）";
+        pill.textContent = healthy > 1
+          ? `● 单机直连模式运行中 (${healthy} 台 · 免 VPS)`
+          : "● 单机直连模式运行中（免 VPS）";
       } else {
         pill.className = "cluster-pill pill-idle";
         pill.textContent = "● 单机直连模式（待部署实例）";
@@ -730,7 +732,7 @@
     const kpiGw = document.getElementById("kpi-gw-nodes");
     document.getElementById("kpi-gw-label").textContent = isStandalone ? "单机推理节点" : "网关集群节点";
     if (isStandalone) {
-      kpiGw.textContent = healthy >= 1 ? "直连在线" : "未部署";
+      kpiGw.textContent = healthy >= 1 ? (healthy > 1 ? `直连在线 (${healthy}台)` : "直连在线") : "未部署";
       kpiGw.className = `kpi-value ${healthy >= 1 ? "text-emerald" : "text-amber"}`;
       document.getElementById("kpi-gw-sub").textContent = gw.openai_base_url || "抢占并部署后自动生成公网 API";
     } else {
@@ -834,7 +836,9 @@
     } else if ((acctSum.active_sessions || 0) > 0) {
       kpiPv.textContent = `${acctSum.active_sessions} 台运行中`;
       kpiPv.className = "kpi-value text-emerald";
-      kpiPvSub.textContent = `网关健康入池 ${acctSum.gateway_online || 0} 台`;
+      kpiPvSub.textContent = isStandalone
+        ? `单机直连就绪 ${healthy} 台`
+        : `网关健康入池 ${acctSum.gateway_online || 0} 台`;
     } else {
       kpiPv.textContent = "全员待命";
       kpiPv.className = "kpi-value";
@@ -1345,7 +1349,11 @@
             </div>
           `;
         } else {
-          const gwTag = hasSess && a.gateway_node_id ? ` · 网关 ${a.gateway_node_id}` : "";
+          const gwTag = hasSess
+            ? (isStandalone
+                ? (depInfo.cloudflare_url || a.gateway_healthy ? " · 直连就绪" : "")
+                : (a.gateway_node_id ? ` · 网关 ${a.gateway_node_id}` : ""))
+            : "";
           const cacheNote = acctSyncing && a.from_cache ? "（核验中）" : "";
           const cliErrLine = (pvInfo.state === "blocked_cli_error" || pvInfo.phase === "blocked_cli_error" || pvInfo.state === "crashed") ? (pvInfo.last_error || pvInfo.last_event || "") : "";
           const detailLine = hasSess

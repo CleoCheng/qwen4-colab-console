@@ -206,6 +206,8 @@ def _build_standalone_node(
     deploy_path: Path,
     sessions: list[dict[str, str]],
     account_info: Optional[dict[str, Any]] = None,
+    *,
+    node_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Synthesize a rich node object for Standalone Mode (gateway_enabled=False)."""
     if not deploy_res and not sessions:
@@ -252,7 +254,11 @@ def _build_standalone_node(
     acct = account_info if isinstance(account_info, dict) else {}
     owner_account = str(dep.get("account") or acct.get("email") or cfg.get("colab_account") or "").strip()
     balance_cu = acct.get("balance_cu")
+    engine_name = str(dep.get("engine") or "").strip().lower()
     rt = {
+        "engine": dep.get("engine") or "",
+        "drafter": dep.get("drafter") or "",
+        "basalt_pack": dep.get("basalt_pack") or "",
         "quant": dep.get("quant") or "",
         "ctx_size": dep.get("ctx_size") or 0,
         "ctx_per_slot": dep.get("ctx_per_slot") or 0,
@@ -270,12 +276,13 @@ def _build_standalone_node(
     }
     healthy = bool(sessions) and bool(cf_url or deploy_res)
     slots_total = int(dep.get("parallel") or 0)
-    node_id = f"standalone:{s0.get('name') or cfg.get('session') or 'local'}"
+    eff_node_id = node_id or f"standalone:{s0.get('name') or cfg.get('session') or 'local'}"
+    backend_kind = "basalt" if engine_name == "basalt" else ("llama-server" if deploy_res else "colab-vm")
     return {
-        "id": node_id,
+        "id": eff_node_id,
         "source": "standalone",
         "healthy": healthy,
-        "backend_kind": "llama-server" if deploy_res else "colab-vm",
+        "backend_kind": backend_kind,
         "models": [model_name] if deploy_res else [],
         "inflight": 0,
         "slots_busy": 0,
@@ -922,29 +929,88 @@ class OpsController:
         api_key = str(cfg.get("api_key") or (deploy_res or {}).get("api_key") or "").strip()
         model_default = str(cfg.get("model") or (deploy_res or {}).get("model_alias") or "Qwen4-35B-A3B-Uncensored")
 
-        # Synthesize standalone node OR attach per-node copyable API access details
+        # Synthesize standalone node(s) OR attach per-node copyable API access details
         if not gw_enabled:
             gw_snap["gateway_enabled"] = False
             gw_snap["mode"] = "standalone"
             gw_snap["ok"] = True
             gw_snap["status"] = "standalone"
-            standalone_node = _build_standalone_node(
-                cfg,
-                deploy_res,
-                deploy_path,
-                cb_snap.get("sessions") or [],
-                account_info=cb_snap.get("account") if isinstance(cb_snap.get("account"), dict) else None,
-            )
-            if standalone_node:
-                gw_snap["nodes"] = [standalone_node]
-                gw_snap["healthy_nodes"] = 1 if standalone_node["healthy"] else 0
-                gw_snap["total_discovered_nodes"] = 1
-                acc = standalone_node["access"]
+
+            standalone_nodes: list[dict[str, Any]] = []
+            profiles = self.accounts.list_profiles()
+            if profiles:
+                raw_accts = self.accounts.get_accounts_snapshot(gateway_enabled=False, gateway_nodes=[])
+                primary_dep_res: Optional[dict[str, Any]] = None
+                for pa in raw_accts:
+                    pa_sess = pa.get("sessions") or []
+                    if not pa_sess:
+                        continue
+                    aid = pa["id"]
+                    pstate = self.accounts.profile_dir(aid) / "provisioner_state"
+                    acct_dep_path = pstate / "deploy_result.json"
+                    acct_dep_res = _read_json_safe(acct_dep_path)
+                    # Ignore stale deploy_result.json from an older VM if a newer success.json exists
+                    if acct_dep_res:
+                        succ_p = pstate / "success.json"
+                        try:
+                            if succ_p.exists() and acct_dep_path.exists() and (
+                                succ_p.stat().st_mtime > acct_dep_path.stat().st_mtime + 10.0
+                            ):
+                                acct_dep_res = None
+                        except OSError:
+                            pass
+                    acct_cfg = self.accounts._build_runtime_cfg(aid)
+                    em = str(pa.get("email") or aid).strip()
+                    tag = str(pa.get("label") or (em.split("@", 1)[0] if "@" in em else aid)).strip()
+                    s_name = str(pa_sess[0].get("name") or acct_cfg.get("session") or "local").strip()
+                    nid = f"standalone:{tag}" if len(profiles) > 1 else f"standalone:{s_name}"
+                    node = _build_standalone_node(
+                        acct_cfg,
+                        acct_dep_res,
+                        acct_dep_path,
+                        pa_sess,
+                        account_info=pa.get("account") if isinstance(pa.get("account"), dict) else None,
+                        node_id=nid,
+                    )
+                    if node:
+                        standalone_nodes.append(node)
+                        if acct_dep_res and (primary_dep_res is None or node["healthy"]):
+                            primary_dep_res = acct_dep_res
+                standalone_nodes.sort(key=lambda n: (0 if n.get("healthy") else 1, str(n.get("id") or "")))
+                if not deploy_res and primary_dep_res:
+                    deploy_res = primary_dep_res
+            else:
+                legacy_node = _build_standalone_node(
+                    cfg,
+                    deploy_res,
+                    deploy_path,
+                    cb_snap.get("sessions") or [],
+                    account_info=cb_snap.get("account") if isinstance(cb_snap.get("account"), dict) else None,
+                )
+                if legacy_node:
+                    standalone_nodes.append(legacy_node)
+
+            if standalone_nodes:
+                primary_node = standalone_nodes[0]
+                gw_snap["nodes"] = standalone_nodes
+                gw_snap["healthy_nodes"] = sum(1 for n in standalone_nodes if n.get("healthy"))
+                gw_snap["total_discovered_nodes"] = len(standalone_nodes)
+                acc = primary_node["access"]
                 gw_snap["url"] = acc.get("anthropic_base_url") or ""
                 gw_snap["openai_base_url"] = acc.get("openai_base_url") or ""
                 gw_snap["anthropic_base_url"] = acc.get("anthropic_base_url") or ""
-                if standalone_node["models"]:
-                    gw_snap["models"] = {standalone_node["models"][0]: [standalone_node["id"]]}
+                if not api_key and acc.get("api_key"):
+                    api_key = str(acc["api_key"]).strip()
+                if acc.get("model") and not str(raw_cfg.get("model") or "").strip():
+                    model_default = str(acc["model"]).strip()
+                models_map: dict[str, list[str]] = {}
+                for sn in standalone_nodes:
+                    if not sn.get("healthy"):
+                        continue
+                    for m_name in sn.get("models") or []:
+                        models_map.setdefault(m_name, []).append(sn["id"])
+                if models_map:
+                    gw_snap["models"] = models_map
             else:
                 gw_snap["nodes"] = []
                 gw_snap["healthy_nodes"] = 0
