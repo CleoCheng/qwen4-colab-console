@@ -1462,10 +1462,323 @@ def gpu_targets(cfg):
     return tg
 
 
+_COLAB_LOCK_PERM_RE = re.compile(
+    r"(?:settings\.json\.lock|sessions\.json\.lock|filelock[\s\S]{0,160}permissionerror)",
+    re.IGNORECASE,
+)
+
+_DIRECT_TOKEN_CACHE = {}
+_RELAXED_LOCK_DIRS = set()
+
+
+def _is_colab_lock_permission_error(text):
+    raw = str(text or "")
+    low = raw.lower()
+    if not any(k in low for k in ("permissionerror", "winerror 5", "access is denied", "拒绝访问")):
+        return False
+    return bool(_COLAB_LOCK_PERM_RE.search(raw))
+
+
+def relax_colab_lock_acls(cfg=None):
+    """Best-effort on Windows: relax `0o600` owner-only ACLs created by filelock 4.x under
+    elevated (Administrator) runs so a later non-elevated console window can still read/lock
+    `settings.json.lock` and `sessions.json.lock` without hitting WinError 5."""
+    if os.name != "nt":
+        return False
+    try:
+        cfg_dir = colab_sessions_json_path(cfg).parent
+        if not cfg_dir.is_dir():
+            return False
+        locks = [p for p in (cfg_dir / "settings.json.lock", cfg_dir / "sessions.json.lock") if p.exists()]
+        if not locks:
+            return False
+        key = str(cfg_dir).lower()
+        if key in _RELAXED_LOCK_DIRS:
+            return False
+        ok_any = False
+        for lp in locks:
+            p = subprocess.run(
+                ["icacls", str(lp), "/grant", "*S-1-5-32-545:(M)"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=6,
+                **_no_window_kwargs(),
+            )
+            if p.returncode == 0:
+                ok_any = True
+        if ok_any:
+            _RELAXED_LOCK_DIRS.add(key)
+        return ok_any
+    except Exception:
+        return False
+
+
+def _build_direct_opener(cfg):
+    proxy_env = (cfg or {}).get("proxy_env") or {}
+    p_url = str(proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY") or "").strip()
+    if p_url:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": p_url, "https": p_url}))
+    return urllib.request.build_opener()
+
+
+def _direct_get_access_token(cfg, *, force_refresh=False, timeout=15):
+    """Obtain/cache an OAuth2 access_token directly from `colab_credentials_file` via stdlib HTTP
+    (never touches `filelock` / `settings.json.lock`). Returns (token, err_str)."""
+    cred_path = str((cfg or {}).get("colab_credentials_file") or "").strip()
+    if not cred_path or not Path(cred_path).is_file():
+        return None, "missing credentials file"
+    now = time.time()
+    cache_key = str(Path(cred_path).resolve())
+    if not force_refresh:
+        cached = _DIRECT_TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] > (now + 90.0):
+            return cached[0], ""
+    try:
+        raw_c = json.loads(Path(cred_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return None, f"credentials read error: {exc}"
+    rt = str(raw_c.get("refresh_token") or "").strip()
+    cid = str(raw_c.get("client_id") or "").strip()
+    csec = str(raw_c.get("client_secret") or "").strip()
+    if not (rt and cid and csec):
+        return None, "incomplete authorized_user credentials"
+    from urllib.parse import urlencode
+
+    form = urlencode(
+        {
+            "client_id": cid,
+            "client_secret": csec,
+            "refresh_token": rt,
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    opener = _build_direct_opener(cfg)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tok = str(data.get("access_token") or "").strip()
+        exp_in = float(data.get("expires_in") or 3500)
+        if not tok:
+            return None, "oauth2 response missing access_token"
+        _DIRECT_TOKEN_CACHE[cache_key] = (tok, time.time() + max(120.0, exp_in - 180.0))
+        return tok, ""
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")[:240]
+        return None, f"HTTP {exc.code}: {body}"
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _direct_colab_json(cfg, method, path, *, xsrf_token="", data=None, timeout=20):
+    """Issue a direct REST call to `https://colab.research.google.com<path>` with Bearer auth.
+    Returns (http_status, parsed_json_or_text)."""
+    tok, err = _direct_get_access_token(cfg, timeout=min(15, timeout))
+    if not tok:
+        return 0, err
+    url = "https://colab.research.google.com" + path
+    sep = "&" if "?" in url else "?"
+    url = f"{url}{sep}authuser=0"
+    opener = _build_direct_opener(cfg)
+    for attempt in range(2):
+        headers = {
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": "colab-cli",
+            "Authorization": f"Bearer {tok}",
+        }
+        if xsrf_token:
+            headers["X-Goog-Colab-Token"] = xsrf_token
+        body_bytes = data
+        if method.upper() == "POST" and body_bytes is None:
+            body_bytes = b"{}"
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method.upper())
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                txt = resp.read().decode("utf-8", errors="replace")
+                if txt.startswith(")]}'"):
+                    txt = txt.split("\n", 1)[1] if "\n" in txt else txt[4:]
+                txt_s = txt.strip()
+                if not txt_s:
+                    return resp.status, {}
+                try:
+                    return resp.status, json.loads(txt_s)
+                except ValueError:
+                    return resp.status, txt_s
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                tok2, err2 = _direct_get_access_token(cfg, force_refresh=True, timeout=min(15, timeout))
+                if tok2:
+                    tok = tok2
+                    continue
+                return 401, err2 or "HTTP 401"
+            return exc.code, exc.read().decode("utf-8", errors="ignore")[:300]
+        except Exception as exc:
+            return 0, f"{type(exc).__name__}: {exc}"
+    return 0, "failed"
+
+
+def list_sessions_via_direct_api(cfg, timeout=20):
+    """Read-only fallback for `list_sessions` when `colab.exe` hits a Windows `.lock` WinError 5
+    permission conflict. Queries `/tun/m/assignments` directly and reads `sessions.json` read-only."""
+    status, data = _direct_colab_json(cfg, "GET", "/tun/m/assignments", timeout=timeout)
+    if status != 200 or not isinstance(data, dict):
+        return None
+    name_by_ep = {}
+    sess_file = colab_sessions_json_path(cfg)
+    try:
+        if sess_file.is_file():
+            local_raw = json.loads(sess_file.read_text(encoding="utf-8-sig"))
+            if isinstance(local_raw, dict):
+                for s_name, s_val in local_raw.items():
+                    if isinstance(s_val, dict) and s_val.get("endpoint"):
+                        name_by_ep[str(s_val["endpoint"]).strip()] = str(s_name).strip()
+    except (OSError, ValueError):
+        pass
+    res = []
+    for a in data.get("assignments") or []:
+        if not isinstance(a, dict):
+            continue
+        ep = str(a.get("endpoint") or "").strip()
+        if not ep:
+            continue
+        acc = str(a.get("accelerator") or "NONE").strip().upper()
+        hw = "CPU" if acc in ("", "NONE") else acc
+        s_name = name_by_ep.get(ep, "?")
+        res.append((s_name, hw, ep))
+    return res
+
+
+def unassign_endpoint_via_direct_api(cfg, endpoint, timeout=25):
+    """Directly terminate a Colab assignment by `endpoint` via `/tun/m/unassign/<endpoint>`,
+    bypassing `colab.exe` / `filelock` (works for orphan `[?]` sessions AND `.lock` WinError 5)."""
+    ep = str(endpoint or "").strip()
+    if not ep:
+        return False, "empty endpoint"
+    st_get, data_get = _direct_colab_json(cfg, "GET", f"/tun/m/unassign/{ep}", timeout=timeout)
+    if st_get != 200 or not isinstance(data_get, dict) or not data_get.get("token"):
+        return False, f"GET unassign HTTP {st_get}: {str(data_get)[:180]}"
+    st_post, data_post = _direct_colab_json(
+        cfg, "POST", f"/tun/m/unassign/{ep}", xsrf_token=str(data_get["token"]), data=b"{}", timeout=timeout
+    )
+    if 200 <= st_post < 300:
+        return True, f"已通过直连接口释放实例 {ep}"
+    return False, f"POST unassign HTTP {st_post}: {str(data_post)[:180]}"
+
+
+def adopt_orphan_session(cfg, endpoint, preferred_name):
+    """Adopt an orphan server-side session (`[?]`) into local `sessions.json` so `colab upload/exec/status`
+    can target it by name. Tries `colab_cli` in the sibling venv first, then falls back to direct REST."""
+    ep = str(endpoint or "").strip()
+    desired = str(preferred_name or "").strip()
+    if not ep or not desired or desired == "?":
+        return None
+    py = _sibling_venv_python(cfg)
+    auth = (cfg or {}).get("colab_auth") or DEF_COLAB_AUTH
+    if py:
+        code = (
+            "import json, sys\n"
+            "from colab_cli.common import State\n"
+            "from colab_cli.auth import AuthProvider\n"
+            "from colab_cli.state import SessionState\n"
+            "st = State()\n"
+            "st.auth_provider = AuthProvider(sys.argv[1])\n"
+            "st.use_public_api = False\n"
+            "for a in st.client.list_assignments():\n"
+            "    if a.endpoint == sys.argv[2]:\n"
+            "        info = a.runtime_proxy_info\n"
+            "        s = SessionState(\n"
+            "            name=sys.argv[3],\n"
+            "            token=info.token,\n"
+            "            url=info.url,\n"
+            "            endpoint=a.endpoint,\n"
+            "            token_expires_at=info.expires_at(),\n"
+            "            variant=a.variant.name,\n"
+            "            accelerator=a.accelerator.value,\n"
+            "            machine_shape=a.machine_shape.name,\n"
+            "        )\n"
+            "        st.store.add(s)\n"
+            "        print(json.dumps({'ok': True, 'name': sys.argv[3]}))\n"
+            "        raise SystemExit(0)\n"
+            "raise SystemExit(3)\n"
+        )
+        try:
+            p = subprocess.run(
+                [py, "-B", "-c", code, auth, ep, desired],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                env=colab_subprocess_env(cfg),
+                **_no_window_kwargs(),
+            )
+            if p.returncode == 0:
+                relax_colab_lock_acls(cfg)
+                return desired
+        except Exception:
+            pass
+    # Fallback: fetch assignment via direct REST and merge into sessions.json atomically
+    st, data = _direct_colab_json(cfg, "GET", "/tun/m/assignments", timeout=20)
+    if st != 200 or not isinstance(data, dict):
+        return None
+    for a in data.get("assignments") or []:
+        if not isinstance(a, dict) or str(a.get("endpoint") or "").strip() != ep:
+            continue
+        rpi = a.get("runtimeProxyInfo") if isinstance(a.get("runtimeProxyInfo"), dict) else {}
+        tok = str(rpi.get("token") or "").strip()
+        url = str(rpi.get("url") or "").strip()
+        if not (tok and url):
+            return None
+        exp_sec = int(rpi.get("tokenExpiresInSeconds") or 3600)
+        from datetime import timezone, timedelta
+
+        exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=exp_sec)).isoformat()
+        var_map = {0: "DEFAULT", 1: "GPU", 2: "TPU"}
+        shape_map = {0: "STANDARD", 1: "HIGH_RAM"}
+        sess_file = colab_sessions_json_path(cfg)
+        try:
+            cur = json.loads(sess_file.read_text(encoding="utf-8-sig")) if sess_file.is_file() else {}
+            if not isinstance(cur, dict):
+                cur = {}
+        except (OSError, ValueError):
+            cur = {}
+        cur[desired] = {
+            "name": desired,
+            "token": tok,
+            "url": url,
+            "endpoint": ep,
+            "token_expires_at": exp_iso,
+            "variant": var_map.get(a.get("variant"), "GPU"),
+            "accelerator": str(a.get("accelerator") or "NONE").upper(),
+            "machine_shape": shape_map.get(a.get("machineShape"), "STANDARD"),
+            "kernel_id": None,
+            "session_id": None,
+            "last_execution": None,
+            "running": None,
+        }
+        try:
+            sess_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sess_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+            os.replace(tmp, sess_file)
+            return desired
+        except OSError:
+            return None
+    return None
+
+
 def _format_colab_cli_error(rc, out, colab_exe=""):
     """将 run_colab 失败原因转成界面可直接展示的简明中文诊断文案。"""
     raw = str(out or "").strip()
     exe_disp = str(colab_exe or "").strip() or "未配置"
+    if _is_colab_lock_permission_error(raw):
+        return "Colab 锁文件权限冲突（曾以管理员身份运行导致普通权限无法读取 .lock，请以管理员身份运行控制台或修复 .lock 权限）"
     if rc == -2:
         low = raw.lower()
         if "filenotfounderror" in low or "winerror 2" in low or "no such file" in low:
@@ -1490,12 +1803,20 @@ def _format_colab_cli_error(rc, out, colab_exe=""):
 
 def list_sessions(cfg):
     """colab sessions（只列活跃会话）-> [(name, hardware, endpoint), ...]；
-    查询失败返回 None（fail-open，由调用方决定），并将可读失败原因写入 cfg['_last_list_sessions_error']。"""
+    查询失败返回 None（fail-open，由调用方决定），并将可读失败原因写入 cfg['_last_list_sessions_error']。
+    当 Windows 下 `filelock` 锁文件权限冲突导致 `colab sessions` 报 WinError 5 时，自动走只读直连 API 兜底。"""
     rc, out = run_colab(["sessions"], cfg, timeout=45)
     if rc != 0:
+        if _is_colab_lock_permission_error(out):
+            direct = list_sessions_via_direct_api(cfg)
+            if direct is not None:
+                if isinstance(cfg, dict):
+                    cfg["_last_list_sessions_error"] = ""
+                return direct
         if isinstance(cfg, dict):
             cfg["_last_list_sessions_error"] = _format_colab_cli_error(rc, out, cfg.get("colab_exe", ""))
         return None
+    relax_colab_lock_acls(cfg)
     if isinstance(cfg, dict):
         cfg["_last_list_sessions_error"] = ""
     res = []

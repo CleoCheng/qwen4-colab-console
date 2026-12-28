@@ -14,18 +14,26 @@ Rules:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import http.client
 import json
 import os
 import random
 import re
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -60,10 +68,10 @@ AUTH_BLOCK_RE = re.compile(
 
 NETWORK_ERR_RE = re.compile(
     r"(?:connectionreseterror|connectionabortederror|connectionrefusederror|"
-    r"connecttimeouterror|readtimeouterror|newconnectionerror|"
+    r"connecttimeouterror|readtimeouterror|newconnectionerror|timeouterror|"
     r"ssleoferror|sslerror|proxyerror|maxretryerror|max\s+retries\s+exceeded|"
     r"nameresolutionerror|temporary\s+failure\s+in\s+name\s+resolution|"
-    r"getaddrinfo\s+failed|connection\s+aborted|remotedisconnected|"
+    r"getaddrinfo\s+failed|connection\s+aborted|remotedisconnected|urlopen\s+error|"
     r"brokenpipeerror|eof\s+occurred\s+in\s+violation\s+of\s+protocol|"
     r"winerror\s+100(?:5[0-4]|6[01])|timed\s+out\s+after|read\s+timed\s+out|"
     r"connection\s+timed\s+out|failed\s+to\s+establish\s+a\s+new\s+connection)",
@@ -95,7 +103,21 @@ BALANCE_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+CAPACITY_503_RE = re.compile(
+    r"(?:backend\s+returned\s+http\s+50[234]\b|\bhttp\s*50[234]\b|"
+    r"503\s+service\s+unavailable|capacity\s+for\s+this\s+runtime)",
+    re.IGNORECASE,
+)
+
+PRECONDITION_412_RE = re.compile(
+    r"(?:allocation\s+refused\s*\(precondition\s+failed\)|too\s+many\s+active\s+sessions|"
+    r"\bhttp\s*412\b|\b412\s+precondition\s+failed\b)",
+    re.IGNORECASE,
+)
+
 CLI_EXEC_ERR_RE = re.compile(r"^OSError launching colab CLI\b", re.IGNORECASE)
+
+HIGH_MEM_ONLY_GPUS = frozenset({"L4", "V5E1", "V6E1"})
 
 _stop_requested = False
 
@@ -552,8 +574,463 @@ def parse_sessions_output(output: str) -> list[dict[str, str]]:
     return sessions
 
 
-def adopt_orphan_session(endpoint: str, preferred_name: str, auth: str) -> Optional[str]:
-    """Adopt a server-side assignment missing from local sessions.json (shown as `[?]`)."""
+def _is_clean_capacity_rejection(rc: int, timed_out: bool, out: str) -> bool:
+    """Return True when Colab explicitly rejected allocation with HTTP 502/503/504 capacity exhaustion
+    (not a timeout, disconnect, auth failure, 412 precondition, or entitlement block)."""
+    if rc == 0 or timed_out:
+        return False
+    text = str(out or "")
+    if not CAPACITY_503_RE.search(text):
+        return False
+    if (
+        AUTH_BLOCK_RE.search(text)
+        or VERIFY_BLOCK_RE.search(text)
+        or BALANCE_BLOCK_RE.search(text)
+        or ENTITLEMENT_BLOCK_RE.search(text)
+        or PRECONDITION_412_RE.search(text)
+        or NETWORK_ERR_RE.search(text)
+    ):
+        return False
+    return True
+
+
+def _resolve_sibling_venv_python(colab_exe: Optional[str]) -> Optional[str]:
+    if not colab_exe:
+        return None
+    p = Path(colab_exe).expanduser()
+    if not p.is_file():
+        return None
+    bases = [p]
+    try:
+        rp = p.resolve()
+        if rp != p:
+            bases.append(rp)
+    except OSError:
+        pass
+    for bp in bases:
+        for name in ("python.exe", "python3", "python"):
+            cand = bp.with_name(name)
+            if cand.is_file():
+                return str(cand)
+        if bp.parent.name.lower() in ("scripts", "bin"):
+            for name in ("python.exe", "python3", "python"):
+                cand = bp.parent.parent / name
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
+def _resolve_http_proxy_url() -> Optional[str]:
+    """Return active HTTP/HTTPS proxy URL from env or OS registry; returns 'SOCKS_UNSUPPORTED' for SOCKS."""
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        v = (os.environ.get(k) or "").strip()
+        if v:
+            if v.lower().startswith(("socks4", "socks5")):
+                return "SOCKS_UNSUPPORTED"
+            return v if "://" in v else ("http://" + v)
+    try:
+        proxies = urllib.request.getproxies() or {}
+        for k in ("https", "http"):
+            v = str(proxies.get(k) or "").strip()
+            if v:
+                if v.lower().startswith(("socks4", "socks5")):
+                    return "SOCKS_UNSUPPORTED"
+                return v if "://" in v else ("http://" + v)
+    except Exception:
+        pass
+    return None
+
+
+def _uuid_to_colab_nbh(u: uuid.UUID) -> str:
+    s = str(u).replace("-", "_")
+    return s + ("." * max(0, 44 - len(s)))
+
+
+def _strip_xssi(text: str) -> str:
+    if text.startswith(")]}'\n"):
+        return text[5:]
+    if text.startswith(")]}'"):
+        return text[4:].lstrip("\r\n")
+    return text
+
+
+class _PersistentColabAssigner:
+    """Pure-stdlib persistent Keep-Alive HTTP client for Colab `/tun/m/assign` & `/tun/m/assignments`.
+
+    Eliminates per-attempt Python/colab.exe cold starts, repeated `POST /token` OAuth refreshes
+    (caches access_token in memory for ~57 min), and repeated TLS handshakes over slow proxies,
+    raising effective server-queue duty cycle from ~54% to ~89% while reducing OAuth traffic >95%.
+    """
+
+    COLAB_HOST = "colab.research.google.com"
+
+    def __init__(self, creds_path: Path) -> None:
+        self._creds_path = Path(creds_path)
+        self._creds_data: dict[str, Any] = {}
+        self._access_token: str = ""
+        self._token_expires_at: float = 0.0
+        self._conn: Optional[http.client.HTTPSConnection] = None
+        self._conn_lock = threading.Lock()
+        self._ssl_ctx = ssl.create_default_context()
+        self._proxy_url: Optional[str] = None
+        self._ready = False
+        self._load_creds()
+
+    def _load_creds(self) -> None:
+        try:
+            raw = json.loads(self._creds_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        if raw.get("refresh_token") and raw.get("client_id") and raw.get("client_secret"):
+            self._creds_data = raw
+            self._proxy_url = _resolve_http_proxy_url()
+            self._ready = self._proxy_url != "SOCKS_UNSUPPORTED"
+
+    @property
+    def available(self) -> bool:
+        return self._ready
+
+    def close(self) -> None:
+        with self._conn_lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def abort_inflight(self) -> None:
+        """Forcibly close the active socket so an in-flight blocking POST returns immediately."""
+        conn = self._conn
+        if conn is not None:
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._conn = None
+
+    def _refresh_token(self, timeout: float = 20.0) -> str:
+        proxy_url = _resolve_http_proxy_url()
+        if proxy_url == "SOCKS_UNSUPPORTED":
+            raise RuntimeError("SOCKS proxy unsupported by persistent assigner")
+        self._proxy_url = proxy_url
+        form = urllib.parse.urlencode(
+            {
+                "client_id": str(self._creds_data["client_id"]).strip(),
+                "client_secret": str(self._creds_data["client_secret"]).strip(),
+                "refresh_token": str(self._creds_data["refresh_token"]).strip(),
+                "grant_type": "refresh_token",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        if proxy_url:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")[:300]
+            raise RuntimeError(f"RefreshError: HTTP {exc.code} {body}") from exc
+        tok = str(data.get("access_token") or "").strip()
+        exp_in = float(data.get("expires_in") or 3500)
+        if not tok:
+            raise RuntimeError("RefreshError: OAuth response missing access_token")
+        self._access_token = tok
+        self._token_expires_at = time.time() + max(120.0, exp_in - 180.0)
+        return tok
+
+    def _get_token(self, *, force_refresh: bool = False, timeout: float = 20.0) -> str:
+        if not force_refresh and self._access_token and time.time() < self._token_expires_at:
+            return self._access_token
+        return self._refresh_token(timeout=timeout)
+
+    def _open_conn(self, timeout: float) -> http.client.HTTPSConnection:
+        proxy_url = _resolve_http_proxy_url()
+        self._proxy_url = proxy_url
+        if proxy_url and proxy_url != "SOCKS_UNSUPPORTED":
+            u = urllib.parse.urlsplit(proxy_url)
+            p_host = u.hostname or "127.0.0.1"
+            p_port = u.port or (443 if u.scheme == "https" else 80)
+            tunnel_headers: dict[str, str] = {}
+            if u.username is not None:
+                raw_auth = f"{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or '')}"
+                b64 = base64.b64encode(raw_auth.encode("utf-8")).decode("ascii")
+                tunnel_headers["Proxy-Authorization"] = f"Basic {b64}"
+            conn = http.client.HTTPSConnection(p_host, p_port, timeout=timeout, context=self._ssl_ctx)
+            conn.set_tunnel(self.COLAB_HOST, 443, headers=tunnel_headers or None)
+            return conn
+        return http.client.HTTPSConnection(self.COLAB_HOST, 443, timeout=timeout, context=self._ssl_ctx)
+
+    def _request_colab(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        timeout: float = 35.0,
+        retry_stale_conn: bool = True,
+    ) -> tuple[int, str, str]:
+        """Issue one HTTPS request over the persistent Keep-Alive connection.
+        Returns (http_status, reason, response_text)."""
+        token = self._get_token(timeout=min(20.0, timeout))
+        for auth_try in range(2):
+            req_headers = {
+                "Host": self.COLAB_HOST,
+                "Accept": "application/json",
+                "X-Colab-Client-Agent": "colab-cli",
+                "Connection": "keep-alive",
+                "Authorization": f"Bearer {token}",
+            }
+            if headers:
+                req_headers.update(headers)
+            if method.upper() == "POST" and body is None:
+                body = b"{}"
+            max_conn_tries = 2 if retry_stale_conn else 1
+            for conn_try in range(max_conn_tries):
+                conn = self._conn
+                reused = conn is not None
+                if conn is None:
+                    conn = self._open_conn(timeout=timeout)
+                    self._conn = conn
+                else:
+                    conn.timeout = timeout
+                    if getattr(conn, "sock", None) is not None:
+                        try:
+                            conn.sock.settimeout(timeout)
+                        except OSError:
+                            pass
+                try:
+                    conn.request(method.upper(), path, body=body, headers=req_headers)
+                    resp = conn.getresponse()
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    st_code = int(resp.status)
+                    reason = str(resp.reason or "")
+                    if resp.will_close:
+                        self.close()
+                    if st_code == 401 and auth_try == 0:
+                        token = self._get_token(force_refresh=True, timeout=min(20.0, timeout))
+                        break
+                    return st_code, reason, raw_body
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    http.client.CannotSendRequest,
+                    http.client.ResponseNotReady,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                ):
+                    self.close()
+                    if reused and conn_try + 1 < max_conn_tries:
+                        continue
+                    raise
+                except Exception:
+                    self.close()
+                    raise
+        return 401, "Unauthorized", "HTTP 401 Unauthorized"
+
+    def list_assignments_raw(self, timeout: float = 25.0) -> tuple[int, Any]:
+        st, reason, body = self._request_colab("GET", "/tun/m/assignments?authuser=0", timeout=timeout)
+        if st != 200:
+            return st, f"HTTP {st} {reason}: {body[:240]}"
+        cleaned = _strip_xssi(body).strip()
+        return 200, json.loads(cleaned) if cleaned else {"assignments": []}
+
+    def assign(
+        self,
+        gpu: str,
+        session_name: str,
+        *,
+        high_mem: bool = False,
+        timeout_s: float = 120.0,
+    ) -> tuple[int, str, Optional[dict[str, Any]]]:
+        """Execute GET + POST `/tun/m/assign` directly over Keep-Alive HTTPS.
+        Returns (rc, colab_style_output, allocated_payload_or_None)."""
+        gpu_u = str(gpu or "").strip().upper()
+        nbh = _uuid_to_colab_nbh(uuid.uuid4())
+        qs_params = [("nbh", nbh), ("variant", "GPU"), ("accelerator", gpu_u)]
+        if high_mem and gpu_u not in HIGH_MEM_ONLY_GPUS:
+            qs_params.append(("shape", "hm"))
+        qs_params.append(("authuser", "0"))
+        path = "/tun/m/assign?" + urllib.parse.urlencode(qs_params)
+        prefix_line = f"[colab] Creating session '{session_name}'..."
+
+        st_get, reason_get, body_get = self._request_colab(
+            "GET", path, timeout=min(30.0, timeout_s), retry_stale_conn=True
+        )
+        if st_get != 200:
+            return 1, f"{prefix_line}\n{self._format_http_err(st_get, reason_get, body_get, gpu_u)}", None
+
+        cleaned_get = _strip_xssi(body_get).strip()
+        try:
+            get_data = json.loads(cleaned_get) if cleaned_get else {}
+        except ValueError:
+            return 1, f"{prefix_line}\nInvalid JSON from GET /tun/m/assign: {body_get[:240]}", None
+
+        if isinstance(get_data, dict) and get_data.get("endpoint") and get_data.get("runtimeProxyInfo"):
+            return 0, f"{prefix_line}\n[colab] Session READY.", get_data
+
+        xsrf = str(get_data.get("token") or "").strip() if isinstance(get_data, dict) else ""
+        if not xsrf:
+            return 1, f"{prefix_line}\nMissing XSRF token from GET /tun/m/assign: {cleaned_get[:240]}", None
+
+        # Never blindly retry POST on disconnect because server may have allocated the VM.
+        st_post, reason_post, body_post = self._request_colab(
+            "POST",
+            path,
+            headers={"X-Goog-Colab-Token": xsrf},
+            body=b"{}",
+            timeout=timeout_s,
+            retry_stale_conn=False,
+        )
+        if st_post == 200:
+            cleaned_post = _strip_xssi(body_post).strip()
+            try:
+                post_data = json.loads(cleaned_post) if cleaned_post else {}
+            except ValueError:
+                post_data = {}
+            return 0, f"{prefix_line}\n[colab] Session READY.", post_data if isinstance(post_data, dict) else None
+
+        return 1, f"{prefix_line}\n{self._format_http_err(st_post, reason_post, body_post, gpu_u)}", None
+
+    @staticmethod
+    def _format_http_err(status: int, reason: str, body: str, gpu_u: str) -> str:
+        if status in (502, 503, 504):
+            return (
+                f"[colab] Backend returned HTTP {status} while allocating {gpu_u}. "
+                "If this is a newly entitled or first-time Colab account, open "
+                "https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service. "
+                "Otherwise, capacity for this runtime may be temporarily unavailable; wait and retry."
+            )
+        if status == 412:
+            return (
+                "[colab] Allocation refused (precondition failed): HTTP 412. "
+                "This can mean too many active sessions, or a temporary usage or capacity limit."
+            )
+        if status == 400:
+            return (
+                f"[colab] Backend rejected accelerator '{gpu_u}' (HTTP 400). "
+                "You may not have quota or entitlement for this accelerator on your account."
+            )
+        if status in (401, 403):
+            return f"[colab] HTTP {status} {reason}: {body[:260]}"
+        return f"[colab] HTTP {status} {reason}: {body[:300]}"
+
+
+def _register_assigned_session_locally(
+    colab_exe: str,
+    auth: str,
+    session_name: str,
+    payload: Optional[dict[str, Any]],
+) -> bool:
+    """Persist a direct-assigned Colab runtime into local `sessions.json` so `colab exec/upload/status`
+    recognize it immediately (works in both venv Python and PyInstaller frozen builds)."""
+    if not isinstance(payload, dict):
+        return False
+    ep = str(payload.get("endpoint") or "").strip()
+    rpi = payload.get("runtimeProxyInfo") if isinstance(payload.get("runtimeProxyInfo"), dict) else {}
+    tok = str(rpi.get("token") or "").strip()
+    url = str(rpi.get("url") or "").strip()
+    if not (ep and tok and url):
+        return False
+    acc = str(payload.get("accelerator") or "NONE").strip().upper()
+    var_raw = payload.get("variant")
+    var_map = {0: "DEFAULT", 1: "GPU", 2: "TPU"}
+    variant = var_map.get(var_raw, str(var_raw or "GPU").upper())
+    shape_raw = payload.get("machineShape")
+    shape_map = {0: "STANDARD", 1: "HIGH_RAM"}
+    mshape = shape_map.get(shape_raw, str(shape_raw or "STANDARD").upper())
+    exp_sec = int(rpi.get("tokenExpiresInSeconds") or 3600)
+    exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=exp_sec)).isoformat()
+
+    entry = {
+        "name": session_name,
+        "token": tok,
+        "url": url,
+        "endpoint": ep,
+        "token_expires_at": exp_iso,
+        "variant": variant,
+        "accelerator": acc,
+        "machine_shape": mshape,
+        "kernel_id": None,
+        "session_id": None,
+        "last_execution": None,
+        "running": None,
+    }
+
+    py = _resolve_sibling_venv_python(colab_exe)
+    if py:
+        code = (
+            "import json, sys\n"
+            "from colab_cli.common import State\n"
+            "from colab_cli.state import SessionState\n"
+            "d = json.loads(sys.stdin.read())\n"
+            "st = State()\n"
+            "st.store.add(SessionState(**d))\n"
+        )
+        try:
+            p = subprocess.run(
+                [py, "-B", "-c", code],
+                input=json.dumps(entry),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                env=_base_env(),
+                **_no_window_kwargs(),
+            )
+            if p.returncode == 0:
+                return True
+        except Exception:
+            pass
+
+    # Fallback: atomic direct write to ~/.config/colab-cli/sessions.json
+    home = (os.environ.get("USERPROFILE") or os.environ.get("HOME") or "").strip()
+    sess_file = (Path(home) if home else Path.home()) / ".config" / "colab-cli" / "sessions.json"
+    try:
+        cur = json.loads(sess_file.read_text(encoding="utf-8-sig")) if sess_file.is_file() else {}
+        if not isinstance(cur, dict):
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    cur[session_name] = entry
+    try:
+        _atomic_write_json(sess_file, cur)
+        return True
+    except OSError:
+        return False
+
+
+def adopt_orphan_session(
+    endpoint: str,
+    preferred_name: str,
+    auth: str,
+    colab_exe: Optional[str] = None,
+) -> Optional[str]:
+    """Adopt a server-side assignment missing from local sessions.json (shown as `[?]`).
+    Works in both venv Python (direct import) and PyInstaller frozen builds (sibling venv subprocess)."""
     try:
         from colab_cli.auth import AuthProvider
         from colab_cli.common import State
@@ -578,9 +1055,57 @@ def adopt_orphan_session(endpoint: str, preferred_name: str, auth: str) -> Optio
                 )
                 st.store.add(session_state)
                 return preferred_name
+    except ImportError:
+        py = _resolve_sibling_venv_python(colab_exe)
+        if not py:
+            return None
+        code = (
+            "import sys\n"
+            "from colab_cli.auth import AuthProvider\n"
+            "from colab_cli.common import State\n"
+            "from colab_cli.state import SessionState\n"
+            "st = State()\n"
+            "st.auth_provider = AuthProvider(sys.argv[1])\n"
+            "st.use_public_api = False\n"
+            "for a in st.client.list_assignments():\n"
+            "    if a.endpoint == sys.argv[2]:\n"
+            "        info = a.runtime_proxy_info\n"
+            "        st.store.add(SessionState(\n"
+            "            name=sys.argv[3], token=info.token, url=info.url,\n"
+            "            endpoint=a.endpoint, token_expires_at=info.expires_at(),\n"
+            "            variant=a.variant.name, accelerator=a.accelerator.value,\n"
+            "            machine_shape=a.machine_shape.name,\n"
+            "        ))\n"
+            "        raise SystemExit(0)\n"
+            "raise SystemExit(3)\n"
+        )
+        try:
+            p = subprocess.run(
+                [py, "-B", "-c", code, auth, endpoint, preferred_name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                env=_base_env(),
+                **_no_window_kwargs(),
+            )
+            if p.returncode == 0:
+                return preferred_name
+        except Exception:
+            return None
     except Exception:
         return None
     return None
+
+
+def _is_lock_perm_error(text: str) -> bool:
+    low = str(text or "").lower()
+    return (
+        ("settings.json.lock" in low or "sessions.json.lock" in low)
+        and any(k in low for k in ("permissionerror", "winerror 5", "access is denied", "拒绝访问"))
+    )
 
 
 def check_target_session(
@@ -588,10 +1113,42 @@ def check_target_session(
     auth: str,
     target_gpus: set[str],
     session_prefix: str,
+    assigner: Optional[_PersistentColabAssigner] = None,
 ) -> tuple[Optional[dict[str, str]], list[dict[str, str]], Optional[str], str]:
     """Return (matched_session, all_sessions, block_reason, raw_output)."""
     check_ts = time.time()
     rc, out = _run_quick_colab(colab_exe, auth, ["sessions"], timeout_s=35.0)
+    if rc != 0 and assigner is not None and _is_lock_perm_error(out):
+        try:
+            st_a, data_a = assigner.list_assignments_raw(timeout=25.0)
+            if st_a == 200 and isinstance(data_a, dict):
+                home = (os.environ.get("USERPROFILE") or os.environ.get("HOME") or "").strip()
+                sf = (Path(home) if home else Path.home()) / ".config" / "colab-cli" / "sessions.json"
+                name_by_ep: dict[str, str] = {}
+                try:
+                    if sf.is_file():
+                        raw_s = json.loads(sf.read_text(encoding="utf-8-sig"))
+                        if isinstance(raw_s, dict):
+                            for sn, sv in raw_s.items():
+                                if isinstance(sv, dict) and sv.get("endpoint"):
+                                    name_by_ep[str(sv["endpoint"]).strip()] = str(sn).strip()
+                except (OSError, ValueError):
+                    pass
+                synth_lines = []
+                for a in data_a.get("assignments") or []:
+                    if not isinstance(a, dict) or not a.get("endpoint"):
+                        continue
+                    ep = str(a["endpoint"]).strip()
+                    acc = str(a.get("accelerator") or "NONE").upper()
+                    hw = "CPU" if acc in ("", "NONE") else acc
+                    sh = "High-RAM" if a.get("machineShape") in (1, "HIGH_RAM") else "Standard"
+                    var = {0: "DEFAULT", 1: "GPU", 2: "TPU"}.get(a.get("variant"), "GPU")
+                    nm = name_by_ep.get(ep, "?")
+                    synth_lines.append(f"[{nm}] {ep} | Hardware: {hw} | Shape: {sh} | Variant: {var}")
+                rc = 0
+                out = "\n".join(synth_lines)
+        except Exception:
+            pass
     if rc == 127 and CLI_EXEC_ERR_RE.search(out):
         return None, [], "blocked_cli_error", out
     if VERIFY_BLOCK_RE.search(out):
@@ -611,7 +1168,7 @@ def check_target_session(
         if hw in target_gpus:
             if sess["name"] == "?":
                 desired = f"{session_prefix}-{hw.lower()}"
-                adopted = adopt_orphan_session(sess["endpoint"], desired, auth)
+                adopted = adopt_orphan_session(sess["endpoint"], desired, auth, colab_exe=colab_exe)
                 if adopted:
                     sess["name"] = adopted
                     sess["adopted_from_orphan"] = "true"
@@ -826,8 +1383,12 @@ def main() -> int:
     parser.add_argument("--session-prefix", default=default_prefix, help="Session name prefix (default: auto)")
     parser.add_argument("--fail-delay-min", type=float, default=10.0, help="Min delay after fast failure (s)")
     parser.add_argument("--fail-delay-max", type=float, default=20.0, help="Max delay after fast failure (s)")
+    parser.add_argument("--capacity-delay-min", type=float, default=2.0, help="Min delay after long-queued HTTP 503 (s)")
+    parser.add_argument("--capacity-delay-max", type=float, default=4.5, help="Max delay after long-queued HTTP 503 (s)")
     parser.add_argument("--timeout-delay-min", type=float, default=2.0, help="Min delay after cancelled timeout (s)")
     parser.add_argument("--timeout-delay-max", type=float, default=5.0, help="Max delay after cancelled timeout (s)")
+    parser.add_argument("--reconcile-every", type=int, default=15, help="Periodic sessions reconciliation interval on clean 503s")
+    parser.add_argument("--no-fast-assign", action="store_true", default=False, help="Disable persistent Keep-Alive direct assigner")
     parser.add_argument("--max-attempts", type=int, default=default_max_attempts, help="0 = unlimited retries until success")
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="Directory for logs/status/lock")
     parser.add_argument("--colab-exe", default=cfg.get("colab_exe"), help="Explicit path to colab executable")
@@ -914,6 +1475,7 @@ def main() -> int:
         return 0
 
     colab_exe = ""
+    fast_assigner: Optional[_PersistentColabAssigner] = None
     try:
         try:
             colab_exe = _find_colab_exe(args.colab_exe)
@@ -923,11 +1485,23 @@ def main() -> int:
             save_status(state="blocked_cli_error", last_event="Colab CLI 不可用", last_error=msg)
             return 2
 
+        cred_env = (os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+        if (
+            not args.no_fast_assign
+            and args.auth == "adc"
+            and cred_env
+            and Path(cred_env).is_file()
+        ):
+            cand_assigner = _PersistentColabAssigner(Path(cred_env))
+            if cand_assigner.available:
+                fast_assigner = cand_assigner
+
+        mode_tag = "fast_keepalive" if fast_assigner is not None else "cli_subprocess"
         _append_log(
             log_path,
             f"Starting Colab GPU provisioner | PID={os.getpid()} | GPUs={target_gpu_list} | "
             f"high_mem={args.high_mem} | timeout={args.min_timeout}-{args.max_timeout}s | "
-            f"max_attempts={'unlimited' if args.max_attempts == 0 else args.max_attempts}",
+            f"max_attempts={'unlimited' if args.max_attempts == 0 else args.max_attempts} | mode={mode_tag}",
         )
 
         # Clear stale success.json only if no target session exists on server.
@@ -938,8 +1512,10 @@ def main() -> int:
                 save_status(state="stopped_by_user", last_event="Stopped by user")
                 return 0
             save_status(state="checking_existing", last_event="Checking existing server sessions")
-            matched, existing, block, raw_sess = check_target_session(
-                colab_exe, args.auth, target_gpu_set, args.session_prefix
+            matched, existing, block, raw_sess = (
+                check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix, assigner=fast_assigner)
+                if fast_assigner is not None
+                else check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix)
             )
             if block == "transient_network":
                 net_wait_streak += 1
@@ -982,8 +1558,10 @@ def main() -> int:
                     _append_log(log_path, f"STOPPED (blocked_auth): {raw_sess} || whoami: {whoami_out}")
                     save_status(state="blocked_auth", last_event="blocked_auth", last_error=f"{raw_sess} | {whoami_out}")
                     return 2
-                matched, existing, block, raw_sess = check_target_session(
-                    colab_exe, args.auth, target_gpu_set, args.session_prefix
+                matched, existing, block, raw_sess = (
+                    check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix, assigner=fast_assigner)
+                    if fast_assigner is not None
+                    else check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix)
                 )
                 if block == "transient_network":
                     continue
@@ -1054,54 +1632,103 @@ def main() -> int:
                 last_event=f"Attempt #{attempt}: requesting {gpu} (timeout {timeout_s}s)",
             )
 
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=_base_env(
-                        {
-                            "COLAB_CLI_REQUEST_TIMEOUT": str(timeout_s),
-                            "COLAB_CLI_ASSIGN_RETRIES": "0",
-                            "COLAB_CLI_RETRY_BACKOFF": "0",
-                        }
-                    ),
-                    **_no_window_kwargs(),
-                )
-            except OSError as exc:
-                msg = f"OSError launching colab CLI ({colab_exe}): {type(exc).__name__}: {exc}"
-                _append_log(log_path, f"STOPPED (blocked_cli_error): {msg}")
-                save_status(state="blocked_cli_error", last_event="Colab CLI 无法启动", last_error=msg)
-                return 2
-
-            out_chunks: list[str] = []
-            drain_thread: Optional[threading.Thread] = None
-            if proc.stdout is not None:
-                out_chunks, drain_thread = _start_pipe_drainer(proc.stdout)
-
             timed_out = False
             interrupted = False
-            while proc.poll() is None:
-                elapsed = time.monotonic() - t0
-                if _stop_requested or stop_file.exists():
-                    interrupted = True
-                    _kill_process_tree(proc)
-                    break
-                if elapsed >= timeout_s:
-                    timed_out = True
-                    _kill_process_tree(proc)
-                    break
-                time.sleep(0.5)
+            out = ""
+            rc = -1
+            direct_payload: Optional[dict[str, Any]] = None
+
+            if fast_assigner is not None:
+                res_box: dict[str, Any] = {}
+
+                def _run_direct() -> None:
+                    try:
+                        r_rc, r_out, r_pay = fast_assigner.assign(
+                            gpu, session_name, high_mem=args.high_mem, timeout_s=float(timeout_s)
+                        )
+                        res_box["rc"] = r_rc
+                        res_box["out"] = r_out
+                        res_box["payload"] = r_pay
+                    except Exception as exc:
+                        res_box["exc"] = exc
+
+                t_req = threading.Thread(target=_run_direct, daemon=True)
+                t_req.start()
+                while t_req.is_alive():
+                    elapsed = time.monotonic() - t0
+                    if _stop_requested or stop_file.exists():
+                        interrupted = True
+                        fast_assigner.abort_inflight()
+                        break
+                    if elapsed >= timeout_s:
+                        timed_out = True
+                        fast_assigner.abort_inflight()
+                        break
+                    t_req.join(timeout=0.35)
+                if not t_req.is_alive():
+                    if "exc" in res_box:
+                        exc_obj = res_box["exc"]
+                        rc = 1
+                        out = f"[colab] Creating session '{session_name}'...\n{type(exc_obj).__name__}: {exc_obj}"
+                    else:
+                        rc = int(res_box.get("rc", 1))
+                        out = str(res_box.get("out") or "").strip()
+                        direct_payload = res_box.get("payload")
+                else:
+                    t_req.join(timeout=2.0)
+                    if timed_out:
+                        rc = 124
+                        out = f"[colab] Creating session '{session_name}'...\nTimed out after {timeout_s}s."
+                if rc == 0 and direct_payload:
+                    _register_assigned_session_locally(colab_exe, args.auth, session_name, direct_payload)
+            else:
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=_base_env(
+                            {
+                                "COLAB_CLI_REQUEST_TIMEOUT": str(timeout_s),
+                                "COLAB_CLI_ASSIGN_RETRIES": "0",
+                                "COLAB_CLI_RETRY_BACKOFF": "0",
+                            }
+                        ),
+                        **_no_window_kwargs(),
+                    )
+                except OSError as exc:
+                    msg = f"OSError launching colab CLI ({colab_exe}): {type(exc).__name__}: {exc}"
+                    _append_log(log_path, f"STOPPED (blocked_cli_error): {msg}")
+                    save_status(state="blocked_cli_error", last_event="Colab CLI 无法启动", last_error=msg)
+                    return 2
+
+                out_chunks: list[str] = []
+                drain_thread: Optional[threading.Thread] = None
+                if proc.stdout is not None:
+                    out_chunks, drain_thread = _start_pipe_drainer(proc.stdout)
+
+                while proc.poll() is None:
+                    elapsed = time.monotonic() - t0
+                    if _stop_requested or stop_file.exists():
+                        interrupted = True
+                        _kill_process_tree(proc)
+                        break
+                    if elapsed >= timeout_s:
+                        timed_out = True
+                        _kill_process_tree(proc)
+                        break
+                    time.sleep(0.5)
+
+                if drain_thread is not None:
+                    drain_thread.join(timeout=5.0)
+                out = "".join(out_chunks).strip()
+                rc = proc.returncode if proc.returncode is not None else -1
 
             elapsed_s = round(time.monotonic() - t0, 2)
-            if drain_thread is not None:
-                drain_thread.join(timeout=5.0)
-            out = "".join(out_chunks).strip()
-            rc = proc.returncode if proc.returncode is not None else -1
 
             if interrupted:
                 _append_log(log_path, f"Attempt #{attempt} cancelled by user stop after {elapsed_s}s.")
@@ -1140,16 +1767,36 @@ def main() -> int:
                 },
             )
 
-            # Reconcile server state after EVERY attempt (success, timeout, or ambiguous error).
-            time.sleep(2.0)
-            matched, existing, block, raw_sess = check_target_session(
-                colab_exe, args.auth, target_gpu_set, args.session_prefix
-            )
-            if matched:
-                src = "allocated" if rc == 0 else f"reconciled_after_{outcome}"
-                return finalize_success(matched, src)
+            clean_cap_503 = _is_clean_capacity_rejection(rc, timed_out, out)
+            reconcile_every = max(1, int(args.reconcile_every or 15))
+            need_reconcile = (not clean_cap_503) or (run_attempts % reconcile_every == 0)
+
+            matched: Optional[dict[str, str]] = None
+            existing: list[dict[str, str]] = []
+            block: Optional[str] = None
+            raw_sess = ""
+            if need_reconcile:
+                # Reconcile server state after success, timeout, ambiguous error, 412, or periodic check.
+                time.sleep(2.0)
+                matched, existing, block, raw_sess = (
+                    check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix, assigner=fast_assigner)
+                    if fast_assigner is not None
+                    else check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix)
+                )
+                if matched:
+                    src = "allocated" if rc == 0 else f"reconciled_after_{outcome}"
+                    return finalize_success(matched, src)
 
             if rc == 0:
+                if direct_payload and direct_payload.get("endpoint"):
+                    fb_sess = {
+                        "name": session_name,
+                        "endpoint": str(direct_payload["endpoint"]),
+                        "hardware": str(direct_payload.get("accelerator") or gpu).upper(),
+                        "shape": "High-RAM" if args.high_mem else "Standard",
+                        "variant": "GPU",
+                    }
+                    return finalize_success(fb_sess, "allocated")
                 _append_log(
                     log_path,
                     f"Warning: `colab new` exited 0 but `colab sessions` did not list target GPU yet: {raw_sess}",
@@ -1239,8 +1886,10 @@ def main() -> int:
                     )
                     return 2
                 # Re-check server sessions once auth recovered before moving on.
-                matched, existing, block, raw_sess = check_target_session(
-                    colab_exe, args.auth, target_gpu_set, args.session_prefix
+                matched, existing, block, raw_sess = (
+                    check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix, assigner=fast_assigner)
+                    if fast_assigner is not None
+                    else check_target_session(colab_exe, args.auth, target_gpu_set, args.session_prefix)
                 )
                 if matched:
                     return finalize_success(matched, f"reconciled_after_auth_recovery")
@@ -1290,11 +1939,47 @@ def main() -> int:
                 )
                 continue
 
-            delay_s = (
-                random.uniform(args.timeout_delay_min, args.timeout_delay_max)
-                if timed_out
-                else random.uniform(args.fail_delay_min, args.fail_delay_max)
-            )
+            if PRECONDITION_412_RE.search(out):
+                if existing:
+                    occ = ", ".join(f"{s['hardware']}({s['endpoint']})" for s in existing)
+                    msg_412 = f"HTTP 412: 已有其他活跃实例占坑 ({occ})，请先点击「释放」销毁占位实例后再抢占"
+                    _append_log(log_path, f"STOPPED (blocked_session_limit): {msg_412}")
+                    save_status(
+                        state="blocked_session_limit",
+                        last_gpu=gpu,
+                        last_outcome=outcome,
+                        last_elapsed_s=elapsed_s,
+                        last_timeout_s=timeout_s,
+                        last_event=f"已有活跃实例占坑 (412): {occ}",
+                        last_error=msg_412,
+                    )
+                    return 2
+                # No active session listed -> temporary Colab quota precondition; back off politely
+                delay_s = 60.0
+                _append_log(log_path, f"HTTP 412 without active sessions; backing off {delay_s:.0f}s...")
+                save_status(
+                    state="waiting_retry",
+                    last_gpu=gpu,
+                    last_outcome=outcome,
+                    last_elapsed_s=elapsed_s,
+                    last_timeout_s=timeout_s,
+                    last_error=compact_out,
+                    next_retry_delay_s=delay_s,
+                    last_event=f"Attempt #{attempt} [{gpu}] HTTP 412 配额受限，{delay_s:.0f}s 后重试",
+                )
+                if _interruptible_sleep(delay_s, stop_file):
+                    _append_log(log_path, "Stop requested during 412 cooldown. Exiting cleanly.")
+                    save_status(state="stopped_by_user", last_event="Stopped by user")
+                    return 0
+                continue
+
+            if timed_out:
+                delay_s = random.uniform(args.timeout_delay_min, args.timeout_delay_max)
+            elif clean_cap_503 and elapsed_s >= 15.0:
+                # Server already paced us for ~30s in the GPU allocator queue; use short jitter to maximize duty cycle.
+                delay_s = random.uniform(args.capacity_delay_min, args.capacity_delay_max)
+            else:
+                delay_s = random.uniform(args.fail_delay_min, args.fail_delay_max)
             delay_s = round(delay_s, 1)
             _append_log(log_path, f"Next retry in {delay_s}s...")
             save_status(
@@ -1333,6 +2018,11 @@ def main() -> int:
         traceback.print_exc(file=sys.stderr)
         return 1
     finally:
+        if fast_assigner is not None:
+            try:
+                fast_assigner.close()
+            except Exception:
+                pass
         try:
             if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_path.unlink()

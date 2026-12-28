@@ -418,7 +418,9 @@ def write_gpu_cache(supported, mapping):
 
 
 def _resolve_deploy_session(cfg, explicit_session=None):
-    """解析部署目标会话，返回 (session_name, err_msg)。"""
+    """解析部署目标会话，返回 (session_name, err_msg)。
+    若目标会话是网页端/其他设备创建的孤儿会话 (`?`)，先自动收编进本地 sessions.json，
+    避免后续 `colab upload/exec -s ?` 报错 Session '?' not found。"""
     active = ka.list_sessions(cfg)
     if active is not None and not active:
         return None, "当前账号无活跃 Colab 会话，请先双击「00抢占实例.bat」抢占实例。"
@@ -433,16 +435,35 @@ def _resolve_deploy_session(cfg, explicit_session=None):
                 sess = str((sj.get("session") or {}).get("name") or "").strip()
             except (OSError, ValueError):
                 pass
-    if not sess:
+    if not sess or sess == "?":
         sess = str(cfg.get("session") or "auto-g4").strip()
 
     if active:
         names = [a[0] for a in active]
         if sess not in names:
             tg = ka.gpu_targets(cfg)
-            picked = next((a[0] for a in active if a[1] in tg), active[0][0])
-            wlog("deploy 会话自动跟随: %s 不在活跃列表，改用 %s" % (sess, picked))
-            sess = picked
+            picked_tuple = next((a for a in active if a[1] in tg), active[0])
+            p_name, p_hw, p_ep = picked_tuple
+            if p_name in ("", "?"):
+                prefix = str(((cfg.get("provision") or {}).get("session_prefix")) or "auto").strip() or "auto"
+                desired = f"{prefix}-{str(p_hw or 'gpu').lower()}"
+                adopted = (
+                    ka.adopt_orphan_session(cfg, p_ep, desired)
+                    if hasattr(ka, "adopt_orphan_session")
+                    else None
+                )
+                if adopted:
+                    wlog("deploy 已自动收编孤儿会话 %s (%s) -> %s" % (p_ep, p_hw, adopted))
+                    sess = adopted
+                else:
+                    return (
+                        None,
+                        "检测到未收编的孤儿实例 (%s: %s) 且自动收编失败，请先点击「释放」销毁该实例后再重新抢占。"
+                        % (p_hw, p_ep),
+                    )
+            else:
+                wlog("deploy 会话自动跟随: %s 不在活跃列表，改用 %s" % (sess, p_name))
+                sess = p_name
     return sess, ""
 
 
@@ -1127,6 +1148,8 @@ def _run_pipeline(cfg, extra_args=None):
                 phase = "blocked_auth"
             elif prov_state == "blocked_cli_error":
                 phase = "blocked_cli_error"
+            elif prov_state == "blocked_session_limit":
+                phase = "blocked_session_limit"
             elif rc != 0:
                 phase = "failed"
             else:
@@ -1509,10 +1532,32 @@ def _clear_stale_deploy_state(cfg):
     _write_pipeline_status(cfg, "idle")
 
 
+def _stop_single_session_target(cfg, sess_name, endpoint=""):
+    """终止单个远端会话：
+    - 若是孤儿会话 (`?`)，优先传 `endpoint` 给 `colab stop -s <endpoint>`；
+    - 若 `colab stop` 仍失败（如旧版 CLI 或 Windows `.lock` WinError 5）且已知 `endpoint`，
+      自动走直连 `/tun/m/unassign/<endpoint>` 兜底，确保远端实例彻底释放。"""
+    s_name = str(sess_name or "").strip()
+    s_ep = str(endpoint or "").strip()
+    target = s_ep if (s_name in ("", "?") and s_ep) else (s_name or s_ep)
+    if not target or target == "?":
+        return 1, "无法识别待释放会话标识（缺少会话名与 endpoint）"
+    rc, out = ka.run_colab(["stop", "-s", target], cfg, timeout=90)
+    if rc == 0:
+        return 0, out
+    if s_ep and hasattr(ka, "unassign_endpoint_via_direct_api"):
+        ok_d, msg_d = ka.unassign_endpoint_via_direct_api(cfg, s_ep, timeout=30)
+        if ok_d:
+            return 0, (out + "\n" if out else "") + msg_d
+        return rc, f"{out} | direct unassign fallback failed: {msg_d}".strip(" |")
+    return rc, out
+
+
 def cmd_stop_instance(cfg):
-    """立即释放当前实例：先停本账号保活流 -> 终止远端 Colab 实例 -> 归档并清理旧部署状态。"""
+    """立即释放当前实例：先停本账号保活流 -> 终止远端 Colab 实例（兼容孤儿 `[?]`）-> 归档并清理旧部署状态。"""
     _cleanup_keepalive_before_release()
-    sess = cfg["session"]
+    sess = str(cfg.get("session") or "").strip()
+    target_ep = ""
     active = ka.list_sessions(cfg)
     if active is not None:
         if not active:
@@ -1521,27 +1566,44 @@ def cmd_stop_instance(cfg):
             archive_state(cfg)
             _clear_stale_deploy_state(cfg)
             return 0
-        names = [a[0] for a in active]
-        if sess not in names:
+        matched = next((a for a in active if a[0] == sess or (sess and a[2] == sess)), None)
+        if matched is not None:
+            sess, _hw, target_ep = matched
+        else:
+            picked_name, picked_hw, picked_ep = active[0]
+            disp = picked_ep if picked_name in ("", "?") else picked_name
             if len(active) == 1:
-                print("配置的会话 %s 不在活跃列表，接续停掉唯一活跃会话 %s。"
-                      % (sess, names[0]))
-                wlog("stop-instance: 会话 %s 不在活跃列表，接续停 %s"
-                     % (sess, names[0]))
-                sess = names[0]
+                print("配置的会话 %s 不在活跃列表，接续停掉唯一活跃会话 %s (%s)。"
+                      % (sess or "-", disp, picked_hw))
+                wlog("stop-instance: 会话 %s 不在活跃列表，接续停 %s (%s)"
+                     % (sess or "-", disp, picked_hw))
             else:
+                all_disp = ", ".join(a[2] if a[0] in ("", "?") else a[0] for a in active)
                 print("配置的会话 %s 不在活跃列表；改停首个活跃会话 %s（全部: %s）。"
-                      % (sess, names[0], ", ".join(names)))
-                wlog("stop-instance: 改停首个活跃会话 %s" % names[0])
-                sess = names[0]
+                      % (sess or "-", disp, all_disp))
+                wlog("stop-instance: 改停首个活跃会话 %s" % disp)
+            sess, target_ep = picked_name, picked_ep
     archive_state(cfg)
-    print("释放实例: %s ..." % sess)
-    rc, out = ka.run_colab(["stop", "-s", sess], cfg, timeout=90)
+    disp_target = target_ep if (sess in ("", "?") and target_ep) else (sess or target_ep)
+    print("释放实例: %s ..." % disp_target)
+    rc, out = _stop_single_session_target(cfg, sess, target_ep)
     print(out or "(无输出)")
     wlog("stop-instance %s rc=%s %s"
-         % (sess, rc, out[:160].replace("\n", " | ")))
+         % (disp_target, rc, out[:200].replace("\n", " | ")))
     if rc == 0:
         _clear_stale_deploy_state(cfg)
+        # Clear stale blocked_session_limit marker once the occupying instance is released
+        st_p = state_dir(cfg) / "status.json"
+        if st_p.exists():
+            try:
+                st_j = json.loads(st_p.read_text(encoding="utf-8-sig"))
+                if isinstance(st_j, dict) and st_j.get("state") == "blocked_session_limit":
+                    st_j["state"] = "idle"
+                    st_j["last_error"] = ""
+                    st_j["last_event"] = "占位实例已释放，可重新启动抢占"
+                    st_p.write_text(json.dumps(st_j, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except (OSError, ValueError):
+                pass
     return rc
 
 
@@ -1575,13 +1637,23 @@ def cmd_nightly(cfg):
     wlog("=== 释放并重抢流程: 停保活 + 归档 + 释放当前实例 + 启动新抢占 ===")
     cmd_stop_instance(cfg)
     time.sleep(2)
-    # 复核远端会话是否彻底释放；若 Colab 释放延迟则补停一次
+    # 复核远端会话是否彻底释放；若 Colab 释放延迟或存在多台/孤儿会话则逐个补停（兼容 `?` -> endpoint）
     left = ka.list_sessions(cfg)
     if left:
-        for s_name, _hw, _ep in left:
-            wlog("nightly: 检测到残留会话 %s，补执行 stop" % s_name)
-            ka.run_colab(["stop", "-s", s_name], cfg, timeout=60)
+        for s_name, _hw, s_ep in left:
+            disp = s_ep if (s_name in ("", "?") and s_ep) else s_name
+            wlog("nightly: 检测到残留会话 %s，补执行 stop" % disp)
+            rc_left, out_left = _stop_single_session_target(cfg, s_name, s_ep)
+            wlog("nightly: 补停 %s rc=%s %s" % (disp, rc_left, out_left[:160].replace("\n", " | ")))
         time.sleep(2)
+        left_after = ka.list_sessions(cfg)
+        if left_after:
+            rem_desc = ", ".join(f"{hw}:{ep}" for _n, hw, ep in left_after)
+            msg = f"旧实例未能成功释放（仍在线: {rem_desc}），已中止重新抢占以避免触发 HTTP 412 死循环"
+            wlog("ERR nightly: " + msg)
+            print(msg, file=sys.stderr)
+            _write_pipeline_status(cfg, "failed", error=msg)
+            sys.exit(1)
     _clear_stale_deploy_state(cfg)
     cmd_start(cfg)
 
@@ -1608,9 +1680,11 @@ def main():
         sys.exit(2)
     cfg = ka.load_config()
     if cmd in ("deploy", "_run_pipeline", "status", "gateway"):
-        fn(cfg, extra)
+        res = fn(cfg, extra)
     else:
-        fn(cfg)
+        res = fn(cfg)
+    if isinstance(res, int) and res != 0:
+        sys.exit(res)
 
 
 if __name__ == "__main__":

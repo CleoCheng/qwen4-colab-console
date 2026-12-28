@@ -1324,6 +1324,8 @@
           statusBadge = `<span class="cluster-pill pill-err">部署失败</span>`;
         } else if (pvInfo.state === "blocked_cli_error" || pvInfo.phase === "blocked_cli_error") {
           statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(pvInfo.last_error || "Colab CLI 无法启动，请检查设置中的 Colab CLI 路径")}">⚠ CLI 异常</span>`;
+        } else if (pvInfo.state === "blocked_session_limit" || pvInfo.phase === "blocked_session_limit") {
+          statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(pvInfo.last_error || "已有其他活跃实例占坑 (HTTP 412)，请先释放旧实例")}">⚠ 会话占坑 (412)</span>`;
         } else if (a.error) {
           statusBadge = `<span class="cluster-pill pill-err" title="${escHtml(a.error)}">异常</span>`;
         }
@@ -1355,9 +1357,18 @@
                 : (a.gateway_node_id ? ` · 网关 ${a.gateway_node_id}` : ""))
             : "";
           const cacheNote = acctSyncing && a.from_cache ? "（核验中）" : "";
-          const cliErrLine = (pvInfo.state === "blocked_cli_error" || pvInfo.phase === "blocked_cli_error" || pvInfo.state === "crashed") ? (pvInfo.last_error || pvInfo.last_event || "") : "";
+          const cliErrLine = (
+            pvInfo.state === "blocked_cli_error" ||
+            pvInfo.phase === "blocked_cli_error" ||
+            pvInfo.state === "blocked_session_limit" ||
+            pvInfo.phase === "blocked_session_limit" ||
+            pvInfo.state === "crashed"
+          ) ? (pvInfo.last_error || pvInfo.last_event || "") : "";
+          const s0Disp = hasSess
+            ? ((sess[0].name && sess[0].name !== "?") ? `${sess[0].name} (${sess[0].endpoint})` : `孤儿实例 (${sess[0].endpoint})`)
+            : "";
           const detailLine = hasSess
-            ? `实例: ${sess[0].name} (${sess[0].endpoint})${gwTag}${cacheNote}`
+            ? `实例: ${s0Disp}${gwTag}${cacheNote}`
             : (isProvisioning && pvInfo.last_event ? pvInfo.last_event : (acctSyncing ? "正在核验远端 Colab 会话与余额..." : (a.error || cliErrLine || `${gpuPolicy} · ${proxyPolicy}`)));
           detailBlockHtml = `<div class="acct-detail-line" title="${escHtml(detailLine)}">${escHtml(detailLine)}</div>`;
           if (anom) {
@@ -1368,7 +1379,7 @@
         }
 
         // Strict state-machine buttons for this account card (locked while syncing/resuming/busy)
-        const s0Name = hasSess ? (sess[0].name || "auto-g4") : "";
+        const s0Name = hasSess ? ((sess[0].name && sess[0].name !== "?") ? sess[0].name : (sess[0].endpoint || "实例")) : "";
         const s0Hw = hasSess ? (sess[0].hardware || "GPU") : "";
         let btnSlot1 = "";
         if (isProvisioning) {

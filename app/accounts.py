@@ -854,6 +854,10 @@ class AccountPoolManager:
             # Auto-heal stale blocked_cli_error markers once `colab sessions` executes cleanly (rc=0)
             if not sess_err:
                 self._clear_stale_cli_error(pstate)
+                if not sessions_list:
+                    self._clear_stale_session_limit(pstate)
+                if hasattr(self._ka, "relax_colab_lock_acls"):
+                    self._ka.relax_colab_lock_acls(cfg)
 
             # Auto-heal stale blocked_auth markers whenever live Colab ccu-info returns HTTP 200 OK
             if (
@@ -1153,6 +1157,33 @@ class AccountPoolManager:
                     pass
         return cleared
 
+    @staticmethod
+    def _clear_stale_session_limit(pstate: Path) -> bool:
+        """Clear stale blocked_session_limit (HTTP 412) once no occupying session remains."""
+        cleared = False
+        st_p = pstate / "status.json"
+        old_st = _read_json(st_p)
+        if isinstance(old_st, dict) and old_st.get("state") == "blocked_session_limit":
+            old_st["state"] = "idle"
+            old_st["last_error"] = ""
+            old_st["last_event"] = "占位实例已释放，可重新启动抢占"
+            try:
+                _write_json(st_p, old_st)
+                cleared = True
+            except OSError:
+                pass
+        pipe_p = pstate / "pipeline_status.json"
+        old_pipe = _read_json(pipe_p)
+        if isinstance(old_pipe, dict) and old_pipe.get("phase") == "blocked_session_limit":
+            old_pipe["phase"] = "idle"
+            old_pipe["error"] = ""
+            try:
+                _write_json(pipe_p, old_pipe)
+                cleared = True
+            except OSError:
+                pass
+        return cleared
+
     def clear_all_cli_errors(self) -> int:
         """Clear stale blocked_cli_error markers across all bound accounts (called after fixing colab_exe)."""
         cleared_cnt = 0
@@ -1211,6 +1242,9 @@ class AccountPoolManager:
         elif prov_state == "blocked_cli_error" or phase == "blocked_cli_error":
             detail_cli = f"Colab CLI 无法启动：{brief_prov_err}" if brief_prov_err else "Colab CLI 无法启动，请检查设置中的 Colab CLI 路径"
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": detail_cli}
+        elif prov_state == "blocked_session_limit" or phase == "blocked_session_limit":
+            detail_412 = f"已有其他活跃实例占坑 (412)：{brief_prov_err}" if brief_prov_err else "已有其他活跃实例占用配额 (HTTP 412)，请先释放旧实例后再抢占"
+            s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": detail_412}
         elif phase == "failed" or prov_state == "crashed":
             detail_fail = f"上次抢占异常退出：{brief_prov_err}" if brief_prov_err else "上次抢占异常退出"
             s1 = {"id": "provision", "title": "1. 抢占 GPU 实例", "state": "error", "detail": detail_fail}

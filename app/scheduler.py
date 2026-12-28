@@ -343,6 +343,12 @@ class RollingScheduler:
         return False
 
     @staticmethod
+    def _is_session_limit_blocked(acct: dict[str, Any]) -> bool:
+        """Return True when provisioning stopped due to HTTP 412 (another active session occupies quota)."""
+        pv_info = acct.get("provision") if isinstance(acct.get("provision"), dict) else {}
+        return pv_info.get("state") == "blocked_session_limit" or pv_info.get("phase") == "blocked_session_limit"
+
+    @staticmethod
     def _is_actively_deploying(acct: dict[str, Any]) -> bool:
         """Trust live-PID-verified `deploy.deploying` boolean when present so a stale
         `phase='deploying'` left on disk after a killed/crashed upgrade never blocks auto-heal."""
@@ -421,6 +427,28 @@ class RollingScheduler:
                 "max_attempts": 0,
                 "exhausted": True,
                 "burning_cu": False,
+                "endpoint": ep,
+            }
+
+        # 0c. Provisioning blocked by HTTP 412 (another active session occupies account quota)
+        if self._is_session_limit_blocked(acct):
+            err_raw = str(pv_info.get("last_error") or "").strip()
+            err_hint = f"（{err_raw[:120]}）" if err_raw else ""
+            return {
+                "account_id": aid,
+                "email": email,
+                "code": "session_limit_412",
+                "severity": "error",
+                "title": "会话数超限 (412)",
+                "message": (
+                    f"该账号已有其他活跃实例占坑导致无法分配目标 GPU{err_hint}；"
+                    "请先点击「⏏ 释放」关闭占位实例后再启动抢占"
+                ),
+                "since_s": 0,
+                "attempts": 0,
+                "max_attempts": 0,
+                "exhausted": True,
+                "burning_cu": bool(has_sess),
                 "endpoint": ep,
             }
 
@@ -787,9 +815,17 @@ class RollingScheduler:
                         if max_h > 0.0 and age_h >= max_h:
                             hard_expired_list.append((age_s, aid))
                     elif is_in_flight:
-                        if not self._is_auth_unauthorized(a) and not self._is_cli_blocked(a):
+                        if (
+                            not self._is_auth_unauthorized(a)
+                            and not self._is_cli_blocked(a)
+                            and not self._is_session_limit_blocked(a)
+                        ):
                             in_flight_pool.append(aid)
-                    elif not self._is_auth_unauthorized(a) and not self._is_cli_blocked(a):
+                    elif (
+                        not self._is_auth_unauthorized(a)
+                        and not self._is_cli_blocked(a)
+                        and not self._is_session_limit_blocked(a)
+                    ):
                         idle_pool.append(aid)
 
                 # 3a. Retire hard-expired accounts ONLY while maintaining >= target_concurrent online!
@@ -871,6 +907,7 @@ class RollingScheduler:
                         or not a.get("enabled", True)
                         or self._is_auth_unauthorized(a)
                         or self._is_cli_blocked(a)
+                        or self._is_session_limit_blocked(a)
                     ):
                         continue
                     if self._can_fire(aid, "provision_start", ts, cooldown_s=60.0):

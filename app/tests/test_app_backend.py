@@ -2755,6 +2755,295 @@ def test_standalone_multi_account_deploy_result_dns_retry_and_pipeline_status(tm
     assert "healthy_nodes" not in pipe_done
 
 
+def test_orphan_release_lock_fallback_412_block_and_fast_provisioner(tmp_path: Path, monkeypatch):
+    """Verify v1.3.8 fixes & optimizations:
+    1. cmd_stop_instance stops orphan `[?]` sessions using their `endpoint` (never `-s ?`),
+       falls back to direct `/tun/m/unassign/<ep>` when CLI fails, and cmd_nightly aborts
+       if the old session wasn't actually released (preventing 412 loops).
+    2. _resolve_deploy_session adopts orphan `[?]` sessions instead of passing `-s ?`.
+    3. ka.list_sessions falls back to direct read-only REST when Windows `settings.json.lock`
+       hits `PermissionError: [WinError 5]`.
+    4. colab_provisioner:
+       - Clean long-queued 503 skips redundant post-503 `colab sessions` and uses short capacity jitter;
+       - HTTP 412 with an occupying non-target session (e.g. A100) stops with `blocked_session_limit`;
+       - _PersistentColabAssigner caches OAuth token across calls and parses 503 / 412 / 200 cleanly;
+       - RollingScheduler skips `blocked_session_limit` and AccountPoolManager auto-clears it once released.
+    """
+    import importlib.util
+    import os
+    from app.backend import OpsController
+    from app.scheduler import RollingScheduler
+    from keepalive import colab_provision as pv
+    ka = pv.ka
+
+    # 1a. Orphan session `[?]` -> cmd_stop_instance passes endpoint, NOT "?"
+    st_dir = tmp_path / "orphan_state"
+    st_dir.mkdir()
+    ka_dir = tmp_path / "orphan_ka"
+    ka_dir.mkdir()
+    monkeypatch.setattr(ka, "HERE", ka_dir)
+    monkeypatch.setattr(ka, "PID_FILE", ka_dir / "colab_keepalive.pid")
+    monkeypatch.setattr(ka, "STREAM_PID", ka_dir / "colab_stream.pid")
+    monkeypatch.setattr(ka, "STOP_FILE", ka_dir / "colab_keepalive.STOP")
+    monkeypatch.setattr(pv, "WRAPPER_LOG", ka_dir / "colab_provision.log")
+    monkeypatch.setattr(ka, "get_pid", lambda: None)
+    monkeypatch.setattr(ka, "kill_stream", lambda: None)
+
+    orig_list_sessions = ka.list_sessions
+    stop_cmds: list[list[str]] = []
+    monkeypatch.setattr(ka, "list_sessions", lambda _cfg: [("?", "A100", "gpu-a100-ep1")])
+    monkeypatch.setattr(
+        ka,
+        "run_colab",
+        lambda args, _cfg, timeout=90: stop_cmds.append(list(args)) or (0, "[colab] Session terminated."),
+    )
+    cfg_orph = {"session": "auto-g4", "provisioner_state_dir": str(st_dir), "provision": {"session_prefix": "auto"}}
+    rc_stop = pv.cmd_stop_instance(cfg_orph)
+    assert rc_stop == 0
+    assert stop_cmds == [["stop", "-s", "gpu-a100-ep1"]]
+
+    # 1b. Direct `/tun/m/unassign/<ep>` fallback when `colab stop` fails (e.g. WinError 5 on .lock)
+    direct_unassigned: list[str] = []
+    monkeypatch.setattr(ka, "run_colab", lambda args, _cfg, timeout=90: (1, "PermissionError: [WinError 5] settings.json.lock"))
+    monkeypatch.setattr(
+        ka,
+        "unassign_endpoint_via_direct_api",
+        lambda _cfg, ep, timeout=30: direct_unassigned.append(ep) or (True, f"unassigned {ep}"),
+    )
+    rc_fb = pv.cmd_stop_instance(cfg_orph)
+    assert rc_fb == 0
+    assert direct_unassigned == ["gpu-a100-ep1"]
+
+    # 1c. cmd_nightly aborts (does NOT call cmd_start) if session remains alive after release attempts
+    started_after_nightly: list[bool] = []
+    monkeypatch.setattr(pv.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(ka, "unassign_endpoint_via_direct_api", lambda _cfg, ep, timeout=30: (False, "denied"))
+    monkeypatch.setattr(pv, "cmd_start", lambda _cfg: started_after_nightly.append(True))
+    with pytest.raises(SystemExit) as exc_n:
+        pv.cmd_nightly(cfg_orph)
+    assert exc_n.value.code == 1
+    assert started_after_nightly == []
+
+    # 2. _resolve_deploy_session adopts orphan `[?]` instead of returning "?"
+    adopted_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        ka,
+        "adopt_orphan_session",
+        lambda _cfg, ep, desired: adopted_calls.append((ep, desired)) or desired,
+    )
+    dep_sess, dep_err = pv._resolve_deploy_session(cfg_orph)
+    assert dep_err == ""
+    assert dep_sess == "auto-a100"
+    assert adopted_calls == [("gpu-a100-ep1", "auto-a100")]
+
+    # 3. ka.list_sessions falls back to direct API on Windows `settings.json.lock` WinError 5
+    monkeypatch.setattr(ka, "list_sessions", orig_list_sessions)
+    lock_tb = "PermissionError: [WinError 5] 拒绝访问。: 'C:\\\\Users\\\\x\\\\settings.json.lock'"
+    monkeypatch.setattr(ka, "run_colab", lambda args, _cfg, timeout=45: (1, lock_tb))
+    monkeypatch.setattr(
+        ka,
+        "list_sessions_via_direct_api",
+        lambda _cfg, timeout=20: [("auto-g4", "G4", "gpu-g4-live")],
+    )
+    cfg_lock: dict = {"colab_exe": "colab"}
+    sess_res = ka.list_sessions(cfg_lock)
+    assert sess_res == [("auto-g4", "G4", "gpu-g4-live")]
+    assert cfg_lock["_last_list_sessions_error"] == ""
+
+    # If direct fallback fails too, error text clearly explains `.lock` conflict
+    monkeypatch.setattr(ka, "list_sessions_via_direct_api", lambda _cfg, timeout=20: None)
+    assert ka.list_sessions(cfg_lock) is None
+    assert "锁文件权限冲突" in cfg_lock["_last_list_sessions_error"]
+
+    # 4. colab_provisioner: clean 503 optimization, 412 blocked_session_limit & _PersistentColabAssigner
+    script_path = Path(__file__).resolve().parents[2] / "colab-gpu-provisioner" / "colab_provisioner.py"
+    spec = importlib.util.spec_from_file_location("colab_provisioner_v138_mod", script_path)
+    assert spec and spec.loader
+    cp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp)
+
+    # 4a. _PersistentColabAssigner caches token across calls & handles 503 / 412 / 200
+    cred_f = tmp_path / "adc.json"
+    cred_f.write_text(
+        json.dumps({"type": "authorized_user", "client_id": "cid", "client_secret": "csec", "refresh_token": "rt"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cp, "_resolve_http_proxy_url", lambda: None)
+    assigner = cp._PersistentColabAssigner(cred_f)
+    assert assigner.available is True
+
+    refresh_cnt = {"n": 0}
+
+    def _fake_refresh(timeout=20.0):
+        refresh_cnt["n"] += 1
+        assigner._access_token = "tok-cached"
+        assigner._token_expires_at = time.time() + 3000.0
+        return "tok-cached"
+
+    monkeypatch.setattr(assigner, "_refresh_token", _fake_refresh)
+    req_seq = iter([
+        (200, "OK", ")]}'\n{\"acc\":\"g4\",\"nbh\":\"x\",\"token\":\"xsrf1\",\"variant\":\"GPU\"}"),
+        (503, "Service Unavailable", "Error 503"),
+        (200, "OK", ")]}'\n{\"acc\":\"g4\",\"nbh\":\"y\",\"token\":\"xsrf2\",\"variant\":\"GPU\"}"),
+        (412, "Precondition Failed", "Error 412"),
+    ])
+
+    def _fake_req(method, path, **kw):
+        _ = assigner._get_token()
+        return next(req_seq)
+
+    monkeypatch.setattr(assigner, "_request_colab", _fake_req)
+    rc1, out1, pay1 = assigner.assign("G4", "auto-g4")
+    rc2, out2, pay2 = assigner.assign("G4", "auto-g4")
+    assert refresh_cnt["n"] == 1
+    assert rc1 == 1 and "HTTP 503" in out1 and pay1 is None
+    assert cp._is_clean_capacity_rejection(rc1, False, out1) is True
+    assert rc2 == 1 and "412" in out2 and pay2 is None
+    assert cp.PRECONDITION_412_RE.search(out2) is not None
+
+    # 4b. main() skips redundant post-503 check_target_session and uses short capacity jitter on >=15s 503
+    exe_name = "colab.exe" if os.name == "nt" else "colab"
+    fake_colab = tmp_path / "bin" / exe_name
+    fake_colab.parent.mkdir(parents=True)
+    fake_colab.write_text("", encoding="utf-8")
+
+    st_fast = tmp_path / "pv_fast"
+    check_calls = {"n": 0}
+
+    def _fake_check_empty(*_a, **_kw):
+        check_calls["n"] += 1
+        return None, [], None, ""
+
+    class _FakeAssigner503:
+        available = True
+
+        def __init__(self, _p):
+            pass
+
+        def assign(self, gpu, sess, high_mem=False, timeout_s=120.0):
+            return 1, "[colab] Creating session 'auto-g4'...\n[colab] Backend returned HTTP 503 while allocating G4.", None
+
+        def abort_inflight(self):
+            pass
+
+        def close(self):
+            pass
+
+    mono_vals = iter([100.0, 131.0, 200.0, 231.0])
+    sleep_delays: list[float] = []
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(cred_f))
+    monkeypatch.setattr(cp, "_PersistentColabAssigner", _FakeAssigner503)
+    monkeypatch.setattr(cp, "check_target_session", _fake_check_empty)
+    monkeypatch.setattr(cp.time, "monotonic", lambda: next(mono_vals, 300.0))
+    monkeypatch.setattr(cp, "_interruptible_sleep", lambda s, _sf: sleep_delays.append(s) or False)
+    monkeypatch.setattr(
+        cp.sys,
+        "argv",
+        [
+            "colab_provisioner.py",
+            "--gpus", "G4",
+            "--auth", "adc",
+            "--max-attempts", "2",
+            "--reconcile-every", "15",
+            "--state-dir", str(st_fast),
+            "--colab-exe", str(fake_colab),
+        ],
+    )
+    rc_fast = cp.main()
+    assert rc_fast == 1
+    # Only 1 startup check_target_session (0 redundant post-503 checks across 2 clean 503 attempts!)
+    assert check_calls["n"] == 1
+    # Both 31s-queued 503s used short capacity delay (2.0-4.5s), NOT 10-20s fail delay!
+    assert len(sleep_delays) == 2 and all(2.0 <= d <= 4.5 for d in sleep_delays)
+
+    # 4c. main() stops immediately with blocked_session_limit on HTTP 412 with occupying A100 session
+    st_412 = tmp_path / "pv_412"
+    a100_sess = [{"name": "?", "endpoint": "gpu-a100-ep1", "hardware": "A100", "shape": "Standard", "variant": "GPU"}]
+
+    class _FakeAssigner412:
+        available = True
+
+        def __init__(self, _p):
+            pass
+
+        def assign(self, gpu, sess, high_mem=False, timeout_s=120.0):
+            return 1, "[colab] Creating session 'auto-g4'...\n[colab] Allocation refused (precondition failed): HTTP 412.", None
+
+        def abort_inflight(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cp, "_PersistentColabAssigner", _FakeAssigner412)
+    monkeypatch.setattr(cp, "check_target_session", lambda *_a, **_kw: (None, a100_sess, None, "[?] gpu-a100-ep1"))
+    monkeypatch.setattr(cp.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cp.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(
+        cp.sys,
+        "argv",
+        ["colab_provisioner.py", "--gpus", "G4", "--auth", "adc", "--state-dir", str(st_412), "--colab-exe", str(fake_colab)],
+    )
+    rc_412 = cp.main()
+    assert rc_412 == 2
+    st_412_json = json.loads((st_412 / "status.json").read_text(encoding="utf-8"))
+    assert st_412_json["state"] == "blocked_session_limit"
+    assert "gpu-a100-ep1" in st_412_json["last_error"]
+
+    # 4d. RollingScheduler skips blocked_session_limit & AccountPoolManager auto-clears it when sessions empty
+    ctl = OpsController(start_pollers=False, accounts_root=tmp_path / "accounts")
+    creds = {
+        "type": "authorized_user",
+        "client_id": "cid",
+        "client_secret": "csec",
+        "refresh_token": "rt-412",
+        "scopes": ["openid", "https://www.googleapis.com/auth/colaboratory"],
+    }
+    meta = ctl.accounts.save_profile_credentials(
+        creds,
+        {"email": "orphan412@example.com", "auth_status": "ok", "http_status": 200, "balance_cu": 1999.0},
+    )
+    aid = meta["id"]
+    pstate = ctl.accounts.profile_dir(aid) / "provisioner_state"
+    (pstate / "status.json").write_text(
+        json.dumps({"state": "blocked_session_limit", "last_error": "HTTP 412: A100(gpu-a100-ep1)"}),
+        encoding="utf-8",
+    )
+    (pstate / "pipeline_status.json").write_text(
+        json.dumps({"phase": "blocked_session_limit", "error": "HTTP 412: A100(gpu-a100-ep1)"}),
+        encoding="utf-8",
+    )
+    snaps_412 = ctl.accounts.get_accounts_snapshot(gateway_enabled=True, gateway_nodes=[])
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched412",
+        action_runner=lambda a_id, act: dispatched.append((a_id, act)) or {"ok": True},
+    )
+    sched.update_config({"enabled": True, "account_ids": [aid], "target_concurrent": 1})
+    sched.tick(snaps_412, now=1_770_000_000.0, gateway_enabled=True, gateway_reachable=True)
+    assert dispatched == []
+    rsnap = sched.get_snapshot(snaps_412, gateway_enabled=True, gateway_reachable=True)
+    assert any(a["code"] == "session_limit_412" for a in rsnap["anomalies"])
+
+    # Once live poll confirms 0 active sessions, blocked_session_limit auto-clears to idle
+    monkeypatch.setattr(ctl.accounts._ka, "list_sessions", lambda _cfg: [])
+    monkeypatch.setattr(
+        ctl.accounts._ka,
+        "detect_colab_account",
+        lambda _cfg, force_refresh=False, ttl_s=60, cache_path=None: {
+            "email": "orphan412@example.com",
+            "balance_cu": 1999.0,
+            "auth_status": "ok",
+            "http_status": 200,
+            "balance_stale": False,
+        },
+    )
+    ctl.accounts.poll_account_once(aid)
+    assert json.loads((pstate / "status.json").read_text(encoding="utf-8"))["state"] == "idle"
+    assert json.loads((pstate / "pipeline_status.json").read_text(encoding="utf-8"))["phase"] == "idle"
+
+
+
 
 
 

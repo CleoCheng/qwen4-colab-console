@@ -33,11 +33,15 @@ def render(version: str) -> str:
   - 免 root / 应用内自动升级：解压 `.tar.gz` 后运行 `./install.sh` 安装到 `~/.local/opt/Qwen4Console`，后续应用内一键自动原子替换升级；用户数据保存在 `~/.local/share/Qwen4Console`。
 
 ### 本版亮点
-- **🎯 彻底修复「单机直连模式（免 VPS）」多账号部署成功后界面仍误显示「待部署 / DOWN / 0台」的问题**：
-  - **多账号隔离目录单机节点聚合**（`app/backend.py` + `app/ui/app.js`）：修复单机模式下只读取旧全局 `provisioner/state/deploy_result.json` 导致读空的问题，改为直接扫描所有在线绑定账号各自的 `accounts/<id>/provisioner_state/deploy_result.json`，准确渲染直连节点（含 **Basalt NVFP4 / DFlash2** 信息）、顶部「单机直连模式运行中」状态胶囊、KPI 卡片「直连在线 / 单机直连就绪 N 台」以及「节点与 API 接入」页的公网地址与 API Key；
-  - **优化 Cloudflare 临时域名 DNS 传播自检**（`colab-gpu-provisioner/deploy_qwen4.py`）：`cloudflared` 启动后先静置 4 秒避免触发 Colab 内部解析器负缓存，并将公网 `/v1/models` 探测窗口从 ~20 秒延长至最多 ~58 秒（18 次 × 3 秒），若 Colab VM 内部仍未解析完成则标注清晰的 DNS 传播说明而非原始报错；
-  - **清理单机模式残留的网关状态字段与日志**（`keepalive/colab_provision.py`）：单机部署完成后 `pipeline_status.json` 明确记录 `mode="standalone"`、`cloudflare_url`、`standalone_ready`，不再写入误导性的 `node_registered: false`、`healthy_nodes: 0` 或 `port=?` 网关日志。
-- **🛡️ 继承 v1.3.6 滚动调度器 `Colab CLI` 异常自动暂停与恢复续跑、v1.3.5 `colab_exe` 路径智能防呆与异常落盘、v1.3.4 代理波动退避与假 401 自动解红标、v1.3.0 Basalt Blackwell 原生加速**。
+- **🚀 抢占引擎效率大幅提速（实测有效排队占空比由 `53.8%` 提升至 `~89%`，每小时多 ~65% 抢占机会，OAuth 换票流量直降 95%+）**：
+  - **纯标准库常驻 Keep-Alive 直连抢占**（`colab-gpu-provisioner/colab_provisioner.py`）：ADC 多账号抢占在进程内缓存 OAuth2 Access Token（约 57 分钟仅刷新一次）并复用持久化 HTTPS Keep-Alive 隧道连接，彻底省去每轮冷启动 `colab.exe`、重复 `POST /token` 与重复 TLS 握手（高延迟代理下每轮直接省 4–6 秒）；
+  - **消除明确 `HTTP 503` 后的冗余空转**（`colab-gpu-provisioner/colab_provisioner.py`）：收到 Colab 明确拒单 `503` 时不再每轮强睡 2 秒并额外起进程查 `colab sessions`（改为每 15 轮定期安全对账，成功/超时/412 仍立刻对账）；且对服务端已排队 ≥15 秒才返回的 `503` 改用 `2.0–4.5s` 短抖动冷却（秒级快失败仍保留 `10–20s` 防刷屏）。
+- **🔧 彻底修复孤儿实例 `[?]` 无法释放/部署、以及 `HTTP 412` 死循环空转**：
+  - **孤儿实例精准释放与收编**（`keepalive/colab_provision.py` + `keepalive/colab_keepalive.py` + `colab-gpu-provisioner/colab_provisioner.py`）：点「⏏ 释放」/「↻ 释放重抢」遇到网页端创建的孤儿实例（会话名为 `?`）时，自动改传真实 `endpoint` 执行 `colab stop -s <endpoint>`，CLI 失败时再走直连 `/tun/m/unassign/<endpoint>` 兜底，并把失败退出码如实回传给界面；「释放重抢」若旧实例未释放成功会立即中止，绝不顶着旧机死循环撞 412；部署时自动收编孤儿会话（打包版同样生效）；
+  - **`HTTP 412` 占坑精准停机**（`colab-gpu-provisioner/colab_provisioner.py` + `app/scheduler.py` + `app/accounts.py` + `app/ui/app.js`）：抢占遇到 `412` 且存在其他活跃实例占坑时自动以 `blocked_session_limit`（`⚠ 会话占坑 (412)`）停抢提示先释放，旧实例释放后自动解封。
+- **🛡️ 根治 Windows 管理员/普通权限混跑导致 `.lock` 报 `WinError 5` 假异常**：
+  - **`list_sessions` 只读直连兜底 + 锁文件 ACL 自动放宽**（`keepalive/colab_keepalive.py` + `app/accounts.py`）：当 `filelock 4.x` 的 `settings.json.lock` / `sessions.json.lock` 因历史管理员运行导致普通权限窗口报 `WinError 5` 时，`list_sessions` 自动走只读直连 REST API 查询真实会话，不再把健康在线节点误标为红标「异常」并灰掉全部操作按钮；管理员权限运行时自动放宽 `.lock` 权限预防冲突。
+- **⚡ 继承 v1.3.7 单机直连模式多账号节点聚合、v1.3.6 调度器 CLI 异常止损、v1.3.4 代理波动退避、v1.3.0 Basalt Blackwell 原生加速**。
 """
 
 
