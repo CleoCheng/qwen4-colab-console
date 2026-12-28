@@ -3043,6 +3043,108 @@ def test_orphan_release_lock_fallback_412_block_and_fast_provisioner(tmp_path: P
     assert json.loads((pstate / "pipeline_status.json").read_text(encoding="utf-8"))["phase"] == "idle"
 
 
+def test_rolling_scheduler_auto_trims_surplus_provisioners_when_target_reached(tmp_path: Path):
+    """Verify v1.3.9 surplus provisioner auto-trim:
+    1. Below target (1 online, target=2): parallel racing provisioners are NOT stopped (faster first-N grab).
+    2. Target secured via online+deploying (1 online + 1 deploying == 2): stops surplus in-pool provisioners,
+       NEVER stops the deploying account, and NEVER touches out-of-pool manual accounts.
+    3. Target met via 2 fresh online accounts: stops all remaining in-pool provisioners.
+    4. Pre-warm window (1 fresh + 1 expiring >= 16h): secured_cnt=1 < 2 -> does NOT trim replacement provisioner.
+    """
+    from app.scheduler import RollingScheduler
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched_trim",
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4"],
+            "target_concurrent": 2,
+            "max_runtime_hours": 18.0,
+            "default_reclaim_hours": 12.0,
+            "preempt_lead_hours": 2.0,
+            "auto_keepalive_enabled": False,
+            "auto_reprovision_on_drop": True,
+            "auto_heal_anomalies": False,
+        }
+    )
+
+    def _acct(aid: str, *, online: bool = False, ep: str = "", prov: bool = False, dep: bool = False):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": ep or f"ep-{aid}"}] if online else [],
+            "provision": {"provisioning": prov, "state": "provisioning" if prov else "idle", "phase": "provisioning" if prov else "idle"},
+            "deploy": {"deploying": dep, "deployed": online, "phase": "deploying" if dep else ("done" if online else "idle")},
+            "keepalive": {"running": online, "manual_stopped": False},
+            "gateway_healthy": online,
+            "account": {"auth_status": "ok", "http_status": 200},
+            "error": "",
+        }
+
+    t0 = 1_780_000_000.0
+
+    # 1. Below target (1 online, 3 racing in-pool + 1 out-of-pool) -> DO NOT trim racers!
+    sched.tick(
+        [
+            _acct("a1", online=True),
+            _acct("a2", prov=True),
+            _acct("a3", prov=True),
+            _acct("a4", prov=True),
+            _acct("ext1", prov=True),
+        ],
+        now=t0,
+    )
+    assert dispatched == []
+
+    # 2. Target secured by 1 online + 1 deploying -> stop surplus a3 & a4, keep a2 deploying & ext1 out-of-pool!
+    sched.tick(
+        [
+            _acct("a1", online=True),
+            _acct("a2", dep=True),
+            _acct("a3", prov=True),
+            _acct("a4", prov=True),
+            _acct("ext1", prov=True),
+        ],
+        now=t0 + 120.0,
+    )
+    assert dispatched == [("a3", "provision_stop"), ("a4", "provision_stop")]
+    dispatched.clear()
+
+    # 3. Both a1 & a2 fresh online, a3 still provisioning -> stop a3 (out-of-pool ext1 untouched)
+    sched.tick(
+        [
+            _acct("a1", online=True),
+            _acct("a2", online=True),
+            _acct("a3", prov=True),
+            _acct("a4"),
+            _acct("ext1", prov=True),
+        ],
+        now=t0 + 300.0,
+    )
+    assert dispatched == [("a3", "provision_stop")]
+    dispatched.clear()
+
+    # 4. Advance 16.5h so a1 & a2 enter pre-warm window (18h - 2h = 16h):
+    # a2 refreshed recently, a1 is at 16.5h -> non_expiring=1 < target=2 -> a3 replacement MUST NOT be trimmed!
+    sched._instance_starts["a2"]["started_at"] = t0 + 16.0 * 3600
+    sched.tick(
+        [
+            _acct("a1", online=True),
+            _acct("a2", online=True),
+            _acct("a3", prov=True),
+            _acct("a4"),
+        ],
+        now=t0 + 16.5 * 3600,
+    )
+    assert dispatched == []
+
+
+
 
 
 

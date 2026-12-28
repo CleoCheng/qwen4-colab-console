@@ -797,12 +797,16 @@ class RollingScheduler:
                 preempt_due_list: list[tuple[float, str]] = []
                 hard_expired_list: list[tuple[float, str]] = []
                 in_flight_pool: list[str] = []
+                deploying_pool: list[str] = []
+                provisioning_only_pool: list[str] = []
                 idle_pool: list[str] = []
 
                 for aid in pool_ids:
                     a = acct_map[aid]
                     sess = a.get("sessions") or []
-                    is_in_flight = bool((a.get("provision") or {}).get("provisioning") or (a.get("deploy") or {}).get("deploying"))
+                    is_dep_a = self._is_actively_deploying(a)
+                    is_prov_a = bool((a.get("provision") or {}).get("provisioning"))
+                    is_in_flight = bool(is_prov_a or is_dep_a)
                     if sess:
                         online_pool.append(aid)
                         started = float((self._instance_starts.get(aid) or {}).get("started_at") or ts)
@@ -814,13 +818,19 @@ class RollingScheduler:
                             non_expiring_online.append(aid)
                         if max_h > 0.0 and age_h >= max_h:
                             hard_expired_list.append((age_s, aid))
+                        if is_prov_a and not is_dep_a:
+                            provisioning_only_pool.append(aid)
                     elif is_in_flight:
-                        if (
+                        if is_dep_a:
+                            deploying_pool.append(aid)
+                            in_flight_pool.append(aid)
+                        elif (
                             not self._is_auth_unauthorized(a)
                             and not self._is_cli_blocked(a)
                             and not self._is_session_limit_blocked(a)
                         ):
                             in_flight_pool.append(aid)
+                            provisioning_only_pool.append(aid)
                     elif (
                         not self._is_auth_unauthorized(a)
                         and not self._is_cli_blocked(a)
@@ -895,6 +905,26 @@ class RollingScheduler:
                             self._cursor = (pool_ids.index(cand) + 1) % n_pool
                             state_dirty = True
                             picked_cnt += 1
+
+                # 3c. Surplus Provisioner Auto-Trim:
+                # Once secured capacity (non-expiring online + already-allocated deploying) reaches
+                # `target_concurrent`, automatically stop any extra in-pool polling provisioners so
+                # parallel racing never overshoots the concurrency cap and burns extra CU.
+                # (While below target or in a pre-warm window, parallel racers are left untouched!)
+                secured_cnt = len(non_expiring_online) + len(deploying_pool)
+                if secured_cnt >= target and provisioning_only_pool:
+                    dep_note = f" + {len(deploying_pool)} 台部署中" if deploying_pool else ""
+                    for aid in provisioning_only_pool:
+                        if self._can_fire(aid, "provision_stop", ts, cooldown_s=60.0):
+                            em = acct_map[aid].get("email") or aid
+                            actions_to_run.append(
+                                (
+                                    aid,
+                                    "provision_stop",
+                                    f"滚动并发收口: 当前已有 {len(non_expiring_online)} 台稳定在线{dep_note}"
+                                    f"（已达目标 {target} 台），自动停止 {em} 多余抢占以防超额烧分",
+                                )
+                            )
 
             # 4. Standalone Drop Auto-Reprovision (for accounts outside active rolling pool, or when rolling is OFF)
             if cfg["auto_reprovision_on_drop"]:
