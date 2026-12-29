@@ -1105,6 +1105,29 @@ html, body {
   margin-top: 2px;
 }
 
+.roll-easy-win-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(15, 23, 42, 0.55);
+}
+.roll-easy-win-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  cursor: pointer;
+}
+.roll-easy-win-head input {
+  accent-color: #38bdf8;
+  flex-shrink: 0;
+}
+.roll-easy-win-sub {
+  font-size: 10.8px;
+  color: var(--text-dim);
+}
+
 .roll-formula-hint {
   margin-top: 8px;
   padding: 7px 10px;
@@ -1180,7 +1203,7 @@ html, body {
   margin-top: 10px;
 }
 .roll-events-box {
-  max-height: 86px;
+  max-height: 108px;
   font-size: 11px;
   padding: 7px 9px;
 }

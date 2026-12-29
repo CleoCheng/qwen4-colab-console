@@ -1535,8 +1535,9 @@
       const effH = Number(r.effective_limit_h || rc.default_reclaim_hours || 12);
       const leadH = Number(r.effective_lead_h || rc.preempt_lead_hours || 2);
       const capTxt = maxH > 0 ? `限${maxH}h` : `默认${effH}h`;
+      const easyTag = r.active_easy_window ? ` · 易抢时段` : "";
       mini.textContent = cnt > 0
-        ? `已选${cnt} · 并发${tgt}台 · ${capTxt}/提前${leadH}h`
+        ? `已选${cnt} · 并发${tgt}台 · ${capTxt}/提前${leadH}h${easyTag}`
         : `勾选账号后可开启滚动`;
       mini.title = r.events?.length ? `最近调度: ${r.events[r.events.length - 1].message}` : mini.textContent;
     }
@@ -2575,14 +2576,26 @@
     const recH = Number(document.getElementById("rm-reclaim-hours")?.value || 12);
     const leadH = Number(document.getElementById("rm-lead-hours")?.value || 2);
     const tgt = Number(document.getElementById("rm-target")?.value || 1);
+    const easyChk = document.getElementById("rm-easy-win-enabled");
+    const easyWinInput = document.getElementById("rm-easy-windows");
+    const easyHrsInput = document.getElementById("rm-easy-win-hours");
+    const easyOn = Boolean(easyChk?.checked);
+    const easyWin = String(easyWinInput?.value || "").trim();
+    const easyH = Number(easyHrsInput?.value || 10);
+    if (easyWinInput) easyWinInput.disabled = !easyOn;
+    if (easyHrsInput) easyHrsInput.disabled = !easyOn;
     const eff = maxH > 0 ? maxH : recH;
     const effLead = Math.min(leadH, eff * 0.5);
     const preAt = Math.max(0, eff - effLead).toFixed(1).replace(/\.0$/, "");
     const el = document.getElementById("rm-formula-hint");
     if (el) {
-      el.textContent = maxH > 0
+      const baseTxt = maxH > 0
         ? `当前规则：至少保持 ${tgt} 台在线；单账号满 ${preAt}h 开始预热下一账号，满 ${maxH}h 且替代实例就绪后自动回收轮换。`
         : `当前规则：至少保持 ${tgt} 台在线；不限单账号时长（运行至默认 ${recH}h 回收），运行满 ${preAt}h 自动提前启动下一账号抢占。`;
+      const winTxt = easyOn && easyWin
+        ? ` 每日 ${easyWin} 易抢时段内若在线满 ${easyH}h，将直接提前抢占换新并重新计时。`
+        : "";
+      el.textContent = baseTxt + winTxt;
     }
   }
 
@@ -2644,14 +2657,21 @@
     document.getElementById("rm-max-hours").value = String(rc.max_runtime_hours ?? 0);
     document.getElementById("rm-reclaim-hours").value = String(rc.default_reclaim_hours ?? 12);
     document.getElementById("rm-lead-hours").value = String(rc.preempt_lead_hours ?? 2);
+    const rmEasyOn = document.getElementById("rm-easy-win-enabled");
+    const rmEasyWin = document.getElementById("rm-easy-windows");
+    const rmEasyH = document.getElementById("rm-easy-win-hours");
+    if (rmEasyOn) rmEasyOn.checked = rc.easy_window_enabled !== false;
+    if (rmEasyWin) rmEasyWin.value = String(rc.easy_windows ?? "05:00-09:00,17:00-20:00");
+    if (rmEasyH) rmEasyH.value = String(rc.easy_window_min_hours ?? 10);
     updateRollingFormulaHint();
     renderRollingModalList();
     const evEl = document.getElementById("rm-events-box");
     const evs = Array.isArray(r.events) ? r.events : [];
     if (evEl) {
       evEl.textContent = evs.length
-        ? evs.slice(-8).map((ev) => `[${ev.time}] ${ev.message}`).join("\n")
+        ? [...evs].slice(-15).reverse().map((ev) => `[${ev.time}] ${ev.message}`).join("\n")
         : "(暂无滚动调度记录)";
+      evEl.scrollTop = 0;
     }
     document.getElementById("rolling-modal").style.display = "flex";
   }
@@ -2665,9 +2685,10 @@
   document.getElementById("rolling-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "rolling-modal") closeRollingModal();
   });
-  ["rm-target", "rm-max-hours", "rm-reclaim-hours", "rm-lead-hours"].forEach((id) => {
+  ["rm-target", "rm-max-hours", "rm-reclaim-hours", "rm-lead-hours", "rm-easy-windows", "rm-easy-win-hours"].forEach((id) => {
     document.getElementById(id)?.addEventListener("input", updateRollingFormulaHint);
   });
+  document.getElementById("rm-easy-win-enabled")?.addEventListener("change", updateRollingFormulaHint);
   document.getElementById("rm-acct-list")?.addEventListener("change", (e) => {
     const chk = e.target.closest("[data-rm-chk]");
     if (!chk) return;
@@ -2717,6 +2738,9 @@
       max_runtime_hours: Number(document.getElementById("rm-max-hours").value || 0),
       default_reclaim_hours: Number(document.getElementById("rm-reclaim-hours").value || 12),
       preempt_lead_hours: Number(document.getElementById("rm-lead-hours").value || 2),
+      easy_window_enabled: Boolean(document.getElementById("rm-easy-win-enabled")?.checked ?? true),
+      easy_windows: String(document.getElementById("rm-easy-windows")?.value || "").trim(),
+      easy_window_min_hours: Number(document.getElementById("rm-easy-win-hours")?.value || 10),
       account_ids: rollingModalOrder,
     };
     if (payload.enabled && payload.account_ids.length === 0) {

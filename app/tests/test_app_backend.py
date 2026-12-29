@@ -3144,6 +3144,296 @@ def test_rolling_scheduler_auto_trims_surplus_provisioners_when_target_reached(t
     assert dispatched == []
 
 
+def test_rolling_scheduler_easy_window_rotation_and_timer_reset(tmp_path: Path):
+    """Verify daily easy-window (05:00-09:00, 17:00-20:00) early rotation for >=10h online instances:
+    1. Parser & matcher support standard, shorthand, Chinese comma, and overnight windows.
+    2. Outside easy window (16:30), 11h instances stay untouched (< 16h normal pre-warm).
+    3. Inside 17:00-20:00 (17:05), both >=10h instances trigger replacement grabs with distinct log attribution.
+    4. Replacement still deploying does NOT retire the old node yet (zero-downtime handover).
+    5. Once replacement finishes deploying, oldest >=10h node is retired and replacement keeps a fresh 0h timer.
+    6. A replacement that finishes deploying right after 20:00 still cleanly retires the pending old node.
+    7. If window ends without winning, surplus window grabber is auto-trimmed and stale markers cleared.
+    8. Morning window (05:00-09:00) and solo self-rotate reset timer cleanly.
+    """
+    from datetime import datetime
+    from app.scheduler import RollingScheduler, match_easy_window, parse_easy_windows
+
+    def _local_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
+        return datetime(year, month, day, hour, minute, 0).timestamp()
+
+    # 1. Window parsing & matching
+    assert parse_easy_windows("5-9，17:00-20:00") == [(300, 540), (1020, 1200)]
+    assert match_easy_window(_local_ts(2026, 12, 29, 5, 0), "05:00-09:00,17:00-20:00") == "05:00-09:00"
+    assert match_easy_window(_local_ts(2026, 12, 29, 8, 59), "05:00-09:00,17:00-20:00") == "05:00-09:00"
+    assert match_easy_window(_local_ts(2026, 12, 29, 9, 0), "05:00-09:00,17:00-20:00") == ""
+    assert match_easy_window(_local_ts(2026, 12, 29, 17, 0), "05:00-09:00,17:00-20:00") == "17:00-20:00"
+    assert match_easy_window(_local_ts(2026, 12, 29, 20, 0), "05:00-09:00,17:00-20:00") == ""
+    assert match_easy_window(_local_ts(2026, 12, 29, 1, 30), "23:00-02:00") == "23:00-02:00"
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched_win",
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4"],
+            "target_concurrent": 2,
+            "max_runtime_hours": 18.0,
+            "default_reclaim_hours": 24.0,
+            "preempt_lead_hours": 2.0,
+            "easy_window_enabled": True,
+            "easy_windows": "05:00-09:00,17:00-20:00",
+            "easy_window_min_hours": 10.0,
+            "auto_keepalive_enabled": False,
+            "auto_reprovision_on_drop": True,
+            "auto_heal_anomalies": False,
+        }
+    )
+
+    def _acct(aid: str, *, online: bool = False, ep: str = "", prov: bool = False, dep: bool = False):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": ep or f"ep-{aid}"}] if online else [],
+            "provision": {"provisioning": prov, "state": "provisioning" if prov else "idle"},
+            "deploy": {"deploying": dep, "deployed": online and not dep, "phase": "deploying" if dep else ("done" if online else "idle")},
+            "keepalive": {"running": online, "manual_stopped": False},
+            "gateway_healthy": online and not dep,
+            "account": {"auth_status": "ok", "http_status": 200},
+            "error": "",
+        }
+
+    # Seed a1 (started 05:30 -> 11h at 16:30) and a2 (started 06:00 -> 10.5h at 16:30)
+    t_seed_a1 = _local_ts(2026, 12, 29, 5, 30)
+    t_seed_a2 = _local_ts(2026, 12, 29, 6, 0)
+    t_1630 = _local_ts(2026, 12, 29, 16, 30)
+    sched._known_online = {"a1": "ep-a1", "a2": "ep-a2"}
+    sched._instance_starts = {
+        "a1": {"endpoint": "ep-a1", "started_at": t_seed_a1},
+        "a2": {"endpoint": "ep-a2", "started_at": t_seed_a2},
+    }
+
+    # 2. At 16:30 (outside window): both < 16h normal pre-warm -> NO action
+    sched.tick([_acct("a1", online=True), _acct("a2", online=True), _acct("a3"), _acct("a4")], now=t_1630)
+    assert dispatched == []
+
+    # 3. At 17:05 (inside 17:00-20:00): both >=10h -> immediately start a3 & a4, do NOT retire a1/a2 yet
+    t_1705 = _local_ts(2026, 12, 29, 17, 5)
+    ev_res = sched.tick([_acct("a1", online=True), _acct("a2", online=True), _acct("a3"), _acct("a4")], now=t_1705)
+    assert dispatched == [("a3", "provision_start"), ("a4", "provision_start")]
+    assert "a1@example.com" in ev_res[0]["reason"] and "17:00-20:00" in ev_res[0]["reason"]
+    assert "a2@example.com" in ev_res[1]["reason"] and "17:00-20:00" in ev_res[1]["reason"]
+    dispatched.clear()
+
+    # Snapshot exposes active_easy_window & window_rotate_due
+    rsnap = sched.get_snapshot([_acct("a1", online=True), _acct("a2", online=True), _acct("a3", prov=True), _acct("a4", prov=True)], now=t_1705)
+    assert rsnap["active_easy_window"] == "17:00-20:00"
+    assert rsnap["per_account"]["a1"]["window_rotate_due"] is True
+    assert rsnap["per_account"]["a2"]["window_rotate_due"] is True
+
+    # 4. At 17:15: a3 grabs G4 and is STILL deploying -> do NOT retire a1 yet, do NOT trim a4!
+    t_1715 = _local_ts(2026, 12, 29, 17, 15)
+    sched.tick(
+        [_acct("a1", online=True), _acct("a2", online=True), _acct("a3", online=True, dep=True), _acct("a4", prov=True)],
+        now=t_1715,
+    )
+    assert dispatched == []
+
+    # 5. At 17:18: a3 finishes deploying -> ready_online=3 >= target+1 -> retire oldest a1, keep a2 until a4 finishes!
+    t_1718 = _local_ts(2026, 12, 29, 17, 18)
+    ev_ret1 = sched.tick(
+        [_acct("a1", online=True), _acct("a2", online=True), _acct("a3", online=True, dep=False), _acct("a4", prov=True)],
+        now=t_1718,
+    )
+    assert dispatched == [("a1", "stop_instance")]
+    assert "易抢窗口轮换回收" in ev_ret1[0]["reason"]
+    assert "a1" not in sched._instance_starts
+    # a3 timer started fresh at 17:15 (~0.05h)
+    assert abs(sched._instance_starts["a3"]["started_at"] - t_1715) < 5.0
+    dispatched.clear()
+
+    # 6. At 20:02 (2 min after window closes): a4 finishes deploying -> pending window-rotate still retires a2!
+    t_2002 = _local_ts(2026, 12, 29, 20, 2)
+    sched.tick(
+        [_acct("a1"), _acct("a2", online=True), _acct("a3", online=True), _acct("a4", online=True, dep=False)],
+        now=t_2002,
+    )
+    assert dispatched == [("a2", "stop_instance")]
+    assert "a2" not in sched._window_rotate_pending
+    dispatched.clear()
+
+    # 7. Next morning 05:30 (inside 05:00-09:00): a3 has run 12.25h (>=10h), a4 only 9.47h (<10h) -> only 1 replacement!
+    t_0530 = _local_ts(2026, 12, 30, 5, 30)
+    ev_morn = sched.tick(
+        [_acct("a1"), _acct("a2"), _acct("a3", online=True), _acct("a4", online=True)],
+        now=t_0530,
+    )
+    assert len(dispatched) == 1 and dispatched[0][1] == "provision_start"
+    assert "05:00-09:00" in ev_morn[0]["reason"] and "a3@example.com" in ev_morn[0]["reason"]
+    picked_morn = dispatched[0][0]
+    dispatched.clear()
+
+    # If morning window ends at 09:05 without picked_morn winning (a3 is 15.8h < 16h): auto-trim picked_morn & clear pending
+    t_0905 = _local_ts(2026, 12, 30, 9, 5)
+    sched.tick(
+        [
+            _acct("a1", prov=(picked_morn == "a1")),
+            _acct("a2", prov=(picked_morn == "a2")),
+            _acct("a3", online=True),
+            _acct("a4", online=True),
+        ],
+        now=t_0905,
+    )
+    assert dispatched == [(picked_morn, "provision_stop")]
+    assert sched._window_rotate_pending == {}
+    dispatched.clear()
+
+    # 8. Solo pool (len(pool_ids) == target == 1): inside 17:00-20:00 with >=10h -> direct stop + re-provision & reset timer
+    solo_dispatched: list[tuple[str, str]] = []
+    solo = RollingScheduler(
+        data_root=tmp_path / "sched_solo_win",
+        action_runner=lambda aid, act: solo_dispatched.append((aid, act)) or {"ok": True},
+    )
+    solo.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["s1"],
+            "target_concurrent": 1,
+            "max_runtime_hours": 18.0,
+            "easy_window_enabled": True,
+            "easy_windows": "05:00-09:00,17:00-20:00",
+            "easy_window_min_hours": 10.0,
+            "auto_keepalive_enabled": False,
+        }
+    )
+    t_solo_start = _local_ts(2026, 12, 29, 7, 0)
+    t_solo_1800 = _local_ts(2026, 12, 29, 18, 0)
+    solo._known_online = {"s1": "ep-s1-old"}
+    solo._instance_starts = {"s1": {"endpoint": "ep-s1-old", "started_at": t_solo_start}}
+    solo.tick([_acct("s1", online=True, ep="ep-s1-old")], now=t_solo_1800)
+    assert solo_dispatched == [("s1", "stop_instance"), ("s1", "provision_start")]
+    assert "s1" not in solo._instance_starts
+
+
+def test_rolling_scheduler_transient_poll_error_no_false_drop_and_config_event(tmp_path: Path):
+    """Verify transient `list_sessions` poll errors NEVER trigger false drop recovery or wipe birth time,
+    config parameter edits record an event, and sequential pre-warm logs attribute each due account accurately."""
+    from datetime import datetime
+    from app.scheduler import RollingScheduler
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched_err",
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4"],
+            "target_concurrent": 1,
+            "max_runtime_hours": 18.0,
+            "preempt_lead_hours": 2.0,
+            "easy_window_enabled": False,
+            "auto_keepalive_enabled": False,
+            "auto_reprovision_on_drop": True,
+            "auto_heal_anomalies": False,
+        }
+    )
+    # Updating target_concurrent while staying enabled logs a `config` event
+    sched.update_config({"target_concurrent": 2, "preempt_lead_hours": 3.0})
+    assert any(ev["kind"] == "config" and "目标并发 2 台" in ev["message"] for ev in sched._events)
+
+    def _acct(aid: str, *, online: bool = False, ep: str = "", prov: bool = False, error: str = "", synced: bool = True):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": ep or f"ep-{aid}"}] if online else [],
+            "provision": {"provisioning": prov},
+            "deploy": {"deploying": False, "deployed": online, "phase": "done" if online else "idle"},
+            "keepalive": {"running": online, "manual_stopped": False},
+            "gateway_healthy": online,
+            "account": {"auth_status": "ok", "http_status": 200},
+            "error": error,
+            "synced": synced,
+        }
+
+    t0 = datetime(2026, 12, 29, 10, 0, 0).timestamp()
+    # Both a1 & a2 come online
+    sched.tick([_acct("a1", online=True), _acct("a2", online=True), _acct("a3"), _acct("a4")], now=t0)
+    assert dispatched == []
+    a1_birth = sched._instance_starts["a1"]["started_at"]
+
+    # Transient poll error on a1 -> must NOT fire drop recovery or wipe birth time!
+    sched.tick(
+        [_acct("a1", online=False, error="查询会话失败（检查代理或凭证）"), _acct("a2", online=True), _acct("a3"), _acct("a4")],
+        now=t0 + 120,
+    )
+    assert dispatched == []
+    assert "a1" in sched._known_online
+    assert sched._instance_starts["a1"]["started_at"] == a1_birth
+
+    # Unsynced boot frame on a2 -> also must NOT fire false drop!
+    sched.tick(
+        [_acct("a1", online=True), _acct("a2", online=False, synced=False), _acct("a3"), _acct("a4")],
+        now=t0 + 180,
+    )
+    assert dispatched == []
+    assert "a2" in sched._known_online
+
+    # Real drop (error == "", synced == True, sessions == []) -> DOES trigger drop recovery!
+    sched.tick(
+        [_acct("a1", online=True), _acct("a2", online=False, error="", synced=True), _acct("a3"), _acct("a4")],
+        now=t0 + 240,
+    )
+    assert len(dispatched) == 1 and dispatched[0][1] == "provision_start"
+    dispatched.clear()
+
+    # Sequential pre-warm log attribution: a1 hits 15.0h first, then a2 hits 15.0h -> 2nd log must name a2, not a1!
+    sched2_dispatched: list[tuple[str, str]] = []
+    sched2 = RollingScheduler(
+        data_root=tmp_path / "sched_attr",
+        action_runner=lambda aid, act: sched2_dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched2.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4"],
+            "target_concurrent": 2,
+            "max_runtime_hours": 18.0,
+            "preempt_lead_hours": 2.0,
+            "easy_window_enabled": False,
+            "auto_keepalive_enabled": False,
+        }
+    )
+    sched2._known_online = {"a1": "ep-a1", "a2": "ep-a2"}
+    sched2._instance_starts = {
+        "a1": {"endpoint": "ep-a1", "started_at": t0},
+        "a2": {"endpoint": "ep-a2", "started_at": t0 + 1800},
+    }
+    res1 = sched2.tick(
+        [_acct("a1", online=True), _acct("a2", online=True), _acct("a3"), _acct("a4")],
+        now=t0 + 16.1 * 3600,
+    )
+    assert len(res1) == 1 and "a1@example.com" in res1[0]["reason"]
+    picked1 = res1[0]["account_id"]
+
+    res2 = sched2.tick(
+        [
+            _acct("a1", online=True),
+            _acct("a2", online=True),
+            _acct("a3", prov=(picked1 == "a3")),
+            _acct("a4", prov=(picked1 == "a4")),
+        ],
+        now=t0 + 16.6 * 3600,
+    )
+    assert len(res2) == 1 and "a2@example.com" in res2[0]["reason"]
+
+
+
 
 
 

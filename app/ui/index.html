@@ -758,6 +758,25 @@
           <input type="number" id="rm-lead-hours" class="input input-sm" min="0.1" max="12" step="0.5" />
         </div>
       </div>
+
+      <div class="roll-easy-win-box">
+        <label class="roll-easy-win-head">
+          <input type="checkbox" id="rm-easy-win-enabled" />
+          <span class="roll-toggle-title">易抢时段提前换新</span>
+          <span class="roll-easy-win-sub">在易抢窗口内在线超阈值即直接抢占换新并重新计时</span>
+        </label>
+        <div class="field-row" style="margin-top:6px;">
+          <div class="field" style="flex:1.6;">
+            <label>每日易抢时段（本地时间，逗号分隔）</label>
+            <input type="text" id="rm-easy-windows" class="input input-sm" placeholder="05:00-09:00,17:00-20:00" />
+          </div>
+          <div class="field" style="flex:1;">
+            <label>触发换新时长（小时）</label>
+            <input type="number" id="rm-easy-win-hours" class="input input-sm" min="1" max="48" step="0.5" />
+          </div>
+        </div>
+      </div>
+
       <div class="roll-formula-hint" id="rm-formula-hint">当前规则：默认 12h 回收周期，运行满 10h 时自动提前启动下一账号抢占以保证无断档。</div>
 
       <div class="roll-pool-box">
@@ -773,7 +792,7 @@
       </div>
 
       <div class="roll-events-wrap">
-        <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;">最近滚动调度记录</div>
+        <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;">最近滚动调度记录（最新在最上方）</div>
         <pre class="log-box roll-events-box" id="rm-events-box">(暂无调度记录)</pre>
       </div>
 
