@@ -2579,6 +2579,7 @@
     const easyChk = document.getElementById("rm-easy-win-enabled");
     const easyWinInput = document.getElementById("rm-easy-windows");
     const easyHrsInput = document.getElementById("rm-easy-win-hours");
+    const parRaceOn = Boolean(document.getElementById("rm-parallel-race")?.checked ?? true);
     const easyOn = Boolean(easyChk?.checked);
     const easyWin = String(easyWinInput?.value || "").trim();
     const easyH = Number(easyHrsInput?.value || 10);
@@ -2589,9 +2590,10 @@
     const preAt = Math.max(0, eff - effLead).toFixed(1).replace(/\.0$/, "");
     const el = document.getElementById("rm-formula-hint");
     if (el) {
+      const raceTxt = parRaceOn ? "未达标时全池空闲账号并行抢占，达标自动停多余抢占；" : "按队列顺位逐个补位；";
       const baseTxt = maxH > 0
-        ? `当前规则：至少保持 ${tgt} 台在线；单账号满 ${preAt}h 开始预热下一账号，满 ${maxH}h 且替代实例就绪后自动回收轮换。`
-        : `当前规则：至少保持 ${tgt} 台在线；不限单账号时长（运行至默认 ${recH}h 回收），运行满 ${preAt}h 自动提前启动下一账号抢占。`;
+        ? `当前规则：至少保持 ${tgt} 台在线（${raceTxt}单账号满 ${preAt}h 开始预热，满 ${maxH}h 且替代实例就绪后自动回收轮换）。`
+        : `当前规则：至少保持 ${tgt} 台在线（${raceTxt}不限单账号时长、默认 ${recH}h 回收，运行满 ${preAt}h 自动提前抢占）。`;
       const winTxt = easyOn && easyWin
         ? ` 每日 ${easyWin} 易抢时段内若在线满 ${easyH}h，将直接提前抢占换新并重新计时。`
         : "";
@@ -2657,9 +2659,11 @@
     document.getElementById("rm-max-hours").value = String(rc.max_runtime_hours ?? 0);
     document.getElementById("rm-reclaim-hours").value = String(rc.default_reclaim_hours ?? 12);
     document.getElementById("rm-lead-hours").value = String(rc.preempt_lead_hours ?? 2);
+    const rmParRace = document.getElementById("rm-parallel-race");
     const rmEasyOn = document.getElementById("rm-easy-win-enabled");
     const rmEasyWin = document.getElementById("rm-easy-windows");
     const rmEasyH = document.getElementById("rm-easy-win-hours");
+    if (rmParRace) rmParRace.checked = rc.parallel_race_enabled !== false;
     if (rmEasyOn) rmEasyOn.checked = rc.easy_window_enabled !== false;
     if (rmEasyWin) rmEasyWin.value = String(rc.easy_windows ?? "05:00-09:00,17:00-20:00");
     if (rmEasyH) rmEasyH.value = String(rc.easy_window_min_hours ?? 10);
@@ -2689,6 +2693,7 @@
     document.getElementById(id)?.addEventListener("input", updateRollingFormulaHint);
   });
   document.getElementById("rm-easy-win-enabled")?.addEventListener("change", updateRollingFormulaHint);
+  document.getElementById("rm-parallel-race")?.addEventListener("change", updateRollingFormulaHint);
   document.getElementById("rm-acct-list")?.addEventListener("change", (e) => {
     const chk = e.target.closest("[data-rm-chk]");
     if (!chk) return;
@@ -2738,6 +2743,7 @@
       max_runtime_hours: Number(document.getElementById("rm-max-hours").value || 0),
       default_reclaim_hours: Number(document.getElementById("rm-reclaim-hours").value || 12),
       preempt_lead_hours: Number(document.getElementById("rm-lead-hours").value || 2),
+      parallel_race_enabled: Boolean(document.getElementById("rm-parallel-race")?.checked ?? true),
       easy_window_enabled: Boolean(document.getElementById("rm-easy-win-enabled")?.checked ?? true),
       easy_windows: String(document.getElementById("rm-easy-windows")?.value || "").trim(),
       easy_window_min_hours: Number(document.getElementById("rm-easy-win-hours")?.value || 10),

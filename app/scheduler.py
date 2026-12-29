@@ -64,6 +64,7 @@ DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
     "easy_window_enabled": True,    # 启用每日易抢窗口提前轮换
     "easy_windows": "05:00-09:00,17:00-20:00",  # 本地时间易抢时段（逗号分隔 HH:MM-HH:MM）
     "easy_window_min_hours": 10.0,  # 易抢时段内在线满 N 小时即提前抢占换新并重新计时
+    "parallel_race_enabled": True,  # 未达目标并发/需换新时全池空闲账号并行抢占，达标自动收口停抢
     "auto_keepalive_enabled": True,
     "auto_reprovision_on_drop": True,
     "auto_heal_anomalies": True,    # 异常巡检与自愈：在线未入池/部署失败空机自动重部署，多次失败止损停保活
@@ -190,6 +191,7 @@ def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
         parsed_win = parse_easy_windows(raw_win)
         out["easy_windows"] = format_easy_windows(parsed_win) if parsed_win else DEFAULT_ROLLING_CONFIG["easy_windows"]
     out["easy_window_min_hours"] = _clamp_float("easy_window_min_hours", 1.0, 48.0, 10.0)
+    out["parallel_race_enabled"] = bool(src.get("parallel_race_enabled", True))
     out["auto_keepalive_enabled"] = bool(src.get("auto_keepalive_enabled", True))
     out["auto_reprovision_on_drop"] = bool(src.get("auto_reprovision_on_drop", True))
     out["auto_heal_anomalies"] = bool(src.get("auto_heal_anomalies", True))
@@ -290,7 +292,9 @@ class RollingScheduler:
                 "easy_window_enabled",
                 "easy_windows",
                 "easy_window_min_hours",
+                "parallel_race_enabled",
             )
+            race_note = "，全池并行竞速" if cleaned.get("parallel_race_enabled", True) else "，按序单路补位"
             win_note = (
                 f"，易抢窗口 {cleaned['easy_windows']} 满 {cleaned['easy_window_min_hours']:g}h 换新"
                 if cleaned.get("easy_window_enabled") and cleaned.get("easy_windows")
@@ -299,7 +303,7 @@ class RollingScheduler:
             if cleaned["enabled"] != prev_enabled:
                 self._log_event(
                     "toggle",
-                    f"滚动抢占已{'开启' if cleaned['enabled'] else '关闭'}（目标并发 {cleaned['target_concurrent']} 台，队列 {len(cleaned['account_ids'])} 个账号{win_note if cleaned['enabled'] else ''}）",
+                    f"滚动抢占已{'开启' if cleaned['enabled'] else '关闭'}（目标并发 {cleaned['target_concurrent']} 台，队列 {len(cleaned['account_ids'])} 个账号{(race_note + win_note) if cleaned['enabled'] else ''}）",
                 )
             elif any(cleaned.get(k) != prev_cfg.get(k) for k in watch_keys):
                 lim_note = (
@@ -309,7 +313,7 @@ class RollingScheduler:
                 )
                 self._log_event(
                     "config",
-                    f"滚动策略已更新：目标并发 {cleaned['target_concurrent']} 台，队列 {len(cleaned['account_ids'])} 个账号，{lim_note}，提前 {cleaned['preempt_lead_hours']:g}h 预热{win_note}",
+                    f"滚动策略已更新：目标并发 {cleaned['target_concurrent']} 台，队列 {len(cleaned['account_ids'])} 个账号，{lim_note}，提前 {cleaned['preempt_lead_hours']:g}h 预热{race_note}{win_note}",
                 )
             self._save_config()
             self._save_state()
@@ -477,6 +481,7 @@ class RollingScheduler:
         ts: float,
         gateway_enabled: Optional[bool],
         gateway_reachable: bool,
+        assume_provisioning: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Read-only anomaly classification for a single account (shared by get_snapshot & tick)."""
         aid = acct["id"]
@@ -488,7 +493,7 @@ class RollingScheduler:
         pv_info = acct.get("provision") or {}
         dep_info = acct.get("deploy") or {}
         ka_info = acct.get("keepalive") or {}
-        is_prov = bool(pv_info.get("provisioning"))
+        is_prov = bool(pv_info.get("provisioning")) or bool(assume_provisioning)
         is_dep = self._is_actively_deploying(acct)
         dep_phase = self._extract_deploy_phase(acct)
         dep_err = str(dep_info.get("error") or "").strip()
@@ -634,7 +639,7 @@ class RollingScheduler:
                 }
 
         # 3. No active session yet keepalive loop is still running idle
-        if not has_sess and not is_dep and bool(ka_info.get("running")):
+        if not has_sess and not is_dep and bool(ka_info.get("running")) and not self._has_transient_poll_error(acct):
             off_since = self._offline_ka_since.get(aid)
             off_s = max(0, int(ts - off_since)) if off_since else 0
             if is_prov or off_s >= OFFLINE_KA_DEBOUNCE_S:
@@ -886,6 +891,9 @@ class RollingScheduler:
                         if dep_phase == "done":
                             self._heal_attempts.pop(aid, None)
                 else:
+                    if not has_sess and self._has_transient_poll_error(a):
+                        # Preserve anomaly timers across transient list_sessions/proxy errors
+                        continue
                     self._unpooled_since.pop(aid, None)
                     if not has_sess:
                         self._heal_attempts.pop(aid, None)
@@ -1039,7 +1047,7 @@ class RollingScheduler:
                     if can_retire_safely or solo_self_rotate:
                         if self._can_fire(aid, "stop_instance", ts, cooldown_s=120.0):
                             em = acct_map[aid].get("email") or aid
-                            self._retired_until[aid] = ts + 600.0
+                            self._retired_until[aid] = ts + 180.0
                             self._intentional_stops[aid] = ts + 300.0
                             self._known_online.pop(aid, None)
                             self._instance_starts.pop(aid, None)
@@ -1073,54 +1081,65 @@ class RollingScheduler:
                 # not to refill accounts that dropped unexpectedly.
                 pool_drops = [d for d in dropped_ids if d in pool_set]
                 allow_fill = cfg["auto_reprovision_on_drop"] or (len(preempt_due_list) > 0) or (len(pool_drops) == 0)
-                if allow_fill:
+                secured_cnt = len(non_expiring_online) + len(deploying_pool)
+                if allow_fill and idle_pool:
                     preempt_due_list.sort(key=lambda x: x[0], reverse=True)
-                    needed = max(0, target - (len(non_expiring_online) + len(in_flight_pool)))
-                    if needed > 0 and idle_pool:
-                        n_pool = len(pool_ids)
-                        start_idx = self._cursor % n_pool if n_pool else 0
-                        ordered_pool = pool_ids[start_idx:] + pool_ids[:start_idx]
-                        # Prefer standby accounts that weren't just retired
-                        fresh_idle = [x for x in ordered_pool if x in idle_pool and x not in self._retired_until]
-                        cooled_idle = [x for x in ordered_pool if x in idle_pool and x in self._retired_until]
-                        candidates = fresh_idle + cooled_idle
+                    parallel_mode = bool(cfg.get("parallel_race_enabled", True))
+                    n_pool = len(pool_ids)
+                    start_idx = self._cursor % n_pool if n_pool else 0
+                    ordered_pool = pool_ids[start_idx:] + pool_ids[:start_idx]
+                    # Prefer standby accounts that weren't just retired
+                    fresh_idle = [x for x in ordered_pool if x in idle_pool and x not in self._retired_until]
+                    cooled_idle = [x for x in ordered_pool if x in idle_pool and x in self._retired_until]
 
-                        picked_cnt = 0
-                        for cand in candidates:
-                            if picked_cnt >= needed:
-                                break
-                            if not self._can_fire(cand, "provision_start", ts, cooldown_s=60.0):
-                                continue
-                            em = acct_map[cand].get("email") or cand
-                            if preempt_due_list:
-                                due_idx = min(len(preempt_due_list) - 1, len(in_flight_pool) + picked_cnt)
-                                due_age, due_id, due_kind = preempt_due_list[due_idx]
-                                old_em = acct_map[due_id].get("email") or due_id
-                                if due_kind == "window":
-                                    msg = (
-                                        f"易抢窗口提前抢占 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h "
-                                        f"(满 {easy_min_h:g}h)，启动 {em} 抢占换新并重新计时"
-                                    )
-                                else:
-                                    msg = (
-                                        f"滚动预热: {old_em} 已运行 {due_age / 3600.0:.1f}h "
-                                        f"(距 {eff_limit_h:g}h 上限不足 {eff_lead_h:.1f}h)，提前启动下一账号 {em} 抢占"
-                                    )
-                            elif pool_drops:
-                                msg = f"滚动断线补位: 当前在线 {len(online_pool)}/{target} 台，自动启动 {em} 接替抢占"
+                    if parallel_mode:
+                        # Full-pool parallel racing: whenever secured capacity < target, launch ALL
+                        # eligible idle accounts in the rolling pool simultaneously; step 3c stops
+                        # surplus pollers the instant secured capacity reaches target.
+                        unfilled = max(0, target - secured_cnt)
+                        candidates = fresh_idle if (fresh_idle or in_flight_pool) else cooled_idle
+                        pick_limit = len(candidates) if unfilled > 0 else 0
+                    else:
+                        candidates = fresh_idle + cooled_idle
+                        pick_limit = max(0, target - (len(non_expiring_online) + len(in_flight_pool)))
+
+                    picked_cnt = 0
+                    for cand in candidates:
+                        if picked_cnt >= pick_limit:
+                            break
+                        if not self._can_fire(cand, "provision_start", ts, cooldown_s=60.0):
+                            continue
+                        em = acct_map[cand].get("email") or cand
+                        if preempt_due_list:
+                            due_idx = min(len(preempt_due_list) - 1, len(in_flight_pool) + picked_cnt)
+                            due_age, due_id, due_kind = preempt_due_list[due_idx]
+                            old_em = acct_map[due_id].get("email") or due_id
+                            if due_kind == "window":
+                                msg = (
+                                    f"易抢窗口提前抢占 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h "
+                                    f"(满 {easy_min_h:g}h)，启动 {em} 抢占换新并重新计时"
+                                )
                             else:
-                                msg = f"滚动补位: 当前在线 {len(non_expiring_online)}/{target} 台，自动启动 {em} 抢占"
-                            actions_to_run.append((cand, "provision_start", msg))
-                            self._cursor = (pool_ids.index(cand) + 1) % n_pool
-                            state_dirty = True
-                            picked_cnt += 1
+                                msg = (
+                                    f"滚动预热: {old_em} 已运行 {due_age / 3600.0:.1f}h "
+                                    f"(距 {eff_limit_h:g}h 上限不足 {eff_lead_h:.1f}h)，提前启动下一账号 {em} 抢占"
+                                )
+                        elif pool_drops:
+                            mode_tag = "全池并行" if parallel_mode else "接替"
+                            msg = f"滚动断线补位: 当前稳定在线 {len(non_expiring_online)}/{target} 台，自动启动 {em} {mode_tag}抢占"
+                        else:
+                            mode_tag = "全池并行抢占（达标自动收口）" if parallel_mode else "抢占"
+                            msg = f"滚动补位: 当前稳定在线 {len(non_expiring_online)}/{target} 台，自动启动 {em} {mode_tag}"
+                        actions_to_run.append((cand, "provision_start", msg))
+                        self._cursor = (pool_ids.index(cand) + 1) % n_pool
+                        state_dirty = True
+                        picked_cnt += 1
 
                 # 3c. Surplus Provisioner Auto-Trim:
                 # Once secured capacity (non-expiring online + already-allocated deploying) reaches
                 # `target_concurrent`, automatically stop any extra in-pool polling provisioners so
                 # parallel racing never overshoots the concurrency cap and burns extra CU.
                 # (While below target or in a pre-warm window, parallel racers are left untouched!)
-                secured_cnt = len(non_expiring_online) + len(deploying_pool)
                 if secured_cnt >= target and provisioning_only_pool:
                     dep_note = f" + {len(deploying_pool)} 台部署中" if deploying_pool else ""
                     for aid in provisioning_only_pool:
@@ -1156,19 +1175,27 @@ class RollingScheduler:
             # 5. Continuous Anomaly Detection & Auto-Healing
             if cfg.get("auto_heal_anomalies", True):
                 queued_aids = {aid for aid, _act, _msg in actions_to_run}
+                queued_prov_aids = {aid for aid, act, _msg in actions_to_run if act == "provision_start"}
+                queued_non_prov_aids = {aid for aid, act, _msg in actions_to_run if act != "provision_start"}
                 for a in accounts_list:
                     aid = a["id"]
-                    if not a.get("enabled", True) or aid in queued_aids:
+                    if not a.get("enabled", True):
                         continue
                     anom = self._evaluate_account_anomaly(
                         a,
                         ts=ts,
                         gateway_enabled=gateway_enabled,
                         gateway_reachable=gateway_reachable,
+                        assume_provisioning=(aid in queued_prov_aids),
                     )
                     if not anom:
                         continue
                     code = anom["code"]
+                    if code == "idle_keepalive_offline":
+                        if aid in queued_non_prov_aids:
+                            continue
+                    elif aid in queued_aids:
+                        continue
                     em = anom["email"]
                     ep = anom.get("endpoint") or ""
                     ka_running = bool((a.get("keepalive") or {}).get("running"))
@@ -1235,16 +1262,22 @@ class RollingScheduler:
                                 )
                             )
                     elif code == "idle_keepalive_offline":
-                        # Only auto-clean keepalive when actively provisioning (100% confirmed no active GPU);
-                        # non-provisioning offline keepalive is surfaced as a UI warning without risking false kills on proxy glitches.
-                        if bool((a.get("provision") or {}).get("provisioning")) and self._can_fire(aid, "keepalive_cleanup", ts, cooldown_s=90.0):
-                            actions_to_run.append(
-                                (
-                                    aid,
-                                    "keepalive_cleanup",
-                                    f"异常清理: {em} 正在抢占且无在线实例，已自动停止空转保活进程",
-                                )
+                        # Auto-clean idle keepalive when actively provisioning OR confirmed 0-session
+                        # (clean poll with error=="") for >= OFFLINE_KA_DEBOUNCE_S (120s).
+                        is_prov_now = bool((a.get("provision") or {}).get("provisioning")) or any(
+                            q_aid == aid and q_act == "provision_start" for q_aid, q_act, _ in actions_to_run
+                        )
+                        confirmed_off_s = int(anom.get("since_s") or 0)
+                        if (
+                            (is_prov_now or (confirmed_off_s >= OFFLINE_KA_DEBOUNCE_S and not self._has_transient_poll_error(a)))
+                            and self._can_fire(aid, "keepalive_cleanup", ts, cooldown_s=90.0)
+                        ):
+                            clean_reason = (
+                                f"异常清理: {em} 正在抢占且无在线实例，已自动停止空转保活进程"
+                                if is_prov_now
+                                else f"异常清理: {em} 已确认无在线实例超过 {max(1, confirmed_off_s // 60)} 分钟，已自动停止空转保活进程"
                             )
+                            actions_to_run.append((aid, "keepalive_cleanup", clean_reason))
 
             if state_dirty:
                 self._save_state()

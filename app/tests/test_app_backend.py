@@ -695,7 +695,7 @@ def test_rolling_scheduler_prewarm_handover_keepalive_and_drops(tmp_path: Path):
             "keepalive": {"running": ka_running, "manual_stopped": ka_stop},
         }
 
-    # 1. Unlimited runtime (0h), default 12h reclaim, 2h lead -> pre-warm at 10h
+    # 1. Unlimited runtime (0h), default 12h reclaim, 2h lead -> pre-warm at 10h (serial rotation mode)
     sched.update_config({
         "enabled": True,
         "account_ids": ["a1", "a2", "a3"],
@@ -703,6 +703,7 @@ def test_rolling_scheduler_prewarm_handover_keepalive_and_drops(tmp_path: Path):
         "max_runtime_hours": 0.0,
         "default_reclaim_hours": 12.0,
         "preempt_lead_hours": 2.0,
+        "parallel_race_enabled": False,
         "auto_keepalive_enabled": True,
         "auto_reprovision_on_drop": True,
     })
@@ -3129,8 +3130,9 @@ def test_rolling_scheduler_auto_trims_surplus_provisioners_when_target_reached(t
     assert dispatched == [("a3", "provision_stop")]
     dispatched.clear()
 
-    # 4. Advance 16.5h so a1 & a2 enter pre-warm window (18h - 2h = 16h):
-    # a2 refreshed recently, a1 is at 16.5h -> non_expiring=1 < target=2 -> a3 replacement MUST NOT be trimmed!
+    # 4. Advance 16.5h so a1 enters pre-warm window (18h - 2h = 16h):
+    # a2 refreshed recently, a1 is at 16.5h -> secured=1 < target=2 -> a3 replacement MUST NOT be trimmed,
+    # and under default parallel_race_enabled=True idle a4 also joins the race!
     sched._instance_starts["a2"]["started_at"] = t0 + 16.0 * 3600
     sched.tick(
         [
@@ -3141,7 +3143,8 @@ def test_rolling_scheduler_auto_trims_surplus_provisioners_when_target_reached(t
         ],
         now=t0 + 16.5 * 3600,
     )
-    assert dispatched == []
+    assert ("a3", "provision_stop") not in dispatched
+    assert dispatched == [("a4", "provision_start")]
 
 
 def test_rolling_scheduler_easy_window_rotation_and_timer_reset(tmp_path: Path):
@@ -3186,6 +3189,7 @@ def test_rolling_scheduler_easy_window_rotation_and_timer_reset(tmp_path: Path):
             "easy_window_enabled": True,
             "easy_windows": "05:00-09:00,17:00-20:00",
             "easy_window_min_hours": 10.0,
+            "parallel_race_enabled": False,
             "auto_keepalive_enabled": False,
             "auto_reprovision_on_drop": True,
             "auto_heal_anomalies": False,
@@ -3306,6 +3310,7 @@ def test_rolling_scheduler_easy_window_rotation_and_timer_reset(tmp_path: Path):
             "easy_window_enabled": True,
             "easy_windows": "05:00-09:00,17:00-20:00",
             "easy_window_min_hours": 10.0,
+            "parallel_race_enabled": False,
             "auto_keepalive_enabled": False,
         }
     )
@@ -3337,6 +3342,7 @@ def test_rolling_scheduler_transient_poll_error_no_false_drop_and_config_event(t
             "max_runtime_hours": 18.0,
             "preempt_lead_hours": 2.0,
             "easy_window_enabled": False,
+            "parallel_race_enabled": False,
             "auto_keepalive_enabled": False,
             "auto_reprovision_on_drop": True,
             "auto_heal_anomalies": False,
@@ -3406,6 +3412,7 @@ def test_rolling_scheduler_transient_poll_error_no_false_drop_and_config_event(t
             "max_runtime_hours": 18.0,
             "preempt_lead_hours": 2.0,
             "easy_window_enabled": False,
+            "parallel_race_enabled": False,
             "auto_keepalive_enabled": False,
         }
     )
@@ -3431,6 +3438,132 @@ def test_rolling_scheduler_transient_poll_error_no_false_drop_and_config_event(t
         now=t0 + 16.6 * 3600,
     )
     assert len(res2) == 1 and "a2@example.com" in res2[0]["reason"]
+
+
+def test_rolling_scheduler_parallel_race_and_idle_keepalive_autoclean(tmp_path: Path):
+    """Verify v1.3.11 fixes:
+    1. Default `parallel_race_enabled=True`: whenever secured capacity < target, ALL eligible idle
+       accounts in the rolling pool start racing in parallel (never leaving idle accounts unused),
+       and auto-trim immediately stops surplus pollers once secured capacity reaches target.
+    2. `idle_keepalive_offline` auto-cleans confirmed-offline idle keepalive EVEN when `provisioning=False`
+       (after 120s debounce) AND immediately when provisioning, while ignoring transient poll errors.
+    """
+    from datetime import datetime
+    from app.scheduler import RollingScheduler
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched_par",
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4", "a5"],
+            "target_concurrent": 2,
+            "max_runtime_hours": 18.0,
+            "default_reclaim_hours": 24.0,
+            "preempt_lead_hours": 2.0,
+            "easy_window_enabled": False,
+            "auto_keepalive_enabled": False,
+            "auto_reprovision_on_drop": True,
+            "auto_heal_anomalies": True,
+        }
+    )
+    assert sched.get_config()["parallel_race_enabled"] is True
+
+    def _acct(
+        aid: str,
+        *,
+        online: bool = False,
+        prov: bool = False,
+        dep: bool = False,
+        ka: bool = False,
+        error: str = "",
+    ):
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": f"ep-{aid}"}] if online else [],
+            "provision": {"provisioning": prov},
+            "deploy": {"deploying": dep, "deployed": online and not dep, "phase": "deploying" if dep else ("done" if online else "idle")},
+            "keepalive": {"running": ka, "manual_stopped": False},
+            "gateway_healthy": online and not dep,
+            "account": {"auth_status": "ok", "http_status": 200},
+            "error": error,
+            "synced": True,
+        }
+
+    t0 = datetime(2026, 12, 29, 14, 0, 0).timestamp()
+    # Exact live scenario: a3 is online (23.5h expiring), a1 & a5 already provisioning,
+    # a2 is idle, and a4 is idle WITH a leftover keepalive running!
+    sched._known_online = {"a3": "ep-a3"}
+    sched._instance_starts = {"a3": {"endpoint": "ep-a3", "started_at": t0 - 23.5 * 3600}}
+    sched.tick(
+        [
+            _acct("a1", prov=True),
+            _acct("a2"),
+            _acct("a3", online=True, ka=True),
+            _acct("a4", ka=True),
+            _acct("a5", prov=True),
+        ],
+        now=t0,
+    )
+    # BOTH a2 & a4 start racing in parallel AND a4's idle keepalive is cleaned immediately!
+    assert ("a2", "provision_start") in dispatched
+    assert ("a4", "provision_start") in dispatched
+    assert ("a4", "keepalive_cleanup") in dispatched
+    dispatched.clear()
+
+    # a2 grabs a G4 and starts deploying -> secured=1 < 2 -> a1, a4, a5 keep racing!
+    sched.tick(
+        [
+            _acct("a1", prov=True),
+            _acct("a2", online=True, dep=True),
+            _acct("a3", online=True, ka=True),
+            _acct("a4", prov=True),
+            _acct("a5", prov=True),
+        ],
+        now=t0 + 180,
+    )
+    assert dispatched == []
+
+    # a2 finishes deploying & a1 grabs G4 (deploying) -> secured=2 >= target -> immediately stop a4 & a5!
+    sched.tick(
+        [
+            _acct("a1", online=True, dep=True),
+            _acct("a2", online=True, dep=False, ka=True),
+            _acct("a3", online=True, ka=True),
+            _acct("a4", prov=True),
+            _acct("a5", prov=True),
+        ],
+        now=t0 + 360,
+    )
+    assert dispatched == [("a4", "provision_stop"), ("a5", "provision_stop")]
+    dispatched.clear()
+
+    # 2. Idle (non-provisioning) offline keepalive auto-cleanup after 120s confirmed-offline debounce
+    idle_dispatched: list[tuple[str, str]] = []
+    sched_idle = RollingScheduler(
+        data_root=tmp_path / "sched_idle_ka",
+        action_runner=lambda aid, act: idle_dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched_idle.update_config({"enabled": False, "auto_heal_anomalies": True, "auto_keepalive_enabled": False})
+
+    # Transient poll error must NOT start offline-keepalive timer or kill keepalive
+    sched_idle.tick([_acct("b1", online=False, ka=True, error="查询会话失败")], now=t0)
+    sched_idle.tick([_acct("b1", online=False, ka=True, error="查询会话失败")], now=t0 + 200)
+    assert idle_dispatched == []
+
+    # Clean confirmed-offline polls: starts timer at t0+300, NOT killed at +360 (<120s), AUTO-CLEANED at +425 (>=120s)!
+    sched_idle.tick([_acct("b1", online=False, ka=True, error="")], now=t0 + 300)
+    assert idle_dispatched == []
+    sched_idle.tick([_acct("b1", online=False, ka=True, error="")], now=t0 + 360)
+    assert idle_dispatched == []
+    sched_idle.tick([_acct("b1", online=False, ka=True, error="")], now=t0 + 425)
+    assert idle_dispatched == [("b1", "keepalive_cleanup")]
+
 
 
 
