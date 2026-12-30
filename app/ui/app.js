@@ -2504,6 +2504,69 @@
   // ---------- Rolling Provisioning Quick Switches & Modal ----------
 
   let rollingModalOrder = [];
+  let rollingEasyWinPrevTz = "UTC+8";
+
+  function formatUtcOffsetLabel(offsetMin) {
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const a = Math.abs(Math.round(offsetMin));
+    const h = Math.floor(a / 60);
+    const m = a % 60;
+    return m === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(m).padStart(2, "0")}`;
+  }
+
+  function getTzOffsetMinutes(tzSpec) {
+    const raw = String(tzSpec || "UTC+8").trim();
+    if (raw.toLowerCase() === "local") {
+      // JS getTimezoneOffset() returns UTC - local (opposite sign!)
+      return -new Date().getTimezoneOffset();
+    }
+    const m = /^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$/i.exec(raw);
+    if (m) {
+      const sign = m[1] === "+" ? 1 : -1;
+      const h = Number(m[2]);
+      const mins = Number(m[3] || 0);
+      return sign * (h * 60 + mins);
+    }
+    return 480; // Default UTC+8 Beijing
+  }
+
+  function shiftEasyWindowsSpec(spec, fromTz, toTz) {
+    const raw = String(spec || "").trim();
+    if (!raw) return raw;
+    const delta = getTzOffsetMinutes(toTz) - getTzOffsetMinutes(fromTz);
+    const tokens = raw.split(/[,;，；]+/).map((s) => s.trim()).filter(Boolean);
+    const rangeRe = /^(\d{1,2})(?::(\d{2}))?\s*[-~～]\s*(\d{1,2})(?::(\d{2}))?$/;
+    const out = [];
+    for (const tok of tokens) {
+      const m = rangeRe.exec(tok);
+      if (!m) {
+        out.push(tok);
+        continue;
+      }
+      const sh = Number(m[1]), sm = Number(m[2] || 0);
+      const eh = Number(m[3]), em = Number(m[4] || 0);
+      if (sh > 23 || sm > 59 || eh > 24 || em > 59 || (eh === 24 && em !== 0)) {
+        out.push(tok);
+        continue;
+      }
+      const sMin = sh * 60 + sm;
+      const eMin = eh * 60 + em;
+      if (sMin === eMin) continue;
+      const ns = ((sMin + delta) % 1440 + 1440) % 1440;
+      let ne = ((eMin + delta) % 1440 + 1440) % 1440;
+      if (ne === 0 && ns > 0) ne = 1440;
+      const fmt = (mins) => `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+      out.push(`${fmt(ns)}-${fmt(ne)}`);
+    }
+    return out.length ? out.join(",") : raw;
+  }
+
+  function describeEasyTz(tzSpec) {
+    if (String(tzSpec || "").toLowerCase() === "local") {
+      return `本机时区 (${formatUtcOffsetLabel(getTzOffsetMinutes("local"))})`;
+    }
+    return tzSpec === "UTC+8" ? "北京时间 UTC+8" : String(tzSpec || "UTC+8");
+  }
 
   async function saveRollingPartial(partial) {
     if (isPoolBatchLocked(state.lastSnapshot)) {
@@ -2577,14 +2640,17 @@
     const leadH = Number(document.getElementById("rm-lead-hours")?.value || 2);
     const tgt = Number(document.getElementById("rm-target")?.value || 1);
     const easyChk = document.getElementById("rm-easy-win-enabled");
+    const easyTzSel = document.getElementById("rm-easy-win-tz");
     const easyWinInput = document.getElementById("rm-easy-windows");
     const easyCntInput = document.getElementById("rm-easy-win-count");
     const easyHrsInput = document.getElementById("rm-easy-win-hours");
     const parRaceOn = Boolean(document.getElementById("rm-parallel-race")?.checked ?? true);
     const easyOn = Boolean(easyChk?.checked);
+    const easyTz = String(easyTzSel?.value || "UTC+8");
     const easyWin = String(easyWinInput?.value || "").trim();
     const easyCnt = Math.max(0, Number(easyCntInput?.value || 0));
     const easyH = Math.max(0, Number(easyHrsInput?.value || 0));
+    if (easyTzSel) easyTzSel.disabled = !easyOn;
     if (easyWinInput) easyWinInput.disabled = !easyOn;
     if (easyCntInput) easyCntInput.disabled = !easyOn;
     if (easyHrsInput) easyHrsInput.disabled = !easyOn;
@@ -2599,8 +2665,13 @@
         : `当前规则：至少保持 ${tgt} 台在线（${raceTxt}不限单账号时长、默认 ${recH}h 回收，运行满 ${preAt}h 自动提前抢占）。`;
       const effWinCnt = easyCnt > 0 ? Math.min(tgt, easyCnt) : tgt;
       const winAgeTxt = easyH > 0 ? `在线满 ${easyH}h ` : "强制";
+      let bjEquiv = "";
+      if (easyOn && easyWin && getTzOffsetMinutes(easyTz) !== 480) {
+        const bjWin = shiftEasyWindowsSpec(easyWin, easyTz, "UTC+8");
+        bjEquiv = `，对应北京时间 ${bjWin}`;
+      }
       const winTxt = easyOn && easyWin
-        ? ` 每日 ${easyWin} 易抢时段内${winAgeTxt}换新 ${effWinCnt} 台（新机部署入池后自动释放旧机并重新计时）。`
+        ? ` 每日 ${easyWin}（${describeEasyTz(easyTz)}${bjEquiv}）易抢时段内${winAgeTxt}换新 ${effWinCnt} 台（新机部署入池后自动释放旧机并重新计时）。`
         : "";
       el.textContent = baseTxt + winTxt;
     }
@@ -2666,9 +2737,25 @@
     document.getElementById("rm-lead-hours").value = String(rc.preempt_lead_hours ?? 2);
     const rmParRace = document.getElementById("rm-parallel-race");
     const rmEasyOn = document.getElementById("rm-easy-win-enabled");
+    const rmEasyTz = document.getElementById("rm-easy-win-tz");
+    const rmEasyTzLocal = document.getElementById("rm-easy-tz-local");
     const rmEasyWin = document.getElementById("rm-easy-windows");
     const rmEasyCnt = document.getElementById("rm-easy-win-count");
     const rmEasyH = document.getElementById("rm-easy-win-hours");
+    if (rmEasyTzLocal) {
+      rmEasyTzLocal.textContent = `本机系统时区 (${formatUtcOffsetLabel(getTzOffsetMinutes("local"))})`;
+    }
+    const curTz = String(rc.easy_window_timezone || "UTC+8");
+    if (rmEasyTz) {
+      if (![...rmEasyTz.options].some((o) => o.value === curTz)) {
+        const opt = document.createElement("option");
+        opt.value = curTz;
+        opt.textContent = curTz;
+        rmEasyTz.appendChild(opt);
+      }
+      rmEasyTz.value = curTz;
+    }
+    rollingEasyWinPrevTz = curTz;
     if (rmParRace) rmParRace.checked = rc.parallel_race_enabled !== false;
     if (rmEasyOn) rmEasyOn.checked = rc.easy_window_enabled !== false;
     if (rmEasyWin) rmEasyWin.value = String(rc.easy_windows ?? "07:00-09:00,17:00-19:00");
@@ -2701,6 +2788,15 @@
   });
   document.getElementById("rm-easy-win-enabled")?.addEventListener("change", updateRollingFormulaHint);
   document.getElementById("rm-parallel-race")?.addEventListener("change", updateRollingFormulaHint);
+  document.getElementById("rm-easy-win-tz")?.addEventListener("change", (e) => {
+    const newTz = String(e.target.value || "UTC+8");
+    const winInput = document.getElementById("rm-easy-windows");
+    if (winInput && winInput.value.trim()) {
+      winInput.value = shiftEasyWindowsSpec(winInput.value, rollingEasyWinPrevTz, newTz);
+    }
+    rollingEasyWinPrevTz = newTz;
+    updateRollingFormulaHint();
+  });
   document.getElementById("rm-acct-list")?.addEventListener("change", (e) => {
     const chk = e.target.closest("[data-rm-chk]");
     if (!chk) return;
@@ -2752,6 +2848,7 @@
       preempt_lead_hours: Number(document.getElementById("rm-lead-hours").value || 2),
       parallel_race_enabled: Boolean(document.getElementById("rm-parallel-race")?.checked ?? true),
       easy_window_enabled: Boolean(document.getElementById("rm-easy-win-enabled")?.checked ?? true),
+      easy_window_timezone: String(document.getElementById("rm-easy-win-tz")?.value || "UTC+8"),
       easy_windows: String(document.getElementById("rm-easy-windows")?.value || "").trim(),
       easy_window_target_count: Number(document.getElementById("rm-easy-win-count")?.value || 0),
       easy_window_min_hours: Number(document.getElementById("rm-easy-win-hours")?.value || 0),

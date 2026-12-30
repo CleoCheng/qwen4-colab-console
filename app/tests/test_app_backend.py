@@ -3160,11 +3160,13 @@ def test_rolling_scheduler_easy_window_rotation_and_timer_reset(tmp_path: Path):
     7. If window ends without winning, surplus window grabber is auto-trimmed and stale markers cleared.
     8. Morning window (05:00-09:00) and solo self-rotate reset timer cleanly.
     """
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
     from app.scheduler import RollingScheduler, match_easy_window, parse_easy_windows
 
+    bj_tz = timezone(timedelta(hours=8))
+
     def _local_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
-        return datetime(year, month, day, hour, minute, 0).timestamp()
+        return datetime(year, month, day, hour, minute, 0, tzinfo=bj_tz).timestamp()
 
     # 1. Window parsing & matching
     assert parse_easy_windows("5-9，17:00-20:00") == [(300, 540), (1020, 1200)]
@@ -3577,19 +3579,23 @@ def test_rolling_scheduler_force_window_rotate_target_count_and_deploy_ready_gat
        `gateway_healthy=False` in gateway mode — ONLY once the replacement is truly deployed & healthy!
     4. Configurable `easy_window_target_count=1` rotates only the oldest 1 node when target_concurrent=2.
     """
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
     from app.scheduler import DEFAULT_ROLLING_CONFIG, RollingScheduler, sanitize_rolling_config
 
+    assert DEFAULT_ROLLING_CONFIG["easy_window_timezone"] == "UTC+8"
     assert DEFAULT_ROLLING_CONFIG["easy_windows"] == "07:00-09:00,17:00-19:00"
     assert DEFAULT_ROLLING_CONFIG["easy_window_target_count"] == 0
     assert DEFAULT_ROLLING_CONFIG["easy_window_min_hours"] == 0.0
     san = sanitize_rolling_config({})
+    assert san["easy_window_timezone"] == "UTC+8"
     assert san["easy_windows"] == "07:00-09:00,17:00-19:00"
     assert san["easy_window_target_count"] == 0
     assert san["easy_window_min_hours"] == 0.0
 
+    bj_tz = timezone(timedelta(hours=8))
+
     def _ts(day: int, h: int, m: int = 0) -> float:
-        return datetime(2026, 12, day, h, m, 0).timestamp()
+        return datetime(2026, 12, day, h, m, 0, tzinfo=bj_tz).timestamp()
 
     def _acct(
         aid: str,
@@ -3829,6 +3835,78 @@ def test_rolling_scheduler_force_window_rotate_target_count_and_deploy_ready_gat
         gateway_reachable=True,
     )
     assert dispatched2 == []
+
+
+def test_easy_window_timezone_conversion_and_cross_tz_matching(tmp_path: Path):
+    """Verify v1.3.13 timezone support:
+    1. Pure-stdlib timezone parsing/normalization (UTC+8 default, IANA aliases, fractional offsets, local).
+    2. Lossless time-range shifting across timezones (including overnight wrap and midnight 24:00).
+    3. Identical physical UTC instant matches equivalent windows across UTC+8, UTC+0, and UTC-5 with
+       the exact same `win_start_ts`.
+    4. `update_config` auto-shifts windows when only timezone changes, and never double-shifts when UI
+       submits both new timezone and already-shifted windows.
+    """
+    from datetime import datetime, timezone
+    from app.scheduler import (
+        RollingScheduler,
+        match_easy_window_info,
+        normalize_easy_window_timezone,
+        shift_easy_windows,
+    )
+
+    assert normalize_easy_window_timezone("Asia/Shanghai") == "UTC+8"
+    assert normalize_easy_window_timezone("America/New_York") == "UTC-5"
+    assert normalize_easy_window_timezone("Asia/Kolkata") == "UTC+5:30"
+    assert normalize_easy_window_timezone("UTC") == "UTC+0"
+    assert normalize_easy_window_timezone("local") == "local"
+    assert normalize_easy_window_timezone("invalid-tz") == "UTC+8"
+
+    # Lossless round-trip shifting across timezones (including overnight wrap & midnight 24:00 & half-hour TZ)
+    bj_def = "07:00-09:00,17:00-19:00"
+    as_utc = shift_easy_windows(bj_def, "UTC+8", "UTC+0")
+    assert as_utc == "23:00-01:00,09:00-11:00"
+    assert shift_easy_windows(as_utc, "UTC+0", "UTC+8") == bj_def
+
+    as_ny = shift_easy_windows(bj_def, "UTC+8", "UTC-5")
+    assert as_ny == "18:00-20:00,04:00-06:00"
+    assert shift_easy_windows(as_ny, "UTC-5", "UTC+8") == bj_def
+
+    as_ind = shift_easy_windows("07:00-09:00", "UTC+8", "UTC+5:30")
+    assert as_ind == "04:30-06:30"
+    assert shift_easy_windows(as_ind, "UTC+5:30", "UTC+8") == "07:00-09:00"
+
+    as_mid = shift_easy_windows("05:00-09:00,17:00-20:00", "UTC+8", "UTC-1")
+    assert as_mid == "20:00-24:00,08:00-11:00"
+    assert shift_easy_windows(as_mid, "UTC-1", "UTC+8") == "05:00-09:00,17:00-20:00"
+
+    # Same UTC instant: 2026-12-29T23:30:00Z == 2026-12-30 07:30 UTC+8 == 2026-12-29 18:30 UTC-5
+    utc_instant = datetime(2026, 12, 29, 23, 30, 0, tzinfo=timezone.utc).timestamp()
+    expected_start = datetime(2026, 12, 29, 23, 0, 0, tzinfo=timezone.utc).timestamp()
+    m_bj = match_easy_window_info(utc_instant, bj_def, "UTC+8")
+    m_utc = match_easy_window_info(utc_instant, as_utc, "UTC+0")
+    m_ny = match_easy_window_info(utc_instant, as_ny, "UTC-5")
+    assert m_bj == ("07:00-09:00", expected_start)
+    assert m_utc == ("23:00-01:00", expected_start)
+    assert m_ny == ("18:00-20:00", expected_start)
+
+    # Second half of overnight UTC window: 2026-12-30T00:30:00Z == 2026-12-30 08:30 UTC+8
+    utc_instant2 = datetime(2026, 12, 30, 0, 30, 0, tzinfo=timezone.utc).timestamp()
+    m_bj2 = match_easy_window_info(utc_instant2, bj_def, "UTC+8")
+    m_utc2 = match_easy_window_info(utc_instant2, as_utc, "UTC+0")
+    assert m_bj2 == ("07:00-09:00", expected_start)
+    assert m_utc2 == ("23:00-01:00", expected_start)
+
+    # Backend update_config auto-shift when only timezone changes, no double-shift when both submitted
+    sched = RollingScheduler(data_root=tmp_path / "sched_tz", action_runner=lambda aid, act: {"ok": True})
+    cfg1 = sched.update_config({"easy_window_timezone": "UTC-5"})
+    assert cfg1["easy_window_timezone"] == "UTC-5"
+    assert cfg1["easy_windows"] == "18:00-20:00,04:00-06:00"
+
+    # Explicit UI save with both timezone & already-shifted windows must NOT double-shift
+    cfg2 = sched.update_config({"easy_window_timezone": "UTC+9", "easy_windows": "08:00-10:00,18:00-20:00"})
+    assert cfg2["easy_window_timezone"] == "UTC+9"
+    assert cfg2["easy_windows"] == "08:00-10:00,18:00-20:00"
+
 
 
 

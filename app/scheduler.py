@@ -27,7 +27,7 @@ import json
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -55,6 +55,8 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+DEFAULT_EASY_WINDOW_TIMEZONE = "UTC+8"
+
 DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
     "enabled": False,
     "account_ids": [],
@@ -63,7 +65,8 @@ DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
     "default_reclaim_hours": 12.0,  # Colab 默认回收周期上限（小时）
     "preempt_lead_hours": 2.0,      # 到达回收/时长上限前提前 N 小时开始抢占下一账号
     "easy_window_enabled": True,    # 启用每日易抢窗口强制换新
-    "easy_windows": "07:00-09:00,17:00-19:00",  # 应用默认易抢时段（本地时间，逗号分隔 HH:MM-HH:MM）
+    "easy_window_timezone": DEFAULT_EASY_WINDOW_TIMEZONE,  # 易抢时段所属时区（默认 UTC+8 北京时间）
+    "easy_windows": "07:00-09:00,17:00-19:00",  # 应用默认易抢时段（默认北京时间，逗号分隔 HH:MM-HH:MM）
     "easy_window_target_count": 0,  # 易抢时段换新台数（0 = 跟随目标并发数全量换新；1..20 = 换新最老 N 台）
     "easy_window_min_hours": 0.0,   # 0 = 窗口内强制换新（本轮窗口开始前启动的实例全部直接抢新替旧）；>0 = 仅换新满 N 小时实例
     "parallel_race_enabled": True,  # 未达目标并发/需换新时全池空闲账号并行抢占，达标自动收口停抢
@@ -73,6 +76,119 @@ DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
 }
 
 _WINDOW_RANGE_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*[-~～]\s*(\d{1,2})(?::(\d{2}))?$")
+_TZ_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+
+_IANA_FIXED_OFFSET_MIN: dict[str, int] = {
+    "utc": 0,
+    "gmt": 0,
+    "z": 0,
+    "etc/utc": 0,
+    "etc/gmt": 0,
+    "asia/shanghai": 480,
+    "asia/beijing": 480,
+    "asia/chongqing": 480,
+    "asia/hong_kong": 480,
+    "asia/taipei": 480,
+    "asia/singapore": 480,
+    "asia/tokyo": 540,
+    "asia/seoul": 540,
+    "asia/bangkok": 420,
+    "asia/jakarta": 420,
+    "asia/ho_chi_minh": 420,
+    "asia/kolkata": 330,
+    "asia/calcutta": 330,
+    "asia/dubai": 240,
+    "europe/moscow": 180,
+    "europe/london": 0,
+    "europe/berlin": 60,
+    "europe/paris": 60,
+    "america/new_york": -300,
+    "america/toronto": -300,
+    "america/chicago": -360,
+    "america/denver": -420,
+    "america/los_angeles": -480,
+    "america/vancouver": -480,
+    "australia/sydney": 600,
+    "pacific/auckland": 720,
+}
+
+
+def format_utc_offset(offset_minutes: int) -> str:
+    sign = "+" if offset_minutes >= 0 else "-"
+    a = abs(int(offset_minutes))
+    h, m = a // 60, a % 60
+    return f"UTC{sign}{h}" if m == 0 else f"UTC{sign}{h}:{m:02d}"
+
+
+def parse_tz_offset_minutes(tz_spec: str) -> Optional[int]:
+    """Parse a timezone spec into fixed UTC offset minutes, or None for 'local' / invalid."""
+    raw = str(tz_spec or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in ("local", "system", "auto"):
+        return None
+    if low in _IANA_FIXED_OFFSET_MIN:
+        return _IANA_FIXED_OFFSET_MIN[low]
+    m = _TZ_OFFSET_RE.match(raw)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        h = int(m.group(2))
+        mins = int(m.group(3) or 0)
+        if 0 <= h <= 14 and 0 <= mins <= 59:
+            total = sign * (h * 60 + mins)
+            if -720 <= total <= 840:
+                return total
+    return None
+
+
+def normalize_easy_window_timezone(tz_spec: Any) -> str:
+    raw = str(tz_spec or "").strip()
+    if not raw:
+        return DEFAULT_EASY_WINDOW_TIMEZONE
+    if raw.lower() in ("local", "system", "auto"):
+        return "local"
+    off = parse_tz_offset_minutes(raw)
+    if off is None:
+        return DEFAULT_EASY_WINDOW_TIMEZONE
+    return format_utc_offset(off)
+
+
+def tz_offset_minutes_at(tz_spec: str, ts: Optional[float] = None) -> int:
+    """Return effective UTC offset in minutes for `tz_spec` at timestamp `ts`."""
+    norm = normalize_easy_window_timezone(tz_spec)
+    if norm == "local":
+        dt_loc = datetime.fromtimestamp(ts if ts is not None else time.time()).astimezone()
+        off = dt_loc.utcoffset()
+        return int(off.total_seconds() // 60) if off is not None else 0
+    off_min = parse_tz_offset_minutes(norm)
+    return int(off_min if off_min is not None else 480)
+
+
+def resolve_tzinfo(tz_spec: str, ts: Optional[float] = None) -> tzinfo:
+    """Resolve `tz_spec` into a pure-stdlib tzinfo (zero external tzdata dependency)."""
+    norm = normalize_easy_window_timezone(tz_spec)
+    if norm == "local":
+        return datetime.fromtimestamp(ts if ts is not None else time.time()).astimezone().tzinfo or timezone.utc
+    return timezone(timedelta(minutes=tz_offset_minutes_at(norm, ts)))
+
+
+def shift_easy_windows(spec: str, from_tz: str, to_tz: str, *, ref_ts: Optional[float] = None) -> str:
+    """Convert HH:MM-HH:MM window ranges from `from_tz` to `to_tz` preserving exact wall-clock moments."""
+    windows = parse_easy_windows(spec)
+    if not windows:
+        return str(spec or "").strip()
+    delta = tz_offset_minutes_at(to_tz, ref_ts) - tz_offset_minutes_at(from_tz, ref_ts)
+    if delta == 0:
+        return format_easy_windows(windows)
+    shifted: list[tuple[int, int]] = []
+    for s_min, e_min in windows:
+        ns = (s_min + delta) % 1440
+        ne = (e_min + delta) % 1440
+        if ne == 0 and ns > 0:
+            ne = 1440
+        shifted.append((ns, ne))
+    return format_easy_windows(shifted)
 
 
 def parse_easy_windows(spec: str) -> list[tuple[int, int]]:
@@ -112,12 +228,17 @@ def format_easy_windows(windows: list[tuple[int, int]]) -> str:
     )
 
 
-def match_easy_window_info(ts: float, spec: str) -> Optional[tuple[str, float]]:
-    """Return (canonical 'HH:MM-HH:MM', window_start_ts) if local time at `ts` is inside a window."""
+def match_easy_window_info(
+    ts: float,
+    spec: str,
+    tz_spec: str = DEFAULT_EASY_WINDOW_TIMEZONE,
+) -> Optional[tuple[str, float]]:
+    """Return (canonical 'HH:MM-HH:MM', window_start_ts) if time at `ts` in `tz_spec` is inside a window."""
     windows = parse_easy_windows(spec)
     if not windows:
         return None
-    dt = datetime.fromtimestamp(ts)
+    tz = resolve_tzinfo(tz_spec, ts)
+    dt = datetime.fromtimestamp(ts, tz=tz)
     cur_min = dt.hour * 60 + dt.minute
     day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
     for s_min, e_min in windows:
@@ -138,9 +259,9 @@ def match_easy_window_info(ts: float, spec: str) -> Optional[tuple[str, float]]:
     return None
 
 
-def match_easy_window(ts: float, spec: str) -> str:
-    """Return canonical 'HH:MM-HH:MM' if local time at `ts` falls in any configured window, else ''."""
-    info = match_easy_window_info(ts, spec)
+def match_easy_window(ts: float, spec: str, tz_spec: str = DEFAULT_EASY_WINDOW_TIMEZONE) -> str:
+    """Return canonical 'HH:MM-HH:MM' if time at `ts` in `tz_spec` falls in any configured window, else ''."""
+    info = match_easy_window_info(ts, spec, tz_spec)
     return info[0] if info else ""
 
 UNPOOLED_DEBOUNCE_S = 120.0
@@ -201,6 +322,9 @@ def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     out["default_reclaim_hours"] = _clamp_float("default_reclaim_hours", 1.0, 72.0, 12.0)
     out["preempt_lead_hours"] = _clamp_float("preempt_lead_hours", 0.1, 12.0, 2.0)
     out["easy_window_enabled"] = bool(src.get("easy_window_enabled", True))
+    out["easy_window_timezone"] = normalize_easy_window_timezone(
+        src.get("easy_window_timezone", DEFAULT_EASY_WINDOW_TIMEZONE)
+    )
     raw_win = str(src["easy_windows"] if "easy_windows" in src else out["easy_windows"]).strip()
     if raw_win == "":
         out["easy_windows"] = ""
@@ -293,12 +417,20 @@ class RollingScheduler:
 
     def update_config(self, updates: dict[str, Any], *, valid_account_ids: Optional[set[str]] = None) -> dict[str, Any]:
         with self._lock:
+            prev_cfg = copy.deepcopy(self._config)
+            upd = dict(updates or {})
+            # If caller changed `easy_window_timezone` without supplying new `easy_windows`,
+            # automatically shift existing window times so the effective schedule stays linked!
+            if "easy_window_timezone" in upd and "easy_windows" not in upd:
+                prev_tz = normalize_easy_window_timezone(prev_cfg.get("easy_window_timezone"))
+                new_tz = normalize_easy_window_timezone(upd.get("easy_window_timezone"))
+                if new_tz != prev_tz and prev_cfg.get("easy_windows"):
+                    upd["easy_windows"] = shift_easy_windows(str(prev_cfg["easy_windows"]), prev_tz, new_tz)
             merged = dict(self._config)
-            merged.update(updates or {})
+            merged.update(upd)
             cleaned = sanitize_rolling_config(merged)
             if valid_account_ids is not None:
                 cleaned["account_ids"] = [aid for aid in cleaned["account_ids"] if aid in valid_account_ids]
-            prev_cfg = copy.deepcopy(self._config)
             prev_enabled = prev_cfg.get("enabled")
             self._config = cleaned
             watch_keys = (
@@ -308,6 +440,7 @@ class RollingScheduler:
                 "default_reclaim_hours",
                 "preempt_lead_hours",
                 "easy_window_enabled",
+                "easy_window_timezone",
                 "easy_windows",
                 "easy_window_target_count",
                 "easy_window_min_hours",
@@ -325,7 +458,8 @@ class RollingScheduler:
                     if float(cleaned.get("easy_window_min_hours") or 0.0) > 0.0
                     else "强制换新"
                 )
-                win_note = f"，易抢窗口 {cleaned['easy_windows']}（{age_txt} {cnt_txt}）"
+                tz_disp = "本机时区" if cleaned["easy_window_timezone"] == "local" else cleaned["easy_window_timezone"]
+                win_note = f"，易抢窗口 {cleaned['easy_windows']} [{tz_disp}]（{age_txt} {cnt_txt}）"
             else:
                 win_note = ""
             if cleaned["enabled"] != prev_enabled:
@@ -754,8 +888,9 @@ class RollingScheduler:
         with self._lock:
             cfg = copy.deepcopy(self._config)
             eff_limit_h, eff_lead_h = self._effective_limits(cfg)
+            easy_tz = cfg.get("easy_window_timezone", DEFAULT_EASY_WINDOW_TIMEZONE)
             win_info = (
-                match_easy_window_info(ts, cfg.get("easy_windows", ""))
+                match_easy_window_info(ts, cfg.get("easy_windows", ""), easy_tz)
                 if cfg.get("easy_window_enabled") and cfg.get("easy_windows")
                 else None
             )
@@ -996,13 +1131,16 @@ class RollingScheduler:
                 max_h = float(cfg["max_runtime_hours"])
                 eff_limit_h, eff_lead_h = self._effective_limits(cfg)
                 preempt_threshold_s = max(0.0, (eff_limit_h - eff_lead_h) * 3600.0)
+                easy_tz = cfg.get("easy_window_timezone", DEFAULT_EASY_WINDOW_TIMEZONE)
                 win_info = (
-                    match_easy_window_info(ts, cfg.get("easy_windows", ""))
+                    match_easy_window_info(ts, cfg.get("easy_windows", ""), easy_tz)
                     if cfg.get("easy_window_enabled") and cfg.get("easy_windows")
                     else None
                 )
                 active_easy_window = win_info[0] if win_info else ""
                 active_win_start_ts = win_info[1] if win_info else 0.0
+                easy_tz_tag = "" if easy_tz == "local" else f" {easy_tz}"
+                easy_win_disp = f"{active_easy_window}{easy_tz_tag}" if active_easy_window else ""
                 easy_min_h = float(cfg.get("easy_window_min_hours") or 0.0)
                 easy_win_count = int(cfg.get("easy_window_target_count") or 0)
                 win_fresh_goal = target if easy_win_count <= 0 else min(target, easy_win_count)
@@ -1185,7 +1323,7 @@ class RollingScheduler:
                                     + ("替代实例已就绪，自动回收释放" if can_retire_safely else "无其他备选账号，自动释放后重抢")
                                 )
                             else:
-                                win_tag = f" ({active_easy_window})" if active_easy_window else ""
+                                win_tag = f" ({easy_win_disp})" if easy_win_disp else ""
                                 age_tag = f" (满 {easy_min_h:g}h)" if easy_min_h > 0.0 else ""
                                 reason = (
                                     f"易抢窗口轮换回收{win_tag}: {em} 已运行 {age_s / 3600.0:.1f}h{age_tag}，"
@@ -1194,7 +1332,7 @@ class RollingScheduler:
                             actions_to_run.append((aid, "stop_instance", reason))
                             if solo_self_rotate:
                                 reprov_msg = (
-                                    f"易抢窗口重抢 ({active_easy_window}): {em} 已释放旧实例，立即重新抢占并重新计时"
+                                    f"易抢窗口重抢 ({easy_win_disp}): {em} 已释放旧实例，立即重新抢占并重新计时"
                                     if retire_kind == "window"
                                     else f"时长到期轮换: 重新启动 {em} 抢占"
                                 )
@@ -1241,12 +1379,12 @@ class RollingScheduler:
                             if due_kind == "window":
                                 if easy_min_h > 0.0:
                                     msg = (
-                                        f"易抢窗口提前抢占 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h "
+                                        f"易抢窗口提前抢占 ({easy_win_disp}): {old_em} 已运行 {due_age / 3600.0:.1f}h "
                                         f"(满 {easy_min_h:g}h)，启动 {em} 抢占换新并重新计时"
                                     )
                                 else:
                                     msg = (
-                                        f"易抢窗口强制换新 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h，"
+                                        f"易抢窗口强制换新 ({easy_win_disp}): {old_em} 已运行 {due_age / 3600.0:.1f}h，"
                                         f"启动 {em} 抢占新实例（部署就绪后释放旧机）"
                                     )
                             else:
