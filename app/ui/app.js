@@ -2578,12 +2578,15 @@
     const tgt = Number(document.getElementById("rm-target")?.value || 1);
     const easyChk = document.getElementById("rm-easy-win-enabled");
     const easyWinInput = document.getElementById("rm-easy-windows");
+    const easyCntInput = document.getElementById("rm-easy-win-count");
     const easyHrsInput = document.getElementById("rm-easy-win-hours");
     const parRaceOn = Boolean(document.getElementById("rm-parallel-race")?.checked ?? true);
     const easyOn = Boolean(easyChk?.checked);
     const easyWin = String(easyWinInput?.value || "").trim();
-    const easyH = Number(easyHrsInput?.value || 10);
+    const easyCnt = Math.max(0, Number(easyCntInput?.value || 0));
+    const easyH = Math.max(0, Number(easyHrsInput?.value || 0));
     if (easyWinInput) easyWinInput.disabled = !easyOn;
+    if (easyCntInput) easyCntInput.disabled = !easyOn;
     if (easyHrsInput) easyHrsInput.disabled = !easyOn;
     const eff = maxH > 0 ? maxH : recH;
     const effLead = Math.min(leadH, eff * 0.5);
@@ -2592,10 +2595,12 @@
     if (el) {
       const raceTxt = parRaceOn ? "未达标时全池空闲账号并行抢占，达标自动停多余抢占；" : "按队列顺位逐个补位；";
       const baseTxt = maxH > 0
-        ? `当前规则：至少保持 ${tgt} 台在线（${raceTxt}单账号满 ${preAt}h 开始预热，满 ${maxH}h 且替代实例就绪后自动回收轮换）。`
+        ? `当前规则：至少保持 ${tgt} 台在线（${raceTxt}单账号满 ${preAt}h 开始预热，满 ${maxH}h 且替代实例部署就绪后自动回收轮换）。`
         : `当前规则：至少保持 ${tgt} 台在线（${raceTxt}不限单账号时长、默认 ${recH}h 回收，运行满 ${preAt}h 自动提前抢占）。`;
+      const effWinCnt = easyCnt > 0 ? Math.min(tgt, easyCnt) : tgt;
+      const winAgeTxt = easyH > 0 ? `在线满 ${easyH}h ` : "强制";
       const winTxt = easyOn && easyWin
-        ? ` 每日 ${easyWin} 易抢时段内若在线满 ${easyH}h，将直接提前抢占换新并重新计时。`
+        ? ` 每日 ${easyWin} 易抢时段内${winAgeTxt}换新 ${effWinCnt} 台（新机部署入池后自动释放旧机并重新计时）。`
         : "";
       el.textContent = baseTxt + winTxt;
     }
@@ -2662,11 +2667,13 @@
     const rmParRace = document.getElementById("rm-parallel-race");
     const rmEasyOn = document.getElementById("rm-easy-win-enabled");
     const rmEasyWin = document.getElementById("rm-easy-windows");
+    const rmEasyCnt = document.getElementById("rm-easy-win-count");
     const rmEasyH = document.getElementById("rm-easy-win-hours");
     if (rmParRace) rmParRace.checked = rc.parallel_race_enabled !== false;
     if (rmEasyOn) rmEasyOn.checked = rc.easy_window_enabled !== false;
-    if (rmEasyWin) rmEasyWin.value = String(rc.easy_windows ?? "05:00-09:00,17:00-20:00");
-    if (rmEasyH) rmEasyH.value = String(rc.easy_window_min_hours ?? 10);
+    if (rmEasyWin) rmEasyWin.value = String(rc.easy_windows ?? "07:00-09:00,17:00-19:00");
+    if (rmEasyCnt) rmEasyCnt.value = String(rc.easy_window_target_count ?? 0);
+    if (rmEasyH) rmEasyH.value = String(rc.easy_window_min_hours ?? 0);
     updateRollingFormulaHint();
     renderRollingModalList();
     const evEl = document.getElementById("rm-events-box");
@@ -2689,7 +2696,7 @@
   document.getElementById("rolling-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "rolling-modal") closeRollingModal();
   });
-  ["rm-target", "rm-max-hours", "rm-reclaim-hours", "rm-lead-hours", "rm-easy-windows", "rm-easy-win-hours"].forEach((id) => {
+  ["rm-target", "rm-max-hours", "rm-reclaim-hours", "rm-lead-hours", "rm-easy-windows", "rm-easy-win-count", "rm-easy-win-hours"].forEach((id) => {
     document.getElementById(id)?.addEventListener("input", updateRollingFormulaHint);
   });
   document.getElementById("rm-easy-win-enabled")?.addEventListener("change", updateRollingFormulaHint);
@@ -2746,7 +2753,8 @@
       parallel_race_enabled: Boolean(document.getElementById("rm-parallel-race")?.checked ?? true),
       easy_window_enabled: Boolean(document.getElementById("rm-easy-win-enabled")?.checked ?? true),
       easy_windows: String(document.getElementById("rm-easy-windows")?.value || "").trim(),
-      easy_window_min_hours: Number(document.getElementById("rm-easy-win-hours")?.value || 10),
+      easy_window_target_count: Number(document.getElementById("rm-easy-win-count")?.value || 0),
+      easy_window_min_hours: Number(document.getElementById("rm-easy-win-hours")?.value || 0),
       account_ids: rollingModalOrder,
     };
     if (payload.enabled && payload.account_ids.length === 0) {

@@ -703,6 +703,7 @@ def test_rolling_scheduler_prewarm_handover_keepalive_and_drops(tmp_path: Path):
         "max_runtime_hours": 0.0,
         "default_reclaim_hours": 12.0,
         "preempt_lead_hours": 2.0,
+        "easy_window_enabled": False,
         "parallel_race_enabled": False,
         "auto_keepalive_enabled": True,
         "auto_reprovision_on_drop": True,
@@ -3067,6 +3068,7 @@ def test_rolling_scheduler_auto_trims_surplus_provisioners_when_target_reached(t
             "max_runtime_hours": 18.0,
             "default_reclaim_hours": 12.0,
             "preempt_lead_hours": 2.0,
+            "easy_window_enabled": False,
             "auto_keepalive_enabled": False,
             "auto_reprovision_on_drop": True,
             "auto_heal_anomalies": False,
@@ -3563,6 +3565,271 @@ def test_rolling_scheduler_parallel_race_and_idle_keepalive_autoclean(tmp_path: 
     assert idle_dispatched == []
     sched_idle.tick([_acct("b1", online=False, ka=True, error="")], now=t0 + 425)
     assert idle_dispatched == [("b1", "keepalive_cleanup")]
+
+
+def test_rolling_scheduler_force_window_rotate_target_count_and_deploy_ready_gate(tmp_path: Path):
+    """Verify v1.3.12 guarantees:
+    1. Default easy_windows is '07:00-09:00,17:00-19:00', easy_window_target_count=0, easy_window_min_hours=0.0.
+    2. Force-rotate (min_hours=0) rotates ANY instance started before the window began (even 2.5h old),
+       while freshly grabbed instances inside the window NEVER trigger an infinite rotation loop.
+    3. Strict serving-ready gate: old instance is NOT retired during the 7s allocation->deploy handoff
+       (`sessions` non-empty + `provisioning=True`), NOT during `deploying=True`, and NOT while
+       `gateway_healthy=False` in gateway mode — ONLY once the replacement is truly deployed & healthy!
+    4. Configurable `easy_window_target_count=1` rotates only the oldest 1 node when target_concurrent=2.
+    """
+    from datetime import datetime
+    from app.scheduler import DEFAULT_ROLLING_CONFIG, RollingScheduler, sanitize_rolling_config
+
+    assert DEFAULT_ROLLING_CONFIG["easy_windows"] == "07:00-09:00,17:00-19:00"
+    assert DEFAULT_ROLLING_CONFIG["easy_window_target_count"] == 0
+    assert DEFAULT_ROLLING_CONFIG["easy_window_min_hours"] == 0.0
+    san = sanitize_rolling_config({})
+    assert san["easy_windows"] == "07:00-09:00,17:00-19:00"
+    assert san["easy_window_target_count"] == 0
+    assert san["easy_window_min_hours"] == 0.0
+
+    def _ts(day: int, h: int, m: int = 0) -> float:
+        return datetime(2026, 12, day, h, m, 0).timestamp()
+
+    def _acct(
+        aid: str,
+        *,
+        online: bool = False,
+        prov: bool = False,
+        dep: bool = False,
+        deployed: bool = False,
+        dep_phase: str = "",
+        gw_ok: bool = False,
+    ):
+        phase = dep_phase or ("deploying" if dep else ("done" if deployed else ("provisioning" if prov else "idle")))
+        return {
+            "id": aid,
+            "email": f"{aid}@example.com",
+            "enabled": True,
+            "sessions": [{"name": "auto-g4", "hardware": "G4", "endpoint": f"ep-{aid}"}] if online else [],
+            "provision": {"provisioning": prov, "state": "provisioning" if prov else "idle"},
+            "deploy": {"deploying": dep, "deployed": deployed, "phase": phase},
+            "keepalive": {"running": online and deployed, "manual_stopped": False},
+            "gateway_healthy": gw_ok,
+            "account": {"auth_status": "ok", "http_status": 200},
+            "error": "",
+            "synced": True,
+        }
+
+    dispatched: list[tuple[str, str]] = []
+    sched = RollingScheduler(
+        data_root=tmp_path / "sched_v1312",
+        action_runner=lambda aid, act: dispatched.append((aid, act)) or {"ok": True},
+    )
+    sched.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4"],
+            "target_concurrent": 2,
+            "max_runtime_hours": 18.0,
+            "preempt_lead_hours": 2.0,
+            "auto_keepalive_enabled": False,
+            "auto_heal_anomalies": False,
+        }
+    )
+
+    # Seed a1 (started 04:00 -> 3.1h old) and a2 (started 04:30 -> 2.6h old): BOTH < 10h, BOTH started before 07:00!
+    sched._known_online = {"a1": "ep-a1", "a2": "ep-a2"}
+    sched._instance_starts = {
+        "a1": {"endpoint": "ep-a1", "started_at": _ts(30, 4, 0)},
+        "a2": {"endpoint": "ep-a2", "started_at": _ts(30, 4, 30)},
+    }
+
+    # At 07:05 (inside default 07:00-09:00): force-rotates even though both are only ~3h old!
+    sched.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3"),
+            _acct("a4"),
+        ],
+        now=_ts(30, 7, 5),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == [("a3", "provision_start"), ("a4", "provision_start")]
+    dispatched.clear()
+
+    # Repro exact 08:59:50 7-second race: a3 JUST got Colab session, prov=True, dep=False, gw_ok=False!
+    # Old a1 MUST NOT be retired yet, and a4 MUST NOT be trimmed!
+    sched.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, prov=True, dep=False, deployed=False, gw_ok=False),
+            _acct("a4", prov=True),
+        ],
+        now=_ts(30, 7, 20),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == []
+
+    # During 8-min model deployment (`dep=True, gw_ok=False`): a1 STILL MUST NOT be retired!
+    sched.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, prov=False, dep=True, deployed=False, gw_ok=False),
+            _acct("a4", prov=True),
+        ],
+        now=_ts(30, 7, 24),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == []
+
+    # Deploy just finished on VM, waiting 1 poll cycle for gateway_healthy=True -> STILL wait!
+    sched.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, prov=False, dep=False, deployed=True, dep_phase="done", gw_ok=False),
+            _acct("a4", prov=True),
+        ],
+        now=_ts(30, 7, 27),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == []
+
+    # NOW a3 is truly healthy in gateway (`gw_ok=True`): retire oldest a1, keep a4 racing for a2!
+    sched.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, prov=False, dep=False, deployed=True, dep_phase="done", gw_ok=True),
+            _acct("a4", prov=True),
+        ],
+        now=_ts(30, 7, 28),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == [("a1", "stop_instance")]
+    dispatched.clear()
+
+    # Now a4 also grabs, deploys & becomes healthy -> retires a2!
+    sched.tick(
+        [
+            _acct("a1"),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, deployed=True, gw_ok=True),
+            _acct("a4", online=True, deployed=True, gw_ok=True),
+        ],
+        now=_ts(30, 7, 45),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == [("a2", "stop_instance")]
+    dispatched.clear()
+
+    # At 08:15 (still inside 07:00-09:00!): BOTH a3 (07:20) and a4 (07:45) started INSIDE this window -> ZERO re-rotation!
+    sched.tick(
+        [
+            _acct("a1"),
+            _acct("a2"),
+            _acct("a3", online=True, deployed=True, gw_ok=True),
+            _acct("a4", online=True, deployed=True, gw_ok=True),
+        ],
+        now=_ts(30, 8, 15),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched == []
+    rsnap = sched.get_snapshot(
+        [_acct("a1"), _acct("a2"), _acct("a3", online=True, deployed=True, gw_ok=True), _acct("a4", online=True, deployed=True, gw_ok=True)],
+        now=_ts(30, 8, 15),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert rsnap["per_account"]["a3"]["window_rotate_due"] is False
+    assert rsnap["per_account"]["a4"]["window_rotate_due"] is False
+
+    # 4. Configurable `easy_window_target_count = 1` (with target_concurrent=2): rotates ONLY oldest 1 node!
+    dispatched2: list[tuple[str, str]] = []
+    sched_one = RollingScheduler(
+        data_root=tmp_path / "sched_cnt1",
+        action_runner=lambda aid, act: dispatched2.append((aid, act)) or {"ok": True},
+    )
+    sched_one.update_config(
+        {
+            "enabled": True,
+            "account_ids": ["a1", "a2", "a3", "a4"],
+            "target_concurrent": 2,
+            "max_runtime_hours": 18.0,
+            "easy_window_enabled": True,
+            "easy_windows": "17:00-19:00",
+            "easy_window_target_count": 1,
+            "easy_window_min_hours": 0.0,
+            "parallel_race_enabled": True,
+            "auto_keepalive_enabled": False,
+            "auto_heal_anomalies": False,
+        }
+    )
+    sched_one._known_online = {"a1": "ep-a1", "a2": "ep-a2"}
+    sched_one._instance_starts = {
+        "a1": {"endpoint": "ep-a1", "started_at": _ts(30, 8, 0)},
+        "a2": {"endpoint": "ep-a2", "started_at": _ts(30, 12, 0)},
+    }
+    # At 17:10: a1 (oldest) rotates; a3 & a4 race in parallel for the 1 replacement slot
+    sched_one.tick(
+        [_acct("a1", online=True, deployed=True, gw_ok=True), _acct("a2", online=True, deployed=True, gw_ok=True), _acct("a3"), _acct("a4")],
+        now=_ts(30, 17, 10),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched2 == [("a3", "provision_start"), ("a4", "provision_start")]
+    dispatched2.clear()
+
+    # As soon as a3 grabs & starts deploying -> secured_cnt = a2(non-expiring) + a3(deploying) = 2 >= target -> stop a4!
+    sched_one.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, dep=True, deployed=False, gw_ok=False),
+            _acct("a4", prov=True),
+        ],
+        now=_ts(30, 17, 20),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched2 == [("a4", "provision_stop")]
+    dispatched2.clear()
+
+    # When a3 becomes healthy -> retire a1, keep a2 untouched (target_count=1 satisfied!)
+    sched_one.tick(
+        [
+            _acct("a1", online=True, deployed=True, gw_ok=True),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, deployed=True, gw_ok=True),
+            _acct("a4"),
+        ],
+        now=_ts(30, 17, 28),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched2 == [("a1", "stop_instance")]
+    dispatched2.clear()
+
+    # Next tick at 17:35: a2 (5.6h) stays untouched, NO further rotation!
+    sched_one.tick(
+        [
+            _acct("a1"),
+            _acct("a2", online=True, deployed=True, gw_ok=True),
+            _acct("a3", online=True, deployed=True, gw_ok=True),
+            _acct("a4"),
+        ],
+        now=_ts(30, 17, 35),
+        gateway_enabled=True,
+        gateway_reachable=True,
+    )
+    assert dispatched2 == []
+
 
 
 

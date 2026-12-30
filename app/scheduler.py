@@ -12,10 +12,11 @@ Core guarantees:
 4. Optional per-account runtime cap (`max_runtime_hours`, 0 = unlimited until Colab reclaim):
    when reached, gracefully retires the expired instance ONLY once replacement keeps
    `target_concurrent` online (or immediately re-provisions if pool size <= target).
-5. Easy-window early rotation (`easy_window_enabled`, default `05:00-09:00,17:00-20:00` local
-   time, `easy_window_min_hours=10.0`): during off-peak hours when GPUs are easier to grab,
-   any online instance running >= N hours proactively triggers a fresh replacement grab and
-   gracefully rotates once ready (resetting the runtime clock to 0h).
+5. Easy-window forced rotation (`easy_window_enabled`, default `07:00-09:00,17:00-19:00` local
+   time, `easy_window_target_count=0` follow target, `easy_window_min_hours=0.0` force-rotate):
+   during off-peak windows when GPUs are easy to grab, online instances started before the
+   current window proactively trigger fresh replacement grabs and retire the old instances ONLY
+   after the fresh replacements finish deploying and pass health checks (resetting timer to 0h).
 6. Independent master toggles for `auto_keepalive_enabled` and `auto_reprovision_on_drop`.
 """
 
@@ -26,7 +27,7 @@ import json
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -61,9 +62,10 @@ DEFAULT_ROLLING_CONFIG: dict[str, Any] = {
     "max_runtime_hours": 0.0,       # 0 = 不限时，直到实例自动回收
     "default_reclaim_hours": 12.0,  # Colab 默认回收周期上限（小时）
     "preempt_lead_hours": 2.0,      # 到达回收/时长上限前提前 N 小时开始抢占下一账号
-    "easy_window_enabled": True,    # 启用每日易抢窗口提前轮换
-    "easy_windows": "05:00-09:00,17:00-20:00",  # 本地时间易抢时段（逗号分隔 HH:MM-HH:MM）
-    "easy_window_min_hours": 10.0,  # 易抢时段内在线满 N 小时即提前抢占换新并重新计时
+    "easy_window_enabled": True,    # 启用每日易抢窗口强制换新
+    "easy_windows": "07:00-09:00,17:00-19:00",  # 应用默认易抢时段（本地时间，逗号分隔 HH:MM-HH:MM）
+    "easy_window_target_count": 0,  # 易抢时段换新台数（0 = 跟随目标并发数全量换新；1..20 = 换新最老 N 台）
+    "easy_window_min_hours": 0.0,   # 0 = 窗口内强制换新（本轮窗口开始前启动的实例全部直接抢新替旧）；>0 = 仅换新满 N 小时实例
     "parallel_race_enabled": True,  # 未达目标并发/需换新时全池空闲账号并行抢占，达标自动收口停抢
     "auto_keepalive_enabled": True,
     "auto_reprovision_on_drop": True,
@@ -110,21 +112,36 @@ def format_easy_windows(windows: list[tuple[int, int]]) -> str:
     )
 
 
-def match_easy_window(ts: float, spec: str) -> str:
-    """Return canonical 'HH:MM-HH:MM' if local time at `ts` falls in any configured window, else ''."""
+def match_easy_window_info(ts: float, spec: str) -> Optional[tuple[str, float]]:
+    """Return (canonical 'HH:MM-HH:MM', window_start_ts) if local time at `ts` is inside a window."""
     windows = parse_easy_windows(spec)
     if not windows:
-        return ""
+        return None
     dt = datetime.fromtimestamp(ts)
     cur_min = dt.hour * 60 + dt.minute
+    day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
     for s_min, e_min in windows:
+        label = f"{s_min // 60:02d}:{s_min % 60:02d}-{e_min // 60:02d}:{e_min % 60:02d}"
+        sh, sm = s_min // 60, s_min % 60
         if s_min < e_min:
             if s_min <= cur_min < e_min:
-                return f"{s_min // 60:02d}:{s_min % 60:02d}-{e_min // 60:02d}:{e_min % 60:02d}"
+                win_start_dt = day_start.replace(hour=sh, minute=sm)
+                return label, ts - (dt - win_start_dt).total_seconds()
         else:
-            if cur_min >= s_min or cur_min < e_min:
-                return f"{s_min // 60:02d}:{s_min % 60:02d}-{e_min // 60:02d}:{e_min % 60:02d}"
-    return ""
+            if cur_min >= s_min:
+                win_start_dt = day_start.replace(hour=sh, minute=sm)
+                return label, ts - (dt - win_start_dt).total_seconds()
+            if cur_min < e_min:
+                prev_day = day_start - timedelta(days=1)
+                win_start_dt = prev_day.replace(hour=sh, minute=sm)
+                return label, ts - (dt - win_start_dt).total_seconds()
+    return None
+
+
+def match_easy_window(ts: float, spec: str) -> str:
+    """Return canonical 'HH:MM-HH:MM' if local time at `ts` falls in any configured window, else ''."""
+    info = match_easy_window_info(ts, spec)
+    return info[0] if info else ""
 
 UNPOOLED_DEBOUNCE_S = 120.0
 OFFLINE_KA_DEBOUNCE_S = 120.0
@@ -190,7 +207,8 @@ def sanitize_rolling_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     else:
         parsed_win = parse_easy_windows(raw_win)
         out["easy_windows"] = format_easy_windows(parsed_win) if parsed_win else DEFAULT_ROLLING_CONFIG["easy_windows"]
-    out["easy_window_min_hours"] = _clamp_float("easy_window_min_hours", 1.0, 48.0, 10.0)
+    out["easy_window_target_count"] = _clamp_int("easy_window_target_count", 0, 20, 0)
+    out["easy_window_min_hours"] = _clamp_float("easy_window_min_hours", 0.0, 48.0, 0.0)
     out["parallel_race_enabled"] = bool(src.get("parallel_race_enabled", True))
     out["auto_keepalive_enabled"] = bool(src.get("auto_keepalive_enabled", True))
     out["auto_reprovision_on_drop"] = bool(src.get("auto_reprovision_on_drop", True))
@@ -291,15 +309,25 @@ class RollingScheduler:
                 "preempt_lead_hours",
                 "easy_window_enabled",
                 "easy_windows",
+                "easy_window_target_count",
                 "easy_window_min_hours",
                 "parallel_race_enabled",
             )
             race_note = "，全池并行竞速" if cleaned.get("parallel_race_enabled", True) else "，按序单路补位"
-            win_note = (
-                f"，易抢窗口 {cleaned['easy_windows']} 满 {cleaned['easy_window_min_hours']:g}h 换新"
-                if cleaned.get("easy_window_enabled") and cleaned.get("easy_windows")
-                else ""
-            )
+            if cleaned.get("easy_window_enabled") and cleaned.get("easy_windows"):
+                cnt_txt = (
+                    f"{cleaned['easy_window_target_count']} 台"
+                    if int(cleaned.get("easy_window_target_count") or 0) > 0
+                    else f"全部 {cleaned['target_concurrent']} 台"
+                )
+                age_txt = (
+                    f"满 {cleaned['easy_window_min_hours']:g}h 换新"
+                    if float(cleaned.get("easy_window_min_hours") or 0.0) > 0.0
+                    else "强制换新"
+                )
+                win_note = f"，易抢窗口 {cleaned['easy_windows']}（{age_txt} {cnt_txt}）"
+            else:
+                win_note = ""
             if cleaned["enabled"] != prev_enabled:
                 self._log_event(
                     "toggle",
@@ -473,6 +501,35 @@ class RollingScheduler:
         if acct.get("synced") is False:
             return True
         return bool(str(acct.get("error") or "").strip())
+
+    @staticmethod
+    def _is_serving_ready(
+        acct: dict[str, Any],
+        *,
+        gateway_enabled: Optional[bool],
+        gateway_reachable: bool,
+    ) -> bool:
+        """Return True ONLY when an online VM has finished provisioning & deployment and is
+        verified healthy to serve traffic — preventing premature retirement of old instances
+        during the allocation -> deploy handoff or model startup window."""
+        if RollingScheduler._is_actively_deploying(acct):
+            return False
+        pv_info = acct.get("provision") if isinstance(acct.get("provision"), dict) else {}
+        if bool(pv_info.get("provisioning")):
+            return False
+        dep_info = acct.get("deploy") if isinstance(acct.get("deploy"), dict) else {}
+        dep_phase = RollingScheduler._extract_deploy_phase(acct)
+        if dep_phase in ("deploy_failed", "deploy_interrupted", "provisioning", "allocated", "deploying"):
+            return False
+        if gateway_enabled is True:
+            if gateway_reachable:
+                return bool(acct.get("gateway_healthy"))
+            if "deployed" in dep_info:
+                return bool(dep_info.get("deployed")) or dep_phase == "done"
+            return True
+        if "deployed" in dep_info:
+            return bool(dep_info.get("deployed")) or dep_phase == "done"
+        return True
 
     def _evaluate_account_anomaly(
         self,
@@ -697,12 +754,14 @@ class RollingScheduler:
         with self._lock:
             cfg = copy.deepcopy(self._config)
             eff_limit_h, eff_lead_h = self._effective_limits(cfg)
-            active_easy_window = (
-                match_easy_window(ts, cfg.get("easy_windows", ""))
+            win_info = (
+                match_easy_window_info(ts, cfg.get("easy_windows", ""))
                 if cfg.get("easy_window_enabled") and cfg.get("easy_windows")
-                else ""
+                else None
             )
-            easy_min_h = float(cfg.get("easy_window_min_hours") or 10.0)
+            active_easy_window = win_info[0] if win_info else ""
+            active_win_start_ts = win_info[1] if win_info else 0.0
+            easy_min_h = float(cfg.get("easy_window_min_hours") or 0.0)
             valid_ids = {a["id"] for a in accounts_list}
             pool_ids = [aid for aid in cfg["account_ids"] if aid in valid_ids]
             pool_pos = {aid: idx + 1 for idx, aid in enumerate(pool_ids)}
@@ -731,8 +790,8 @@ class RollingScheduler:
                     is_online
                     and started_at > 0
                     and active_easy_window
-                    and easy_min_h > 0.0
-                    and runtime_h >= easy_min_h
+                    and started_at < active_win_start_ts
+                    and (easy_min_h <= 0.0 or runtime_h >= easy_min_h)
                 )
                 preempt_due = bool(is_online and started_at > 0 and (runtime_s >= preempt_at_s or window_rotate_due))
                 hard_expired = bool(is_online and started_at > 0 and cfg["max_runtime_hours"] > 0 and runtime_h >= cfg["max_runtime_hours"])
@@ -937,12 +996,16 @@ class RollingScheduler:
                 max_h = float(cfg["max_runtime_hours"])
                 eff_limit_h, eff_lead_h = self._effective_limits(cfg)
                 preempt_threshold_s = max(0.0, (eff_limit_h - eff_lead_h) * 3600.0)
-                active_easy_window = (
-                    match_easy_window(ts, cfg.get("easy_windows", ""))
+                win_info = (
+                    match_easy_window_info(ts, cfg.get("easy_windows", ""))
                     if cfg.get("easy_window_enabled") and cfg.get("easy_windows")
-                    else ""
+                    else None
                 )
-                easy_min_h = float(cfg.get("easy_window_min_hours") or 10.0)
+                active_easy_window = win_info[0] if win_info else ""
+                active_win_start_ts = win_info[1] if win_info else 0.0
+                easy_min_h = float(cfg.get("easy_window_min_hours") or 0.0)
+                easy_win_count = int(cfg.get("easy_window_target_count") or 0)
+                win_fresh_goal = target if easy_win_count <= 0 else min(target, easy_win_count)
 
                 online_pool: list[str] = []
                 ready_online_pool: list[str] = []
@@ -954,6 +1017,11 @@ class RollingScheduler:
                 provisioning_only_pool: list[str] = []
                 idle_pool: list[str] = []
 
+                online_records: list[dict[str, Any]] = []
+                window_old_candidates: list[tuple[float, str]] = []
+                fresh_ready_in_window = 0
+
+                # Pass 1: classify each pool member cleanly (bootstrapping vs serving-ready vs polling vs idle)
                 for aid in pool_ids:
                     a = acct_map[aid]
                     sess = a.get("sessions") or []
@@ -968,41 +1036,57 @@ class RollingScheduler:
                     dep_phase_a = self._extract_deploy_phase(a)
                     is_prov_a = bool((a.get("provision") or {}).get("provisioning"))
                     is_in_flight = bool(is_prov_a or is_dep_a)
+                    is_ready_serving = bool(
+                        sess
+                        and not is_assumed_online
+                        and self._is_serving_ready(
+                            a,
+                            gateway_enabled=gateway_enabled,
+                            gateway_reachable=gateway_reachable,
+                        )
+                    )
+                    is_bootstrapping = bool(
+                        sess
+                        and not is_assumed_online
+                        and not is_ready_serving
+                        and (
+                            is_dep_a
+                            or (is_prov_a and dep_phase_a not in ("deploy_failed", "deploy_interrupted"))
+                            or dep_phase_a in ("provisioning", "allocated", "deploying")
+                        )
+                    )
 
-                    if has_online and is_dep_a:
-                        # Freshly allocated VM still deploying: count as in-flight & secured,
-                        # but NOT yet ready to retire an old online node (zero-downtime handover).
+                    if is_bootstrapping:
+                        # Freshly allocated VM in allocation->deploy handoff or actively compiling/deploying:
+                        # counts as in-flight & secured capacity, NEVER yet ready to retire an old healthy node!
                         online_pool.append(aid)
                         deploying_pool.append(aid)
                         in_flight_pool.append(aid)
                     elif has_online:
                         online_pool.append(aid)
-                        if not is_assumed_online and dep_phase_a != "deploy_failed":
+                        if is_ready_serving:
                             ready_online_pool.append(aid)
                         started = float((self._instance_starts.get(aid) or {}).get("started_at") or ts)
                         age_s = max(0.0, ts - started)
                         age_h = age_s / 3600.0
-                        is_normal_preempt = age_s >= preempt_threshold_s
-                        is_hard_expired = max_h > 0.0 and age_h >= max_h
-                        is_window_due = bool(active_easy_window and easy_min_h > 0.0 and age_h >= easy_min_h)
-                        is_pending_win_retire = bool(ep and self._window_rotate_pending.get(aid) == ep)
-                        if is_window_due and ep and self._window_rotate_pending.get(aid) != ep:
-                            self._window_rotate_pending[aid] = ep
-                            state_dirty = True
-                        if is_normal_preempt or is_window_due:
-                            due_kind = "window" if (is_window_due and not is_normal_preempt) else "normal"
-                            preempt_due_list.append((age_s, aid, due_kind))
-                        else:
-                            non_expiring_online.append(aid)
-                        if not is_assumed_online and (is_hard_expired or is_window_due or is_pending_win_retire):
-                            retire_kind = (
-                                "hard"
-                                if is_hard_expired
-                                else ("window" if is_window_due else "window_pending")
-                            )
-                            retire_candidates.append((age_s, aid, retire_kind))
-                        if is_prov_a and not is_dep_a:
-                            provisioning_only_pool.append(aid)
+                        if active_easy_window:
+                            if started >= active_win_start_ts:
+                                if is_ready_serving:
+                                    fresh_ready_in_window += 1
+                            elif easy_min_h <= 0.0 or age_h >= easy_min_h:
+                                window_old_candidates.append((age_s, aid))
+                        online_records.append(
+                            {
+                                "aid": aid,
+                                "ep": ep,
+                                "is_assumed_online": is_assumed_online,
+                                "is_ready_serving": is_ready_serving,
+                                "is_prov_a": is_prov_a,
+                                "is_dep_a": is_dep_a,
+                                "age_s": age_s,
+                                "age_h": age_h,
+                            }
+                        )
                     elif is_in_flight:
                         if is_dep_a:
                             deploying_pool.append(aid)
@@ -1020,6 +1104,45 @@ class RollingScheduler:
                         and not self._is_session_limit_blocked(a)
                     ):
                         idle_pool.append(aid)
+
+                # Determine which old online instances must rotate in the active easy window
+                window_due_ids: set[str] = set()
+                if active_easy_window and window_old_candidates and win_fresh_goal > 0:
+                    window_old_candidates.sort(key=lambda x: x[0], reverse=True)
+                    excess_ready = max(0, len(ready_online_pool) - target)
+                    need_more_fresh = max(0, win_fresh_goal - fresh_ready_in_window)
+                    due_old_count = min(len(window_old_candidates), excess_ready + need_more_fresh)
+                    window_due_ids = {aid for _, aid in window_old_candidates[:due_old_count]}
+
+                # Pass 2: finalize expiry / pre-warm / retirement sets for online instances
+                for rec in online_records:
+                    aid = rec["aid"]
+                    ep = rec["ep"]
+                    age_s = rec["age_s"]
+                    age_h = rec["age_h"]
+                    is_assumed_online = rec["is_assumed_online"]
+                    is_ready_serving = rec["is_ready_serving"]
+                    is_normal_preempt = age_s >= preempt_threshold_s
+                    is_hard_expired = max_h > 0.0 and age_h >= max_h
+                    is_window_due = aid in window_due_ids
+                    is_pending_win_retire = bool(ep and self._window_rotate_pending.get(aid) == ep)
+                    if is_window_due and ep and self._window_rotate_pending.get(aid) != ep:
+                        self._window_rotate_pending[aid] = ep
+                        state_dirty = True
+                    if is_normal_preempt or is_window_due:
+                        due_kind = "window" if (is_window_due and not is_normal_preempt) else "normal"
+                        preempt_due_list.append((age_s, aid, due_kind))
+                    elif is_ready_serving or is_assumed_online:
+                        non_expiring_online.append(aid)
+                    if not is_assumed_online and (is_hard_expired or is_window_due or is_pending_win_retire):
+                        retire_kind = (
+                            "hard"
+                            if is_hard_expired
+                            else ("window" if is_window_due else "window_pending")
+                        )
+                        retire_candidates.append((age_s, aid, retire_kind))
+                    if rec["is_prov_a"] and not rec["is_dep_a"]:
+                        provisioning_only_pool.append(aid)
 
                 # Clear stale window-rotation markers once the easy window has ended with no pending handover
                 if (
@@ -1063,9 +1186,10 @@ class RollingScheduler:
                                 )
                             else:
                                 win_tag = f" ({active_easy_window})" if active_easy_window else ""
+                                age_tag = f" (满 {easy_min_h:g}h)" if easy_min_h > 0.0 else ""
                                 reason = (
-                                    f"易抢窗口轮换回收{win_tag}: {em} 已运行 {age_s / 3600.0:.1f}h (满 {easy_min_h:g}h)，"
-                                    + ("新实例已就绪，自动释放旧实例并重新计时" if can_retire_safely else "无其他备选账号，易抢时段直接释放重抢并重新计时")
+                                    f"易抢窗口轮换回收{win_tag}: {em} 已运行 {age_s / 3600.0:.1f}h{age_tag}，"
+                                    + ("新实例已部署就绪，自动释放旧实例并重新计时" if can_retire_safely else "无其他备选账号，易抢时段直接释放重抢并重新计时")
                                 )
                             actions_to_run.append((aid, "stop_instance", reason))
                             if solo_self_rotate:
@@ -1115,10 +1239,16 @@ class RollingScheduler:
                             due_age, due_id, due_kind = preempt_due_list[due_idx]
                             old_em = acct_map[due_id].get("email") or due_id
                             if due_kind == "window":
-                                msg = (
-                                    f"易抢窗口提前抢占 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h "
-                                    f"(满 {easy_min_h:g}h)，启动 {em} 抢占换新并重新计时"
-                                )
+                                if easy_min_h > 0.0:
+                                    msg = (
+                                        f"易抢窗口提前抢占 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h "
+                                        f"(满 {easy_min_h:g}h)，启动 {em} 抢占换新并重新计时"
+                                    )
+                                else:
+                                    msg = (
+                                        f"易抢窗口强制换新 ({active_easy_window}): {old_em} 已运行 {due_age / 3600.0:.1f}h，"
+                                        f"启动 {em} 抢占新实例（部署就绪后释放旧机）"
+                                    )
                             else:
                                 msg = (
                                     f"滚动预热: {old_em} 已运行 {due_age / 3600.0:.1f}h "
